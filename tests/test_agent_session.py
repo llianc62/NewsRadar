@@ -201,6 +201,25 @@ async def test_history_agent_error_falls_back(monkeypatch):
     assert (await sess.history_messages())[0]["content"] == "db"
 
 
+@pytest.mark.asyncio
+async def test_history_db_fallback_unbounded(monkeypatch):
+    """无 current_agent 兜底 DB 时读全量:limit=None,不截断 50。"""
+    monkeypatch.setattr("web.agent._sessions", {})
+
+    class _DB:
+        def __init__(self):
+            self.calls = []
+
+        def get_agent_messages(self, sid, limit=50):
+            self.calls.append((sid, limit))
+            return [{"role": "user", "content": "db"}]
+
+    db = _DB()
+    sess = get_session(9, db=db)
+    assert (await sess.history_messages())[0]["content"] == "db"
+    assert db.calls == [(9, None)]
+
+
 # ── _drive: 泵 chat_stream,buffer 累积 + 广播 ─────────────────────
 
 

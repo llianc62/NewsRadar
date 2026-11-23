@@ -129,7 +129,7 @@ class ChatSession:
             return []
         try:
             rows = await asyncio.to_thread(
-                self.db.get_agent_messages, self.session_id, 50)
+                self.db.get_agent_messages, self.session_id, None)
             return [{"role": r["role"], "content": r["content"]} for r in rows]
         except Exception:
             return []
