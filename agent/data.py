@@ -139,6 +139,10 @@ class Context:
         只产出摘要(写 ``self.memories``)并可收缩 ``self.raw_turns``;
         summarize 失败降级(保留旧摘要/水位,不抛)。
         """
+        # 先注入既有摘要:activate() 重建的 ctx memories=[]、续轮未达阈值时,
+        # 摘要前缀也不丢(等价旧 load 重注入);title 替换保幂等。
+        self._sync_summary_block()
+
         size = self.last_input_tokens
         if size <= 0:
             size = sum(len(m.content or "") for m in self.messages)
@@ -172,17 +176,21 @@ class Context:
             logger.warning("compress summarize failed, degrade: %s", e)
         # 不变式:未摘要的轮必在 raw 窗口(收缩窗口不得丢轮)
         self.raw_turns = max(window, total - self._summarized_turns)
-        if self._summary:
-            summary_block = MemoryBlock(
-                title="对话摘要", content=self._summary,
-                source="memory", order=5,
-            )
-            for i, b in enumerate(self.memories):
-                if b.title == "对话摘要":
-                    self.memories[i] = summary_block  # replace,非追加
-                    break
-            else:
-                self.memories.append(summary_block)
+        self._sync_summary_block()  # 本轮新摘要落块
+
+    def _sync_summary_block(self) -> None:
+        """把 ``_summary`` 刷新进 memories(同题替换,幂等)。空摘要不动。"""
+        if not self._summary:
+            return
+        block = MemoryBlock(
+            title="对话摘要", content=self._summary,
+            source="memory", order=5,
+        )
+        for i, b in enumerate(self.memories):
+            if b.title == "对话摘要":
+                self.memories[i] = block
+                return
+        self.memories.append(block)
 
 
 @dataclass
