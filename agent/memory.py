@@ -11,7 +11,7 @@ import jieba.analyse
 import jieba.posseg
 import psycopg2.extras
 
-from .data import Context, MemoryBlock, Message
+from .data import Context, MemoryBlock, Message, split_turns
 
 # CJK 字符检测（与 storage/postgres.py 保持一致）
 _CJK_RE = re.compile(r"[一-鿿㐀-䶿豈-﫿]")
@@ -30,6 +30,9 @@ class MemoryModule(ABC):
     @abstractmethod
     async def save(self, ctx: "Context") -> None:
         """收尾后:保存当前对话(LongTerm 额外提炼关键信息)。"""
+
+    async def compress(self, ctx: "Context") -> None:
+        """压缩上下文 -- 基类 no-op(不删源,只产出摘要 / 写 raw_turns)。"""
 
 
 class NullMemory(MemoryModule):
@@ -80,7 +83,7 @@ class ShortTermMemory(MemoryModule):
         if sid is None:
             return
         msgs = await asyncio.to_thread(
-            self._db.get_agent_messages, sid, self._window_size
+            self._db.get_agent_messages, sid, None
         )
         ctx.messages = [
             Message(role=m["role"], content=m["content"]) for m in msgs
@@ -258,20 +261,28 @@ class PgMemoryStorage(MemoryStorage):
 
 
 class LongTermMemory(ShortTermMemory):
-    """长期记忆 -- 继承 ShortTerm,叠加 agent_memories 检索/提炼。
+    """长期记忆 -- 继承 ShortTerm,叠加 agent_memories 检索/提炼 + 上下文压缩。
 
     记忆提取策略:
-    - 周期性: 每 N 轮对话后自动合并记忆
-    - 触发性: 检测到关键信息时即时存储
+    - 触发性: 检测到关键信息时即时存储(实体/长回复 -> fact)
+    - 压缩: 超阈值时把最老文本轮折进滚动摘要(_summary),写 ctx.raw_turns
     """
 
-    def __init__(self, db, mem_storage, window_size: int = 20, extract_interval: int = 5):
+    def __init__(self, db, mem_storage, summarize=None, window_size: int = 20,
+                 compress_threshold: float = 0.7, compress_target: float = 0.5,
+                 min_window: int = 2):
         super().__init__(db, window_size)
-        if extract_interval < 1:
-            raise ValueError("extract_interval must be >= 1")
+        if not compress_target < compress_threshold:
+            raise ValueError("compress_target must be < compress_threshold")
+        if min_window > window_size:
+            raise ValueError("min_window must be <= window_size")
         self._mem_storage = mem_storage
-        self._extract_interval = extract_interval
-        self._turn_count = 0
+        self.summarize = summarize
+        self._compress_threshold = compress_threshold
+        self._compress_target = compress_target
+        self._min_window = min_window
+        self._summary = ""
+        self._summarized_turns = 0
 
     async def load(self, ctx):
         await super().load(ctx)
@@ -289,12 +300,8 @@ class LongTermMemory(ShortTermMemory):
 
     async def save(self, ctx) -> int:
         n = await super().save(ctx)
-        if n > 0:  # 仅实际落库的轮次才计轮/提炼(freeze 重调不重复提取)
-            self._turn_count += 1
-            if self._should_extract(ctx):
-                await self._extract_and_store(ctx)
-            elif self._turn_count % self._extract_interval == 0:
-                await self._batch_merge(ctx)
+        if n > 0 and self._should_extract(ctx):  # 仅实际落库的轮次才提炼
+            await self._extract_and_store(ctx)
         return n
 
     def _build_search_query(self, user_input: str) -> str:
@@ -348,13 +355,50 @@ class LongTermMemory(ShortTermMemory):
             memory_type="fact",
         )
 
-    async def _batch_merge(self, ctx: Any) -> None:
-        """合并最近对话并存储摘要。"""
-        await self._mem_storage.save(
-            session_id=ctx.session_id,
-            content=ctx.final_output[:200],
-            memory_type="summary",
-        )
+    async def compress(self, ctx: "Context") -> None:
+        """压缩上下文:超阈值时把最老文本轮折进滚动摘要,不删 ``ctx.messages``。
+
+        只产出摘要(写 ``ctx.memories``)并可收缩 ``ctx.raw_turns``;
+        summarize 失败降级(保留旧摘要/水位,不抛)。
+        """
+        size = ctx.total_input_tokens
+        if size <= 0:
+            size = sum(len(m.content or "") for m in ctx.messages)
+        if size < self._compress_threshold * ctx.max_context_tokens:
+            return
+        if self.summarize is None:  # 无摘要器则只回设窗口,压缩无从谈起
+            ctx.raw_turns = self._window_size
+            return
+        turns = split_turns(ctx.messages)
+        total = len(turns)
+        window = self._window_size
+        try:
+            while (size >= self._compress_target * ctx.max_context_tokens
+                   and window > self._min_window):
+                overflow_end = total - window
+                # 只折新增溢出:从上次折到的位置开始,而非重折整个前缀
+                new_overflow = turns[self._summarized_turns:overflow_end]
+                if new_overflow:
+                    self._summary = await self.summarize(
+                        self._summary, new_overflow
+                    )
+                    self._summarized_turns = overflow_end
+                window = max(self._min_window, window // 2)
+        except Exception:
+            # 摘要失败:保留旧摘要与水位,降级不阻断对话
+            pass
+        ctx.raw_turns = window
+        if self._summary:
+            summary_block = MemoryBlock(
+                title="对话摘要", content=self._summary,
+                source="memory", order=5,
+            )
+            for i, b in enumerate(ctx.memories):
+                if b.title == "对话摘要":
+                    ctx.memories[i] = summary_block  # replace,非追加
+                    break
+            else:
+                ctx.memories.append(summary_block)
 
     @staticmethod
     def _format_memories(memories: list[dict]) -> str:

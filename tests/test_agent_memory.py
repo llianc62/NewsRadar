@@ -6,8 +6,14 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from agent.data import Context
-from agent.memory import LongTermMemory, MemoryModule, NullMemory, ShortTermMemory
+from agent.data import Context, Message
+from agent.memory import (
+    LongTermMemory,
+    MemoryModule,
+    NullMemory,
+    PgMemoryStorage,
+    ShortTermMemory,
+)
 
 
 # ── Fixtures ──────────────────────────────────────────────────
@@ -54,7 +60,7 @@ async def test_short_term_load_from_db(mock_db):
     assert len(ctx.messages) == 2
     assert ctx.messages[0].role == "user"
     assert ctx.messages[0].content == "old q"
-    mock_db.get_agent_messages.assert_called_once_with(1, 20)
+    mock_db.get_agent_messages.assert_called_once_with(1, None)
 
 
 @pytest.mark.asyncio
@@ -192,7 +198,7 @@ async def test_short_term_load_converts_str_session_id_to_int(mock_db):
     m = ShortTermMemory(mock_db)
     ctx = Context(session_id="5")
     await m.load(ctx)
-    mock_db.get_agent_messages.assert_called_once_with(5, 20)
+    mock_db.get_agent_messages.assert_called_once_with(5, None)
     sid = mock_db.get_agent_messages.call_args.args[0]
     assert isinstance(sid, int)
 
@@ -283,31 +289,6 @@ async def test_long_term_save_extracts_on_long_output_no_entity(mock_db, mock_me
 
 
 @pytest.mark.asyncio
-async def test_long_term_save_batch_merge_on_interval(mock_db, mock_mem_storage):
-    """save() on extract_interval turn without extraction triggers _batch_merge (summary).
-
-    每轮模拟需追加新消息(增量水位按消息推进),同一批消息重复 save
-    第二次会因无 delta 跳过。
-    """
-    from agent.data import Message
-
-    m = LongTermMemory(mock_db, mock_mem_storage, extract_interval=2)
-    ctx = Context(session_id="1", user_input="普通文本无实体")
-    ctx.messages = [Message(role="assistant", content="短回复")]
-
-    # Turn 1: no extraction (short output, no entity), not interval -> no save
-    await m.save(ctx)
-    mock_mem_storage.save.assert_not_awaited()
-
-    # Turn 2: append new turn messages, no extraction but _turn_count % 2 == 0 -> _batch_merge
-    ctx.messages += [Message(role="user", content="q2"),
-                     Message(role="assistant", content="短回复2")]
-    await m.save(ctx)
-    mock_mem_storage.save.assert_awaited_once()
-    assert mock_mem_storage.save.call_args.kwargs.get("memory_type") == "summary"
-
-
-@pytest.mark.asyncio
 async def test_long_term_save_no_reextract_when_already_saved(mock_db, mock_mem_storage):
     """freeze 重调(本轮已存)不重复落库、不重复提炼长期记忆。"""
     from agent.data import Message
@@ -338,3 +319,118 @@ async def test_long_term_save_no_attribute_error(mock_db, mock_mem_storage):
     # Must not raise AttributeError
     await m.save(ctx)
     assert not hasattr(ctx, "assistant_output")  # field deleted (spec 2.2)
+
+
+# ── LongTermMemory.compress (context compression) ──────────────
+
+
+@pytest.mark.asyncio
+async def test_compress_noop_under_threshold(mock_db):
+    calls = []
+
+    async def summarize(s, o):
+        calls.append(1)
+        return ""
+
+    mem = LongTermMemory(mock_db, PgMemoryStorage(mock_db), summarize=summarize,
+                         window_size=20, compress_threshold=0.9)
+    ctx = Context(session_id="1", max_context_tokens=100000)
+    msgs = [Message(role="user", content="hi"),
+            Message(role="assistant", content="yo")]
+    ctx.messages = msgs
+    await mem.compress(ctx)
+    # 未超阈值：ctx.messages 原样，summarize 未被调
+    assert calls == []
+    assert ctx.messages == msgs
+    assert ctx.memories == []
+
+
+@pytest.mark.asyncio
+async def test_compress_does_not_mutate_messages(mock_db):
+    async def summarize(s, o):
+        return "摘要文本"
+
+    mem = LongTermMemory(mock_db, PgMemoryStorage(mock_db), summarize=summarize,
+                         window_size=2, min_window=1,
+                         compress_threshold=0.9, compress_target=0.1)
+    ctx = Context(session_id="1", max_context_tokens=100000)
+    ctx.total_input_tokens = 95000  # 触发压缩
+    ctx.messages = [
+        Message(role="user", content="q1"),
+        Message(role="assistant", content="a1", tool_calls=[{"id": "c1"}]),
+        Message(role="tool", tool_call_id="c1", name="t", content="结果"),
+        Message(role="assistant", content="final1"),
+        Message(role="user", content="q2"),
+        Message(role="assistant", content="a2"),
+        Message(role="user", content="q3"),
+        Message(role="assistant", content="a3"),
+    ]
+    before = ctx.messages
+    await mem.compress(ctx)
+
+    # ctx.messages 全量 append-only，内容不变
+    assert ctx.messages is before
+    assert [m.content for m in ctx.messages] == \
+        ["q1", "a1", "结果", "final1", "q2", "a2", "q3", "a3"]
+    # summary 写入 ctx.memories、raw_turns 被设为有效窗口
+    summaries = [b for b in ctx.memories if b.title == "对话摘要"]
+    assert len(summaries) == 1
+    assert summaries[0].content == "摘要文本"
+    assert summaries[0].source == "memory"
+    assert summaries[0].order == 5
+    assert ctx.raw_turns == 1
+
+    # 二次压缩不重复追加摘要块（replace 语义）
+    await mem.compress(ctx)
+    assert len([b for b in ctx.memories if b.title == "对话摘要"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_compress_summarizes_overflow_once(mock_db):
+    calls = []
+
+    async def summarize(s, o):
+        calls.append((s, len(o)))
+        return "摘要"
+
+    mem = LongTermMemory(mock_db, PgMemoryStorage(mock_db), summarize=summarize,
+                         window_size=2, min_window=1,
+                         compress_threshold=0.9, compress_target=0.1)
+    ctx = Context(session_id="1", max_context_tokens=100000)
+    ctx.total_input_tokens = 95000  # 触发压缩
+    ctx.messages = [
+        Message(role="user", content="q1"),
+        Message(role="assistant", content="a1"),
+        Message(role="user", content="q2"),
+        Message(role="assistant", content="a2"),
+        Message(role="user", content="q3"),
+        Message(role="assistant", content="a3"),
+    ]
+    await mem.compress(ctx)
+    assert calls == [("", 1)]  # 只折一次、只折溢出
+    await mem.compress(ctx)     # 再压无新增溢出 → 不再调
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_compress_summary_failure_degrades(mock_db):
+    async def boom(s, o):
+        raise RuntimeError("llm down")
+
+    mem = LongTermMemory(mock_db, PgMemoryStorage(mock_db), summarize=boom,
+                         window_size=2, min_window=1,
+                         compress_threshold=0.9, compress_target=0.1)
+    ctx = Context(session_id="1", max_context_tokens=100000)
+    ctx.total_input_tokens = 95000
+    ctx.messages = [
+        Message(role="user", content="q1"),
+        Message(role="assistant", content="a1"),
+        Message(role="user", content="q2"),
+        Message(role="assistant", content="a2"),
+        Message(role="user", content="q3"),
+        Message(role="assistant", content="a3"),
+    ]
+    await mem.compress(ctx)     # 不抛
+    assert mem._summary == ""           # 保留旧摘要(空)
+    assert mem._summarized_turns == 0   # 水位移未动
+    assert ctx.memories == []           # 无摘要块
