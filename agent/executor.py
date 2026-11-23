@@ -444,7 +444,9 @@ class ReActExecutor(Executor):
 
     # ── 工具执行 (Task 8) ──────────────────────────────────────
 
-    async def _execute_tool(self, tc: dict, ctx: Context) -> Message:
+    async def _execute_tool(
+        self, tc: dict, ctx: Context, cap: int | None = None,
+    ) -> Message:
         name, args = tc["name"], tc.get("args", {})
         for h in self._hooks:
             try:
@@ -469,14 +471,16 @@ class ReActExecutor(Executor):
                     tr.success = False
         tr.timing_ms = int((time.monotonic() - start) * 1000)
 
-        # 结果上限预算感知:append 后 size 恒 <= threshold
-        cap = MAX_LEN
-        if ctx.last_input_tokens > 0:
-            # shortcut: 预算按 token 计,cap 作用在字符串上(保守近似),
-            # 接入真实 tokenizer 时可改为按 token 截断。
-            cap = min(MAX_LEN, max(
-                0, int(ctx.compress_threshold * ctx.max_context_tokens)
-                - ctx.last_input_tokens))
+        # 结果上限预算感知:append 后 size 恒 <= threshold。
+        # 调用方(单轮多工具)传入累计感知的 cap;单独调用时退化为本轮全预算。
+        if cap is None:
+            cap = MAX_LEN
+            if ctx.last_input_tokens > 0:
+                # shortcut: 预算按 token 计,cap 作用在字符串上(保守近似),
+                # 接入真实 tokenizer 时可改为按 token 截断。
+                cap = min(MAX_LEN, max(
+                    0, int(ctx.compress_threshold * ctx.max_context_tokens)
+                    - ctx.last_input_tokens))
         tr.result = self._normalize_tool_result(tr.result, cap) if tr.success else tr.result
         content = tr.result if tr.success else f"[Error] {tr.error}"
         tool_msg = Message(
@@ -550,19 +554,26 @@ class ReActExecutor(Executor):
         OpenAI/DeepSeek 以 400 拒绝,故 CancelledError 时为未回填的
         tool_call 补中断占位消息。
         """
+        budget = int(ctx.compress_threshold * ctx.max_context_tokens)
+        added = 0  # 本轮已 append 字符数(≈token,保守近似)
         try:
             for tc in tool_calls:
                 if (ctx.last_input_tokens > 0
-                        and ctx.last_input_tokens
-                        >= ctx.compress_threshold * ctx.max_context_tokens):
+                        and ctx.last_input_tokens >= budget):
                     # 预算已满:不执行,回填停手提示,逼模型基于已有信息作答
                     ctx.messages.append(Message(
                         role="tool", tool_call_id=tc.get("id", ""),
                         content=_CONTEXT_CAP_RESULT, name=tc.get("name", ""),
                     ))
                     continue
-                msg = await self._execute_tool(tc, ctx)
+                cap = MAX_LEN
+                if ctx.last_input_tokens > 0:
+                    # 同轮多工具共享剩余预算:减去已 append 的字符,防叠加过冲
+                    cap = min(MAX_LEN, max(
+                        0, budget - ctx.last_input_tokens - added))
+                msg = await self._execute_tool(tc, ctx, cap=cap)
                 ctx.messages.append(msg)
+                added += len(msg.content or "")
         except asyncio.CancelledError:
             answered = {m.tool_call_id for m in ctx.messages if m.role == "tool"}
             for tc in tool_calls:
@@ -646,6 +657,7 @@ class ReActExecutor(Executor):
             finish_reason = (ai.response_metadata or {}).get("finish_reason", "")
             usage = _ai_usage_to_dict(ai)
             if usage:
+                ctx.last_input_tokens = usage.get("prompt_tokens", 0)
                 ctx.total_input_tokens += usage.get("prompt_tokens", 0)
                 ctx.total_output_tokens += usage.get("completion_tokens", 0)
 
