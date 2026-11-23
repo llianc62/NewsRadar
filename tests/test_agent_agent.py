@@ -430,6 +430,7 @@ class TestReActExecutor:
         memory = AsyncMock(spec=MemoryModule)
         memory.load = AsyncMock(return_value=None)
         memory.save = AsyncMock(return_value=None)
+        memory.compress = AsyncMock(return_value=None)
         executor = ReActExecutor(brain=mock_hub_with_tools, memory=memory)
         ctx = Context(user_input="hello", system_prompt="You are a bot.")
 
@@ -606,6 +607,7 @@ def mock_memory():
     memory = MagicMock(spec=MemoryModule)
     memory.load = AsyncMock(return_value=None)
     memory.save = AsyncMock(return_value=None)
+    memory.compress = AsyncMock(return_value=None)
     return memory
 
 
@@ -1120,3 +1122,117 @@ async def test_run_stream_cancel_appends_partial_assistant(mock_brain):
 
     assert ctx.final_output == "par"     # partial 已入 messages
     assert saved == ["par"]              # _finalize 存的是 partial
+
+
+# ── Task 4: _prepare 压缩 + 视图派生 + 大小感知停手 ──────────────
+
+
+@pytest.mark.asyncio
+async def test_prepare_calls_memory_compress(mock_brain):
+    """_prepare 在 append user 之后调用一次 memory.compress(ctx)。"""
+    mock_brain.chat.return_value = make_ai(content="answer", tool_calls=[])
+
+    class CompressMemory(NullMemory):
+        def __init__(self):
+            self.compress_calls = 0
+            self.n_at_call = 0
+            self.last_role_at_call = None
+
+        async def compress(self, ctx):
+            self.compress_calls += 1
+            self.n_at_call = len(ctx.messages)
+            self.last_role_at_call = ctx.messages[-1].role if ctx.messages else None
+
+    mem = CompressMemory()
+    ex = ReActExecutor(brain=mock_brain, memory=mem)
+    ctx = Context(user_input="hi")
+    await ex.run(ctx)
+
+    assert mem.compress_calls == 1
+    assert mem.last_role_at_call == "user"   # user 先 append 再压缩
+    assert mem.n_at_call == 1
+
+
+def test_build_llm_messages_filters_old_tool_results_and_window():
+    """视图派生:只保留最近 raw_turns 轮;已完成轮滤掉 tool/tool_calls。"""
+    ex = ReActExecutor(brain=None, memory=NullMemory())
+    ctx = Context(user_input="current", raw_turns=2)
+    ctx.messages = [
+        # turn1(最老,应被窗口裁掉)
+        Message(role="user", content="turn1"),
+        Message(role="assistant", content=None,
+                tool_calls=[{"name": "t", "args": {}, "id": "c1"}]),
+        Message(role="tool", tool_call_id="c1", content="old tool result", name="t"),
+        Message(role="assistant", content="answer1"),
+        # turn2(窗口内已完成轮,滤掉工具中间步)
+        Message(role="user", content="turn2"),
+        Message(role="assistant", content=None,
+                tool_calls=[{"name": "t", "args": {}, "id": "c2"}]),
+        Message(role="tool", tool_call_id="c2", content="inwindow tool result", name="t"),
+        Message(role="assistant", content="answer2"),
+        # turn3(当前轮,原样保留)
+        Message(role="user", content="current"),
+    ]
+    before = ctx.messages
+    before_len = len(ctx.messages)
+
+    msgs = ex._build_llm_messages(ctx)
+    contents = [m.get("content") for m in msgs]
+
+    # 最老一轮整体消失
+    assert "turn1" not in contents
+    assert "answer1" not in contents
+    # 已完成轮只留 user + 最终 assistant,工具结果被滤
+    assert "turn2" in contents and "answer2" in contents
+    assert "inwindow tool result" not in contents
+    assert not any(m["role"] == "tool" for m in msgs)
+    # 当前轮原样(末尾)
+    assert contents[-1] == "current"
+    # ctx.messages 只增不删,视图派生不改源
+    assert ctx.messages is before
+    assert len(ctx.messages) == before_len
+
+
+@pytest.mark.asyncio
+async def test_tool_stop_when_context_over_threshold(mock_brain, mock_tools):
+    """last_input_tokens 达阈值时不再执行工具,回填"上下文预算"结果。"""
+    ex = ReActExecutor(brain=mock_brain, memory=NullMemory(), tools=mock_tools)
+    ctx = Context(user_input="hi")
+    ctx.last_input_tokens = int(ctx.compress_threshold * ctx.max_context_tokens)
+
+    tc = {"name": "search_news", "args": {}, "id": "c1"}
+    await ex._execute_tool_calls([tc], ctx)
+
+    assert mock_tools.execute.await_count == 0
+    tool_msgs = [m for m in ctx.messages if m.role == "tool"]
+    assert len(tool_msgs) == 1
+    assert "上下文预算" in tool_msgs[0].content or "基于已有信息" in tool_msgs[0].content
+
+
+@pytest.mark.asyncio
+async def test_last_input_tokens_set_from_usage(mock_brain):
+    """usage.prompt_tokens 记为 last_input_tokens(赋值),total 仍累加。"""
+    ai = AIMessage(content="answer", usage_metadata={
+        "input_tokens": 1234, "output_tokens": 10, "total_tokens": 1244,
+    })
+    mock_brain.chat.return_value = ai
+    ex = ReActExecutor(brain=mock_brain, memory=NullMemory())
+    ctx = Context(user_input="hi")
+    await ex.run(ctx)
+
+    assert ctx.last_input_tokens == 1234
+    assert ctx.total_input_tokens == 1234
+
+
+@pytest.mark.asyncio
+async def test_tool_result_truncated_to_budget(mock_tools):
+    """结果上限 = min(MAX_LEN, threshold - 执行前 size),非固定 MAX_LEN。"""
+    mock_tools.execute.return_value = "x" * 5000
+    ex = ReActExecutor(brain=None, memory=NullMemory(), tools=mock_tools)
+    ctx = Context(user_input="hi", max_context_tokens=1000, compress_threshold=0.7)
+    ctx.last_input_tokens = 600  # 剩余预算 700-600=100
+
+    msg = await ex._execute_tool({"name": "f", "args": {}, "id": "c1"}, ctx)
+
+    assert len(msg.content) < 500           # 远小于 5000 原始结果
+    assert "[截断" in msg.content

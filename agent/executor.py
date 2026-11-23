@@ -18,7 +18,7 @@ from typing import Any
 
 from .model_hub import ModelHub
 from .memory import MemoryModule, NullMemory
-from .data import Context, Message, ToolResult
+from .data import Context, Message, ToolResult, split_turns, turn_text
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +29,15 @@ logger = logging.getLogger(__name__)
 _TOOL_CAP_RESULT = (
     "工具调用轮次已达上限，此工具未执行。请基于已获取的信息直接回答，不要再尝试调用工具。"
 )
+
+#: 上下文预算(``compress_threshold × max_context_tokens``)已满时的停手结果。
+#: 与 ``_TOOL_CAP_RESULT``(轮次上限)原因不同:这里是 token 预算告急。
+_CONTEXT_CAP_RESULT = (
+    "[Context 上限] 已达上下文预算，请基于已有信息直接作答，不要再调用工具。"
+)
+
+#: 单条工具结果字符硬上限(未触预算时的固定常量)。
+MAX_LEN = 16384
 
 
 def _chunk_text(chunk: Any) -> str:
@@ -289,22 +298,33 @@ class ReActExecutor(Executor):
             except Exception as e:
                 logger.warning("knowledge.search failed, degrade: %s", e)
         ctx.messages.append(Message(role="user", content=ctx.user_input))
+        await self._memory.compress(ctx)
 
     # ── LLM 消息拼装 ───────────────────────────────────────────
 
     def _build_llm_messages(self, ctx: Context) -> list[dict]:
-        """每轮 LLM 调用前拼装消息列表。
+        """视图派生(不删 ``ctx.messages``):system + memories + 最近窗口。
 
-        顺序: system_prompt -> memories(按 order 升序,每个拼成 system 块)
-              -> messages(跨轮累积的完整对话,含 tool_calls 转换)。
+        只保留最近 ``ctx.raw_turns`` 轮;已完成轮投影为 user+final assistant
+        纯文本(滤掉 tool/tool_calls/reasoning),当前轮原样保留以维持工具
+        调用配对(API 强制)。``ctx.messages`` 全程只增不删。
         """
         msgs: list[dict] = []
         if ctx.system_prompt:
             msgs.append({"role": "system", "content": ctx.system_prompt})
         for mb in sorted(ctx.memories, key=lambda m: m.order):
             msgs.append({"role": "system", "content": f"## {mb.title}\n{mb.content}"})
-        for m in ctx.messages:
-            msgs.append(self._message_to_dict(m))
+        turns = split_turns(ctx.messages)
+        kept = turns[-ctx.raw_turns:] if ctx.raw_turns > 0 else []
+        if kept:
+            for turn in kept[:-1]:
+                u, a = turn_text(turn)
+                if u:
+                    msgs.append({"role": "user", "content": u})
+                if a:
+                    msgs.append({"role": "assistant", "content": a})
+            for m in kept[-1]:
+                msgs.append(self._message_to_dict(m))
         return msgs
 
     @staticmethod
@@ -353,6 +373,7 @@ class ReActExecutor(Executor):
         finish_reason = (ai.response_metadata or {}).get("finish_reason", "")
         usage = _ai_usage_to_dict(ai)
         if usage:
+            ctx.last_input_tokens = usage.get("prompt_tokens", 0)
             ctx.total_input_tokens += usage.get("prompt_tokens", 0)
             ctx.total_output_tokens += usage.get("completion_tokens", 0)
         return ai, tool_calls, finish_reason
@@ -448,7 +469,15 @@ class ReActExecutor(Executor):
                     tr.success = False
         tr.timing_ms = int((time.monotonic() - start) * 1000)
 
-        tr.result = self._normalize_tool_result(tr.result) if tr.success else tr.result
+        # 结果上限预算感知:append 后 size 恒 <= threshold
+        cap = MAX_LEN
+        if ctx.last_input_tokens > 0:
+            # shortcut: 预算按 token 计,cap 作用在字符串上(保守近似),
+            # 接入真实 tokenizer 时可改为按 token 截断。
+            cap = min(MAX_LEN, max(
+                0, int(ctx.compress_threshold * ctx.max_context_tokens)
+                - ctx.last_input_tokens))
+        tr.result = self._normalize_tool_result(tr.result, cap) if tr.success else tr.result
         content = tr.result if tr.success else f"[Error] {tr.error}"
         tool_msg = Message(
             role="tool", tool_call_id=tr.tool_call_id,
@@ -523,6 +552,15 @@ class ReActExecutor(Executor):
         """
         try:
             for tc in tool_calls:
+                if (ctx.last_input_tokens > 0
+                        and ctx.last_input_tokens
+                        >= ctx.compress_threshold * ctx.max_context_tokens):
+                    # 预算已满:不执行,回填停手提示,逼模型基于已有信息作答
+                    ctx.messages.append(Message(
+                        role="tool", tool_call_id=tc.get("id", ""),
+                        content=_CONTEXT_CAP_RESULT, name=tc.get("name", ""),
+                    ))
+                    continue
                 msg = await self._execute_tool(tc, ctx)
                 ctx.messages.append(msg)
         except asyncio.CancelledError:
@@ -656,11 +694,12 @@ class ReActExecutor(Executor):
     # ── 工具结果归一化 ──────────────────────────────────────────
 
     @staticmethod
-    def _normalize_tool_result(raw: str) -> str:
+    def _normalize_tool_result(raw: str, max_len: int = MAX_LEN) -> str:
         """归一化工具返回结果，确保对 LLM 友好。
 
         先整体解析 + 展平，最后再对纯文本截断——绝不能先截断原始 JSON
         （会产出非法 JSON、丢失分页元数据如 get_hot_topics 的 next_offset）。
+        ``max_len`` 由调用方按剩余 token 预算传入，默认 ``MAX_LEN``。
         """
         try:
             obj = json.loads(raw)
@@ -684,10 +723,9 @@ class ReActExecutor(Executor):
             text = raw
 
         # 展平后再截断（够容纳 get_hot_topics 30 条热点完整展平）
-        MAX_LEN = 16384
-        if len(text) > MAX_LEN:
-            text = text[:MAX_LEN] + (
-                f"\n\n[截断: 结果过长 ({len(text)} 字符)，仅保留前 {MAX_LEN} 字符]"
+        if len(text) > max_len:
+            text = text[:max_len] + (
+                f"\n\n[截断: 结果过长 ({len(text)} 字符)，仅保留前 {max_len} 字符]"
             )
         return text
 

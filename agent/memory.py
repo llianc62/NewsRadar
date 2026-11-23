@@ -365,7 +365,7 @@ class LongTermMemory(ShortTermMemory):
         只产出摘要(写 ``ctx.memories``)并可收缩 ``ctx.raw_turns``;
         summarize 失败降级(保留旧摘要/水位,不抛)。
         """
-        size = ctx.total_input_tokens
+        size = ctx.last_input_tokens
         if size <= 0:
             size = sum(len(m.content or "") for m in ctx.messages)
         if size < self._compress_threshold * ctx.max_context_tokens:
