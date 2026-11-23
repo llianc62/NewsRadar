@@ -34,13 +34,13 @@ def integration_pg_db():
 @pytest.fixture
 def storage(integration_pg_db):
     """返回一个 PgMemoryStorage 实例，每测试后清理数据。"""
-    _storage = PgMemoryStorage(db=integration_pg_db, agent_name="test_agent")
+    _storage = PgMemoryStorage(db=integration_pg_db, memory_id="test_agent")
     yield _storage
     # 测试后清理：删除本 agent 的所有记忆
     with integration_pg_db.get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute(
-                "DELETE FROM agent_memories WHERE agent_name = %s",
+                "DELETE FROM agent_memories WHERE memory_id = %s",
                 ("test_agent",),
             )
 
@@ -101,7 +101,7 @@ class TestPgMemoryStorageIntegration:
     @pytest.mark.asyncio
     async def test_search_respects_agent_name(self, storage, integration_pg_db):
         """不同 agent_name 应彼此隔离，互不可见。"""
-        other = PgMemoryStorage(db=integration_pg_db, agent_name="other_agent")
+        other = PgMemoryStorage(db=integration_pg_db, memory_id="other_agent")
         results = await other.search("python", top_k=5)
         assert len(results) == 0
 
