@@ -378,7 +378,7 @@ async def test_compress_does_not_mutate_messages(mock_db):
     assert summaries[0].content == "摘要文本"
     assert summaries[0].source == "memory"
     assert summaries[0].order == 5
-    assert ctx.raw_turns == 1
+    assert ctx.raw_turns == 2
 
     # 二次压缩不重复追加摘要块（replace 语义）
     await mem.compress(ctx)
@@ -434,3 +434,35 @@ async def test_compress_summary_failure_degrades(mock_db):
     assert mem._summary == ""           # 保留旧摘要(空)
     assert mem._summarized_turns == 0   # 水位移未动
     assert ctx.memories == []           # 无摘要块
+
+
+@pytest.mark.asyncio
+async def test_compress_no_gap_after_halving(mock_db):
+    """收缩窗口后必须满覆盖:未摘要的轮都在 raw 窗口内(不丢结论)。
+
+    window_size=4 -> halve 到 min_window=2,但只折到 total-4;若 raw_turns
+    只用 halve 后的 2,中间 2 轮会消失。修复后 raw_turns 必须等于
+    max(window, total - _summarized_turns)。
+    """
+    calls = []
+
+    async def summarize(s, texts):
+        calls.append((s, list(texts)))
+        return "摘要"
+
+    mem = LongTermMemory(mock_db, PgMemoryStorage(mock_db), summarize=summarize,
+                         window_size=4, min_window=2,
+                         compress_threshold=0.9, compress_target=0.1)
+    ctx = Context(session_id="1", max_context_tokens=100000)
+    ctx.total_input_tokens = 95000  # 触发压缩
+    for i in range(6):
+        ctx.messages += [Message(role="user", content=f"q{i}"),
+                         Message(role="assistant", content=f"a{i}")]
+
+    await mem.compress(ctx)
+
+    # 只折了越过 window=4 的最老 2 轮,且已投影为纯文本(工具结果丢弃)
+    assert calls == [("", ["用户: q0\n助手: a0", "用户: q1\n助手: a1"])]
+    assert mem._summarized_turns == 2
+    # 不变式: 6 轮 - 已摘要 2 轮 = 4 轮必须留在 raw 窗口
+    assert ctx.raw_turns == 4
