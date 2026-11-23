@@ -80,7 +80,20 @@ async def test_short_term_save(mock_db):
     ctx.messages = [Message(role="assistant", content="a")]
     n = await m.save(ctx)
     assert n == 1
-    mock_db.save_agent_message.assert_called_once_with(1, "assistant", "a")
+    mock_db.save_agent_message.assert_called_once_with(
+        1, "assistant", "a", agent_id="0")
+
+
+@pytest.mark.asyncio
+async def test_short_term_save_passes_agent_id(mock_db):
+    """save 落库时把构造时的 agent_id 贯通到 save_agent_message。"""
+    m = ShortTermMemory(mock_db, agent_id="agent-7")
+    ctx = Context(session_id="1", user_input="q")
+    m._saved_up_to = 0
+    ctx.messages = [Message(role="assistant", content="hi")]
+    await m.save(ctx)
+    mock_db.save_agent_message.assert_called_once_with(
+        1, "assistant", "hi", agent_id="agent-7")
 
 
 @pytest.mark.asyncio
@@ -99,7 +112,8 @@ async def test_short_term_save_incremental_idempotent(mock_db):
     n = await m.save(ctx)            # _finalize:写 a1(跳过 user)
     assert n == 1
     assert await m.save(ctx) == 0    # freeze 重调:无 delta,no-op
-    mock_db.save_agent_message.assert_called_once_with(1, "assistant", "a1")
+    mock_db.save_agent_message.assert_called_once_with(
+        1, "assistant", "a1", agent_id="0")
 
     # 新一轮消息追加后,只写新增 assistant(跳过 user/tool)
     ctx.messages += [
@@ -109,7 +123,8 @@ async def test_short_term_save_incremental_idempotent(mock_db):
     ]
     assert await m.save(ctx) == 1
     assert mock_db.save_agent_message.call_count == 2
-    mock_db.save_agent_message.assert_called_with(1, "assistant", "a2")
+    mock_db.save_agent_message.assert_called_with(
+        1, "assistant", "a2", agent_id="0")
 
 
 @pytest.mark.asyncio

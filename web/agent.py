@@ -299,8 +299,11 @@ async def _start_chat(
     # 接口层落库 user(接收即存;失败降级不阻断对话)
     if sess.db is not None:
         try:
+            key = sess.current_key or "chat"
+            agent_id = key[len("agent:"):] if key.startswith("agent:") else "0"
             await asyncio.to_thread(
-                sess.db.save_agent_message, sess.session_id, "user", message)
+                sess.db.save_agent_message, sess.session_id, "user", message,
+                agent_id=agent_id)
         except Exception as e:
             print(f"[Agent] user 消息落库失败(降级): {e}")
 

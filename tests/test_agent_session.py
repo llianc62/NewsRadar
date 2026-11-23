@@ -423,11 +423,13 @@ class _CaptureDB:
 
     def __init__(self):
         self.saved = []
+        self.saved_agent_ids = []
         self.messages = []
 
     def save_agent_message(self, sid, role, content, agent_id="0",
                            model_version=""):
         self.saved.append((sid, role, content))
+        self.saved_agent_ids.append(agent_id)
 
     def get_agent_messages(self, sid, limit=50):
         return list(self.messages)
@@ -500,6 +502,44 @@ async def test_start_chat_uses_current_agent_after_switch(monkeypatch):
                            running_mode="normal", app_state=_FakeAppState())
     await ct.task
     assert ct.buffer == "from-b"
+
+
+@pytest.mark.asyncio
+async def test_start_chat_user_row_carries_agent_id(monkeypatch):
+    """当前 agent 为 "agent:<id>" 时,user 落库带该 id。"""
+    monkeypatch.setattr("web.agent._sessions", {})
+    db = _CaptureDB()
+    sess = get_session(1, db=db)
+    switched = _FakeAgent(["hi"])
+    sess.current_agent = switched
+    sess.current_key = "agent:abc"
+    sess.agents["agent:abc"] = switched
+
+    async def fail_build(state):
+        raise AssertionError("不应重新构建")
+
+    monkeypatch.setattr("web.agent._build_chat_agent", fail_build)
+    ct = await _start_chat(sess, "hello", model_name="quick",
+                           running_mode="normal", app_state=_FakeAppState())
+    await ct.task
+    assert db.saved_agent_ids == ["abc"]
+
+
+@pytest.mark.asyncio
+async def test_start_chat_user_row_default_agent_id_zero(monkeypatch):
+    """默认助手(current_key="chat")时,user 落库 agent_id 为 "0"。"""
+    monkeypatch.setattr("web.agent._sessions", {})
+    db = _CaptureDB()
+    sess = get_session(1, db=db)
+    default_agent = _FakeAgent(["hi"])
+    sess.current_agent = default_agent
+    sess.current_key = "chat"
+    sess.agents["chat"] = default_agent
+
+    ct = await _start_chat(sess, "hello", model_name="quick",
+                           running_mode="normal", app_state=_FakeAppState())
+    await ct.task
+    assert db.saved_agent_ids == ["0"]
 
 
 # ── _switch_agent: freeze 旧 -> build/复用 -> activate 新 ─────────

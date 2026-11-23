@@ -47,11 +47,12 @@ class ShortTermMemory(Memory):
     任意并存不重复 INSERT;单条失败时水位停在失败处,重试只补剩余。
     """
 
-    def __init__(self, db, window_size: int = 20):
+    def __init__(self, db, window_size: int = 20, agent_id: str = "0"):
         if window_size < 1:
             raise ValueError("window_size must be >= 1")
         self._db = db
         self._window_size = window_size
+        self._agent_id = agent_id
         self._saved_up_to = 0
 
     @staticmethod
@@ -103,7 +104,8 @@ class ShortTermMemory(Memory):
             m = ctx.messages[i]
             if m.role == "assistant" and m.content and m.content.strip():
                 await asyncio.to_thread(
-                    self._db.save_agent_message, sid, "assistant", m.content
+                    self._db.save_agent_message, sid, "assistant", m.content,
+                    agent_id=self._agent_id,
                 )
                 written += 1
             self._saved_up_to = i + 1
