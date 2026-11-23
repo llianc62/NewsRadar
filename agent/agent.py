@@ -233,7 +233,9 @@ class DefaultAgent:
     ) -> AsyncIterator[str]:
         """流式版本 -- 逐 token 返回 LLM 输出。"""
         ctx = await self._get_or_create_ctx(user_input, session_id, model_name)
-        async for token in self.executor.run_stream(ctx):
-            yield token
-        self._ctx_summary = ctx._summary
-        self._ctx_summarized_turns = ctx._summarized_turns
+        try:
+            async for token in self.executor.run_stream(ctx):
+                yield token
+        finally:
+            self._ctx_summary = ctx._summary
+            self._ctx_summarized_turns = ctx._summarized_turns

@@ -1496,3 +1496,24 @@ async def test_activate_survives_summary():
     await agent.activate("1")
     assert agent._ctx._summary == "滚动摘要"      # 镜像播种新 ctx
     assert agent._ctx._summarized_turns == 1      # 水位不回退
+
+
+@pytest.mark.asyncio
+async def test_compress_injects_summary_block_under_threshold():
+    """未达阈值也要把摘要块注入 memories——否则 activate 后摘要对 LLM 不可见。"""
+    async def summarize(old, texts):
+        return "滚动摘要"
+
+    ctx = Context(session_id="1", max_context_tokens=100000, summarize=summarize)
+    ctx._summary = "既有摘要"
+    ctx.messages = [Message(role="user", content="hi")]
+    ctx.last_input_tokens = 10  # 远低于阈值
+
+    await ctx.compress()  # 早退分支
+    blocks = [b for b in ctx.memories if b.title == "对话摘要"]
+    assert len(blocks) == 1
+    assert blocks[0].content == "既有摘要"
+    assert blocks[0].order == 5
+
+    await ctx.compress()  # 幂等:同题替换,不追加
+    assert len([b for b in ctx.memories if b.title == "对话摘要"]) == 1
