@@ -11,7 +11,7 @@ import jieba.analyse
 import jieba.posseg
 import psycopg2.extras
 
-from .data import Context, MemoryBlock, Message, split_turns
+from .data import Context, MemoryBlock, Message, split_turns, turn_text
 
 # CJK 字符检测（与 storage/postgres.py 保持一致）
 _CJK_RE = re.compile(r"[一-鿿㐀-䶿豈-﫿]")
@@ -271,6 +271,10 @@ class LongTermMemory(ShortTermMemory):
     def __init__(self, db, mem_storage, summarize=None, window_size: int = 20,
                  compress_threshold: float = 0.7, compress_target: float = 0.5,
                  min_window: int = 2):
+        """``summarize(old_summary: str, overflow_texts: list[str]) -> str``
+
+        把溢出轮文本(每轮一个投影字符串,工具结果/工具调用丢弃)合并进滚动摘要;None 则不压缩。
+        """
         super().__init__(db, window_size)
         if not compress_target < compress_threshold:
             raise ValueError("compress_target must be < compress_threshold")
@@ -379,15 +383,17 @@ class LongTermMemory(ShortTermMemory):
                 # 只折新增溢出:从上次折到的位置开始,而非重折整个前缀
                 new_overflow = turns[self._summarized_turns:overflow_end]
                 if new_overflow:
-                    self._summary = await self.summarize(
-                        self._summary, new_overflow
-                    )
+                    texts = [
+                        self._render_turn(*turn_text(t)) for t in new_overflow
+                    ]
+                    self._summary = await self.summarize(self._summary, texts)
                     self._summarized_turns = overflow_end
                 window = max(self._min_window, window // 2)
         except Exception:
             # 摘要失败:保留旧摘要与水位,降级不阻断对话
             pass
-        ctx.raw_turns = window
+        # 不变式:未摘要的轮必在 raw 窗口(收缩窗口不得丢轮)
+        ctx.raw_turns = max(window, total - self._summarized_turns)
         if self._summary:
             summary_block = MemoryBlock(
                 title="对话摘要", content=self._summary,
@@ -399,6 +405,16 @@ class LongTermMemory(ShortTermMemory):
                     break
             else:
                 ctx.memories.append(summary_block)
+
+    @staticmethod
+    def _render_turn(user: str, assistant: str) -> str:
+        """把一轮投影为纯文本(丢弃工具结果/工具调用),空半截省略。"""
+        parts = []
+        if user:
+            parts.append(f"用户: {user}")
+        if assistant:
+            parts.append(f"助手: {assistant}")
+        return "\n".join(parts)
 
     @staticmethod
     def _format_memories(memories: list[dict]) -> str:
