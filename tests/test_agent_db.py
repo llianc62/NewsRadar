@@ -128,6 +128,7 @@ class TestGetAgentMessages:
         pg_agent.get_agent_messages(1, limit=None)
         sql, params = capture_sql(mock_cursor)
         assert "LIMIT" not in sql
+        assert "ORDER BY created_at ASC" in sql
         assert params == (1,)
 
 

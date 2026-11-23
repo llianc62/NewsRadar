@@ -298,7 +298,10 @@ class ReActExecutor(Executor):
             except Exception as e:
                 logger.warning("knowledge.search failed, degrade: %s", e)
         ctx.messages.append(Message(role="user", content=ctx.user_input))
-        await self._memory.compress(ctx)
+        try:
+            await self._memory.compress(ctx)
+        except Exception as e:
+            logger.warning("memory.compress failed, degrade: %s", e)
 
     # ── LLM 消息拼装 ───────────────────────────────────────────
 
@@ -736,9 +739,10 @@ class ReActExecutor(Executor):
 
         # 展平后再截断（够容纳 get_hot_topics 30 条热点完整展平）
         if len(text) > max_len:
-            text = text[:max_len] + (
-                f"\n\n[截断: 结果过长 ({len(text)} 字符)，仅保留前 {max_len} 字符]"
-            )
+            orig_len = len(text)
+            # 标记预留空间,保证追加后最终长度仍 <= max_len
+            marker = f"\n\n[截断: 结果过长 ({orig_len} 字符)，仅保留前 {max_len} 字符]"
+            text = text[: max(0, max_len - len(marker))] + marker
         return text
 
     # ── 消息构建 ──────────────────────────────────────────────

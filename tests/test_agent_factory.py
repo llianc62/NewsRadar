@@ -202,6 +202,31 @@ class TestAgentFactoryResolveKnowledge:
 
 
 class TestAgentFactoryBuild:
+    def test_build_wires_long_term_memory_and_compression(self):
+        """build() 装配 LongTermMemory + summarize + 全部压缩参数(镜像 create_agent)。"""
+        from agent.memory import LongTermMemory
+
+        models = {"default": {"protocol": "openai", "model": "gpt-4o-mini", "api_key": "sk-test"}}
+        db = MagicMock()
+        db.get_agent_knowledge.return_value = None
+        factory = AgentFactory(
+            models, db, make_registry([]),
+            window_size=7, compress_threshold=0.6,
+            compress_target=0.4, min_window=1,
+        )
+        defn = AgentDefinition(
+            id="agent-comp", name="Comp Agent", system_prompt="x",
+        )
+
+        agent = factory.build(defn)
+
+        assert isinstance(agent.memory, LongTermMemory)
+        assert agent.memory.summarize is not None
+        assert agent.memory._window_size == 7
+        assert agent.memory._compress_threshold == 0.6
+        assert agent.memory._compress_target == 0.4
+        assert agent.memory._min_window == 1
+
     def test_build_creates_default_agent(self):
         """build() creates a DefaultAgent from an AgentDefinition."""
         models = {"default": {"protocol": "openai", "model": "gpt-4o-mini", "api_key": "sk-test"}}

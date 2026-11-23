@@ -49,7 +49,9 @@ def _build_summarizer(hub: ModelHub):
             {"role": "system", "content": "你是对话摘要助手。把对话压缩成简洁要点摘要,保留结论、事实、用户偏好;不要丢关键结论。"},
             {"role": "user", "content": user},
         ])
-        return _chunk_text(ai) or old_summary
+        # 空结果原样返回(不做 or old_summary 兜底),让 compress 能检测到
+        # 空摘要进而不推进水位,避免静默丢轮。
+        return _chunk_text(ai)
     return summarize
 
 
