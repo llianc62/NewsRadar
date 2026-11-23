@@ -17,11 +17,10 @@ T1 = datetime(2026, 11, 24, 10, 0, 0)
 class FakeDB:
     """Minimal db exposing the three cron-支撑 queries."""
 
-    def __init__(self, agent_ids, watermarks=None, messages=None, raise_for=None):
+    def __init__(self, agent_ids, watermarks=None, messages=None):
         self.agent_ids = agent_ids
         self.watermarks = watermarks or {}
         self.messages = messages or {}
-        self.raise_for = raise_for or set()
         self.since_calls = {}
 
     def get_distinct_agent_ids(self):
@@ -32,8 +31,6 @@ class FakeDB:
 
     def get_messages_since(self, agent_id, since):
         self.since_calls[agent_id] = since
-        if agent_id in self.raise_for:
-            raise RuntimeError(f"boom {agent_id}")
         return self.messages.get(agent_id, [])
 
 
@@ -138,21 +135,31 @@ async def test_extract_skips_agent_without_new_messages(saves):
 
 @pytest.mark.asyncio
 async def test_extract_agent_failure_isolated(saves):
-    rows_ok = [{"session_id": "s2", "role": "user", "content": "ok"}]
+    # a1 has two sessions; s1's LLM call succeeds, s2's raises. Because facts
+    # are buffered until all sessions of an agent finish, s1's fact must NOT be
+    # written (otherwise the watermark advances and s2 is lost forever).
+    rows_a1 = [
+        {"session_id": "s1", "role": "user", "content": "a1-s1"},
+        {"session_id": "s2", "role": "user", "content": "a1-s2"},
+    ]
+    rows_a2 = [{"session_id": "s3", "role": "user", "content": "ok"}]
     db = FakeDB(
         ["a1", "a2"],
         watermarks={"a1": T1, "a2": T1},
-        messages={"a2": rows_ok},
-        raise_for={"a1"},
+        messages={"a1": rows_a1, "a2": rows_a2},
     )
-    llm = make_llm("记住这个")
 
-    n = await extract_new_memories(db, {}, llm_chat=llm)  # 不抛
+    async def llm_chat(messages):
+        if "a1-s2" in messages[1]["content"]:
+            raise RuntimeError("llm boom")
+        return "记住这个"
+
+    n = await extract_new_memories(db, {}, llm_chat=llm_chat)  # 不抛
 
     assert n == 1
     assert saves == [{
         "memory_id": "a2",
-        "session_id": "s2",
+        "session_id": "s3",
         "content": "记住这个",
         "memory_type": "fact",
     }]
