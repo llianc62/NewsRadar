@@ -254,12 +254,17 @@ class NewsRadarDaemon:
 
         # 创建 Web 应用（注册 Agent 路由）
         tool_registry = setup_builtin_tools()
+        agent_cfg = self.config["agent"]
         agent_factory = AgentFactory(
-            self.config["agent"]["models"],
+            agent_cfg["models"],
             self.db,
             tool_registry,
             base_prompt=base_prompt,
-            window_size=self.config["agent"]["window_size"],
+            window_size=agent_cfg["window_size"],
+            max_context_tokens=agent_cfg["max_context_tokens"],
+            compress_threshold=agent_cfg["compress_threshold"],
+            compress_target=agent_cfg["compress_target"],
+            min_window=agent_cfg["min_window"],
         )
 
         app = create_app(self.db, s3_config, queues=queues, crawler=crawler,

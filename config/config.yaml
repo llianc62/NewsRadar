@@ -342,7 +342,11 @@ web:
   port: 8000
 
 agent:
-  window_size: 200
+  window_size: 20            # raw 轮数上限(自适应收缩起点)
+  max_context_tokens: 128000 # LLM 上下文物理上限
+  compress_threshold: 0.7    # 高水位: 触发压缩/停手
+  compress_target: 0.5       # 低水位: 压到哪(< threshold, 滞回)
+  min_window: 2              # 窗口下限
   memory_enabled: true
   compression_strategy: window
   default_model: quick

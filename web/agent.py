@@ -249,7 +249,8 @@ async def _build_chat_agent(app_state):
     """
     from agent.factory import create_agent
     config = getattr(app_state, "agent_config", None) or {}
-    model_cfg = config.get("agent", {}).get("models", {})
+    agent_cfg = config.get("agent", {})
+    model_cfg = agent_cfg.get("models", {})
     db = getattr(app_state, "db", None)
     base_prompt = getattr(app_state, "base_prompt", "") or ""
     mcp_cfg = config.get("mcp_server", {})
@@ -260,7 +261,11 @@ async def _build_chat_agent(app_state):
         mcp_cfg=mcp_cfg if mcp_cfg.get("enabled") else None,
         db=db,
         memory_type="long",
-        window_size=config.get("agent", {}).get("window_size", 200),
+        window_size=agent_cfg.get("window_size", 20),
+        max_context_tokens=agent_cfg.get("max_context_tokens", 128000),
+        compress_threshold=agent_cfg.get("compress_threshold", 0.7),
+        compress_target=agent_cfg.get("compress_target", 0.5),
+        min_window=agent_cfg.get("min_window", 2),
     )
 
 

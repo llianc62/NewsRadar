@@ -64,11 +64,17 @@ class DefaultAgent:
         system_prompt: str = "",
         running_mode: str = "normal",
         approval_callback=None,
+        max_context_tokens: int = 128000,
+        compress_threshold: float = 0.7,
+        window_size: int = 20,
     ):
         if running_mode not in ("strict", "normal", "loose"):
             raise ValueError(f"Invalid running_mode: {running_mode}")
         self._running_mode = running_mode
         self._approval_callback = approval_callback
+        self._max_context_tokens = max_context_tokens
+        self._compress_threshold = compress_threshold
+        self._window_size = window_size
         self.brain = ModelHub(config=config)
         self.memory = memory or NullMemory()
         self._knowledge = knowledge
@@ -106,6 +112,9 @@ class DefaultAgent:
             system_prompt=self.system_prompt,
             model_name=model_name or "default",
             running_mode=self._running_mode,
+            max_context_tokens=self._max_context_tokens,
+            compress_threshold=self._compress_threshold,
+            raw_turns=self._window_size,
         )
 
     async def _get_or_create_ctx(

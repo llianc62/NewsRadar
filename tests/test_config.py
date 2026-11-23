@@ -15,3 +15,13 @@ def test_crawler_config_exposes_consumed_keys():
         assert key in cfg, f"crawler 配置缺 {key},yaml 中该项将失效"
     assert "daemon_interval_minutes" not in cfg
     assert "sync_interval_minutes" not in cfg
+
+
+def test_agent_compression_config_defaults():
+    """回归: agent 段须暴露压缩参数,否则 yaml 中该项被静默忽略。"""
+    cfg = load_config("config/config.yaml")["agent"]
+    assert cfg["window_size"] == 20
+    assert cfg["max_context_tokens"] == 128000
+    assert cfg["compress_threshold"] == 0.7
+    assert cfg["compress_target"] == 0.5
+    assert cfg["min_window"] == 2

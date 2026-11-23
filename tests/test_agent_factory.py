@@ -379,3 +379,31 @@ async def test_create_agent_memory_type_long(monkeypatch):
         db=object(),
     )
     assert isinstance(agent.memory, LongTermMemory)
+
+
+# ── create_agent compression wiring (Task 5) ────────────────────
+
+
+@pytest.mark.asyncio
+async def test_create_agent_long_wires_compression():
+    """memory_type='long' wires summarize + all compression params into LongTermMemory."""
+    from agent.factory import create_agent
+    from agent.memory import LongTermMemory
+
+    agent = await create_agent(
+        {"default": {"protocol": "openai", "model": "x", "api_key": "k"}},
+        memory_type="long",
+        register_mcp=False,
+        mcp_cfg=None,
+        db=object(),
+        window_size=7,
+        compress_threshold=0.6,
+        compress_target=0.4,
+        min_window=1,
+    )
+    assert isinstance(agent.memory, LongTermMemory)
+    assert agent.memory.summarize is not None
+    assert agent.memory._window_size == 7
+    assert agent.memory._compress_threshold == 0.6
+    assert agent.memory._compress_target == 0.4
+    assert agent.memory._min_window == 1
