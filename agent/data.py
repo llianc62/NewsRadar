@@ -129,7 +129,7 @@ class AgentConfig:
 
     brain: Any = None  # ModelHub
     executor: Any = None  # DirectExecutor | ReActExecutor
-    memory: Any = None  # MemoryModule
+    memory: Any = None  # Memory
     tools: Any = None  # ToolRegistry
     knowledge: Any = None  # KnowledgeEngine | None
     system_prompt: str = ""

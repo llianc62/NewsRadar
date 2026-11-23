@@ -436,9 +436,9 @@ class TestReActExecutor:
     @pytest.mark.asyncio
     async def test_run_calls_memory_hooks(self, mock_hub_with_tools):
         """验证 ReActExecutor 调用 memory.save(memory.load 已移至 DefaultAgent)。"""
-        from agent.memory import MemoryModule
+        from agent.memory import Memory
 
-        memory = AsyncMock(spec=MemoryModule)
+        memory = AsyncMock(spec=Memory)
         memory.load = AsyncMock(return_value=None)
         memory.save = AsyncMock(return_value=None)
         executor = ReActExecutor(brain=mock_hub_with_tools, memory=memory)

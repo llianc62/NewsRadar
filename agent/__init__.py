@@ -7,7 +7,7 @@ from .model_hub import ModelHub
 from .llm import AnthropicClient, DeepSeekClient, OpenAIClient
 from .memory import (
     LongTermMemory,
-    MemoryModule,
+    Memory,
     MemoryStorage,
     NullMemory,
     PgMemoryStorage,
