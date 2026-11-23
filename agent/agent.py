@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING
 
 from .executor import Executor, ReActExecutor
 from .model_hub import ModelHub
-from .memory import MemoryModule, NullMemory
+from .memory import Memory, NullMemory
 from .data import AgentResult, Context
 
 if TYPE_CHECKING:
@@ -58,7 +58,7 @@ class DefaultAgent:
         self,
         config: dict,
         executor: Executor | None = None,
-        memory: MemoryModule | None = None,
+        memory: Memory | None = None,
         knowledge: "KnowledgeEngine | None" = None,
         tools: "Registry | None" = None,
         system_prompt: str = "",

@@ -9,7 +9,7 @@ import pytest
 from agent.data import Context, Message
 from agent.memory import (
     LongTermMemory,
-    MemoryModule,
+    Memory,
     NullMemory,
     PgMemoryStorage,
     ShortTermMemory,

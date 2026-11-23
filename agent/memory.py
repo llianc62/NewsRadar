@@ -23,7 +23,7 @@ _CJK_RE = re.compile(r"[一-鿿㐀-䶿豈-﫿]")
 # ── Module 层 ──────────────────────────────────────────────────
 
 
-class MemoryModule(ABC):
+class Memory(ABC):
     """记忆模块基类 -- executor 在 _prepare/_finalize 调用 load/save。"""
 
     @abstractmethod
@@ -38,13 +38,13 @@ class MemoryModule(ABC):
         """压缩上下文 -- 基类 no-op(不删源,只产出摘要 / 写 raw_turns)。"""
 
 
-class NullMemory(MemoryModule):
+class NullMemory(Memory):
     """空记忆 -- 什么都不做,显式关闭记忆。"""
     async def load(self, ctx): pass
     async def save(self, ctx) -> int: return 0
 
 
-class ShortTermMemory(MemoryModule):
+class ShortTermMemory(Memory):
     """短期记忆 -- load 历史对话(agent_messages 表),save 增量落库。
 
     增量水位 ``_saved_up_to`` 为本模块私有状态,语义"当前服务中的

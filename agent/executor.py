@@ -17,7 +17,7 @@ from enum import Enum, auto
 from typing import Any
 
 from .model_hub import ModelHub
-from .memory import MemoryModule, NullMemory
+from .memory import Memory, NullMemory
 from .data import Context, Message, ToolResult, split_turns, turn_text
 
 logger = logging.getLogger(__name__)
@@ -175,7 +175,7 @@ class Executor(ABC):
         self,
         ctx: Context,
         brain: ModelHub,
-        memory: MemoryModule | None = None,
+        memory: Memory | None = None,
         **kwargs: Any,
     ) -> str:
         """执行一次完整的推理循环。"""
@@ -186,7 +186,7 @@ class Executor(ABC):
         self,
         ctx: Context,
         brain: ModelHub,
-        memory: MemoryModule | None = None,
+        memory: Memory | None = None,
         **kwargs: Any,
     ) -> AsyncIterator[str]:
         """流式推理循环。"""
@@ -261,7 +261,7 @@ class ReActExecutor(Executor):
     def __init__(
         self,
         brain: ModelHub,
-        memory: MemoryModule,
+        memory: Memory,
         knowledge=None,
         tools=None,
         max_steps: int = 50,

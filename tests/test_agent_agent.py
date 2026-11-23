@@ -16,7 +16,7 @@ from agent import (
     DefaultAgent,
     DirectExecutor,
     Executor,
-    MemoryModule,
+    Memory,
     ModelHub,
     NullMemory,
     OpenAIClient,
@@ -441,9 +441,9 @@ class TestReActExecutor:
     @pytest.mark.asyncio
     async def test_run_calls_memory_hooks(self, mock_hub_with_tools):
         """验证 ReActExecutor 调用 memory.save(memory.load 已移至 DefaultAgent)。"""
-        from agent.memory import MemoryModule
+        from agent.memory import Memory
 
-        memory = AsyncMock(spec=MemoryModule)
+        memory = AsyncMock(spec=Memory)
         memory.load = AsyncMock(return_value=None)
         memory.save = AsyncMock(return_value=None)
         memory.compress = AsyncMock(return_value=None)
@@ -620,7 +620,7 @@ def tool_call_chunk(name="loop_tool", args="{}", call_id="c1", index=0):
 @pytest.fixture
 def mock_memory():
     """Mock MemoryModule -- load/save are awaitable AsyncMocks."""
-    memory = MagicMock(spec=MemoryModule)
+    memory = MagicMock(spec=Memory)
     memory.load = AsyncMock(return_value=None)
     memory.save = AsyncMock(return_value=None)
     memory.compress = AsyncMock(return_value=None)
