@@ -302,6 +302,11 @@ class ReActExecutor(Executor):
             await ctx.compress()
         except Exception as e:
             logger.warning("ctx.compress failed, degrade: %s", e)
+        # 每轮相关记忆检索(LongTerm 实现,其余 no-op)
+        try:
+            await self._memory.load_turn(ctx)
+        except Exception as e:
+            logger.warning("memory.load_turn failed, degrade: %s", e)
 
     # ── LLM 消息拼装 ───────────────────────────────────────────
 

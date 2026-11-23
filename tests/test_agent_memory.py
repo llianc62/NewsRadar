@@ -246,17 +246,48 @@ async def test_short_term_load_skips_non_numeric_session_id(mock_db):
 
 
 @pytest.mark.asyncio
-async def test_long_term_load_history_and_memories(mock_db, mock_mem_storage):
-    """本会话转写进 ctx.messages,每轮检索结果进 ctx.memories(order=10)。"""
+async def test_long_term_load_history_only_loads_transcript(mock_db, mock_mem_storage):
+    """load 只还原本会话转写;相关记忆检索已移到 load_turn。"""
     mock_db.get_agent_messages.return_value = [{"role": "user", "content": "q"}]
     mock_mem_storage.search.return_value = [{"memory_type": "fact", "content": "remembered"}]
     m = LongTermMemory(mock_db, mock_mem_storage, memory_id="m1")
     ctx = Context(session_id="1", user_input="hi")
     await m.load(ctx)
     assert len(ctx.messages) == 1
+    assert ctx.memories == []
+    mock_mem_storage.search.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_long_load_turn_injects_related_memory(mock_db, mock_mem_storage):
+    """load_turn 按本轮输入检索,结果进 ctx.memories(order=10),跨会话搜索。"""
+    mock_mem_storage.search.return_value = [{"memory_type": "fact", "content": "remembered"}]
+    m = LongTermMemory(mock_db, mock_mem_storage, memory_id="m1")
+    ctx = Context(session_id="1", user_input="hi")
+    await m.load_turn(ctx)
     assert len(ctx.memories) == 1
+    assert ctx.memories[0].title == "相关记忆"
     assert ctx.memories[0].source == "memory"
     assert ctx.memories[0].order == 10
+    assert "remembered" in ctx.memories[0].content
+    mock_mem_storage.search.assert_awaited_once()
+    assert mock_mem_storage.search.await_args.kwargs["session_id"] == ""
+
+
+@pytest.mark.asyncio
+async def test_long_load_turn_replaces_not_piles_up(mock_db, mock_mem_storage):
+    """重复轮次同题替换,不累积重复「相关记忆」块。"""
+    mock_mem_storage.search.return_value = [{"memory_type": "fact", "content": "first"}]
+    m = LongTermMemory(mock_db, mock_mem_storage, memory_id="m1")
+    ctx = Context(session_id="1", user_input="hi")
+    await m.load_turn(ctx)
+    mock_mem_storage.search.return_value = [{"memory_type": "fact", "content": "second"}]
+    ctx.user_input = "again"
+    await m.load_turn(ctx)
+    blocks = [b for b in ctx.memories if b.title == "相关记忆"]
+    assert len(blocks) == 1
+    assert "second" in blocks[0].content
+    assert "first" not in blocks[0].content
 
 
 @pytest.mark.asyncio

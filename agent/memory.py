@@ -30,6 +30,12 @@ class Memory(ABC):
     async def save(self, ctx: "Context") -> None:
         """收尾后:保存当前对话(LongTerm 额外提炼关键信息)。"""
 
+    async def load_turn(self, ctx: "Context") -> None:
+        """每轮 LLM 调用前(executor._prepare 调),按本轮输入补充检索块。
+
+        默认 no-op;LongTerm 用于「相关记忆」跨会话检索。
+        """
+
 
 class NullMemory(Memory):
     """空记忆 -- 什么都不做,显式关闭记忆。"""
@@ -265,7 +271,7 @@ class LongTermMemory(ShortTermMemory):
     - 「上一会话回顾」(order=7): 该角色最近其他会话的完整转写,按字符封顶保尾截断。
     - 「历史记忆」(order=8): 该 memory_id 最近 5 条记忆,排除 top-1 会话去重。
     跨会话内容只进 ``ctx.memories``,``ctx.messages`` 保持本会话纯净(显示/水位零改动)。
-    每轮按输入检索「相关记忆」(order=10),范围覆盖该 memory_id 全部会话。
+    每轮 ``load_turn`` 按输入检索「相关记忆」(order=10),范围覆盖该 memory_id 全部会话。
 
     提炼不在 save 路径(移至 daemon 定时任务)。
     """
@@ -315,18 +321,28 @@ class LongTermMemory(ShortTermMemory):
                 title="历史记忆", content="\n".join(lines), source="memory", order=8,
             ))
 
-        # 3) 每轮相关记忆检索（去掉 session 过滤,跨会话 facts 才可达）
+    async def load_turn(self, ctx) -> None:
+        """每轮相关记忆检索（去掉 session 过滤,跨会话 facts 才可达）。
+
+        同题块就地替换:同步对话不重复累积;前几轮的检索结果被本轮覆盖。
+        """
         if not ctx.user_input:
             return
         query = self._build_search_query(ctx.user_input)
         if not query:
             return
         mems = await self._mem_storage.search(query, top_k=5, session_id="")
-        if mems:
-            ctx.memories.append(MemoryBlock(
-                title="相关记忆", source="memory",
-                content=self._format_memories(mems), order=10,
-            ))
+        if not mems:
+            return
+        block = MemoryBlock(
+            title="相关记忆", source="memory",
+            content=self._format_memories(mems), order=10,
+        )
+        for i, b in enumerate(ctx.memories):
+            if b.title == "相关记忆":
+                ctx.memories[i] = block
+                return
+        ctx.memories.append(block)
 
     async def save(self, ctx) -> int:
         return await super().save(ctx)

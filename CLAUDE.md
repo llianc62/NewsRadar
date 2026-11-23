@@ -345,17 +345,17 @@ WebSocket 端点瘦身为纯传输层，对话任务由 `ChatSession` 托管，�
 - `create_agent_session()` / `get_agent_sessions()` / `delete_agent_session()`
 - `save_agent_message()` / `get_agent_messages()`
 
-表：`agent_sessions` / `agent_messages` / `agent_memories`（由 `LongTermMemory` 读写）
+表：`agent_sessions` / `agent_messages` / `agent_memories`（`agent_memories` 由 `LongTermMemory` 读（load 时注入）、cron `extract_new_memories` 写）
 
 ### Memory system
 
-`MemoryModule` ABC 提供 `load(ctx)` / `save(ctx)` 接口,executor 首次 chat 时调 `load`、`_finalize` 调 `save`。**压缩归 `Context`,不归 memory**：`Context.compress()`（`agent/data.py`）在 `_prepare` 每轮调用,`last_input_tokens` 超阈值时把最老轮折进滚动摘要；`DefaultAgent` 持 `_summary`/`_summarized_turns` 镜像,跨 activate 重建 ctx 仍存续。所有记忆类型都具备压缩能力（`summarize` 由工厂注入）。
+`MemoryModule` ABC 提供 `load(ctx)` / `save(ctx)` / `load_turn(ctx)` 接口。`DefaultAgent` 首次 chat / activate 时调 `load`；executor `_prepare` 每轮调 `load_turn`（默认 no-op,LongTerm 做「相关记忆」检索）、`_finalize` 调 `save`。**压缩归 `Context`,不归 memory**：`Context.compress()`（`agent/data.py`）在 `_prepare` 每轮调用,`last_input_tokens` 超阈值时把最老轮折进滚动摘要；`DefaultAgent` 持 `_summary`/`_summarized_turns` 镜像,跨 activate 重建 ctx 仍存续。所有记忆类型都具备压缩能力（`summarize` 由工厂注入）。
 
 | 记忆类型 | 存储 | load 行为 | save 行为 |
 |---------|------|---------|---------|
 | NullMemory | 无 | no-op | no-op |
 | ShortTermMemory | PG (`agent_messages`) | 本会话转写 -> `ctx.messages` | 增量存 assistant(`messages[_saved_up_to:]`,水位为 memory 私有状态:load 建基线、save 逐条推进;user 由接口层落库;带构造注入的 `agent_id`) |
-| LongTermMemory | `agent_messages` + `agent_memories` | 继承 ShortTerm(本会话转写) + 角色记忆块 -> `ctx.memories`：「上一会话回顾」(order=7,跨会话转写,字符封顶保尾截断)、「历史记忆」(order=8,`memory_id` 最近 5 条,排除 top-1 会话去重)、每轮「相关记忆」(order=10) | 同 ShortTerm；fact 提炼**不在 save 路径**,由 daemon 定时任务 `extract_new_memories`(默认 10 分钟,增量水位) 写 `agent_memories` |
+| LongTermMemory | `agent_messages` + `agent_memories` | 继承 ShortTerm(本会话转写) + 角色记忆块 -> `ctx.memories`：「上一会话回顾」(order=7,跨会话转写,字符封顶保尾截断)、「历史记忆」(order=8,`memory_id` 最近 5 条,排除 top-1 会话去重)；`load_turn` 每轮按输入检索「相关记忆」(order=10,同题替换) | 同 ShortTerm；fact 提炼**不在 save 路径**,由 daemon 定时任务 `extract_new_memories`(默认 10 分钟,增量水位) 写 `agent_memories` |
 
 `LongTermMemory` 以 `memory_id`(= `AgentDefinition.id`) 隔离角色记忆；跨会话内容只进 `ctx.memories`,不进 `ctx.messages`(显示 `get_conversation()` 与 save 水位零污染)。`ShortTermMemory` 持 db(构造注入),`web/agent.py` 不再自己加载 history,统一靠 `memory.load`。`PgMemoryStorage` 通过 `asyncio.to_thread` 桥接同步 psycopg2 到异步接口。CJK 搜索拆单字 ILIKE，ASCII 搜索用 PG `to_tsvector`。
 

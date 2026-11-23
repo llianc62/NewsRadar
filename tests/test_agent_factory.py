@@ -542,6 +542,7 @@ async def test_role_agent_full_chain():
     assert isinstance(agent.memory, LongTermMemory)
     assert agent.memory._memory_id == "agent-9"
     assert agent._summarize is not None
+    assert agent._ctx is None
     assert "# 基座提示" in agent.system_prompt
     assert "你是巴菲特" in agent.system_prompt
 
@@ -549,14 +550,26 @@ async def test_role_agent_full_chain():
     _install_stub_brain(agent, client)
 
     await agent.activate("5")
+    assert agent._ctx.summarize is not None
     # 显示侧只含本会话,上一会话不串入
     assert [c["content"] for c in agent.get_conversation()] == [
         "本会话问题", "本会话回答",
     ]
     assert all("旧会话" not in c["content"] for c in agent.get_conversation())
 
+    # 每轮相关记忆检索经 load_turn 注入(activate 时 user_input 为空,不检索)
+    agent.memory._mem_storage.search = AsyncMock(
+        return_value=[{"memory_type": "fact", "content": "巴菲特偏好价值投资"}]
+    )
+
     async for _ in agent.chat_stream("你好"):
         pass
+
+    # 本轮检索结果进入 ctx.memories(order=10)
+    related = [b for b in agent._ctx.memories if b.title == "相关记忆"]
+    assert len(related) == 1
+    assert related[0].order == 10
+    assert "巴菲特偏好价值投资" in related[0].content
 
     # assistant 落库带真实 agent_id;user 由 web 层落库,不在此
     calls = db.save_agent_message.call_args_list
@@ -564,12 +577,16 @@ async def test_role_agent_full_chain():
     assert all(c.args[1] == "assistant" for c in calls)
     assert calls[-1].args[0] == 5
     assert calls[-1].kwargs.get("agent_id") == "agent-9"
-    assert calls[-1].args[2]
+    assert calls[-1].args[2] == client.reply
 
-    # LLM 首条 system 是基座 + 角色拼接
+    # LLM 首条 system 是基座 + 角色拼接,并含本轮相关记忆块
     assert client.last_messages[0]["role"] == "system"
     assert "# 基座提示" in client.last_messages[0]["content"]
     assert "你是巴菲特" in client.last_messages[0]["content"]
+    assert any(
+        m["role"] == "system" and "相关记忆" in m["content"]
+        for m in client.last_messages
+    )
 
 
 @pytest.mark.asyncio
