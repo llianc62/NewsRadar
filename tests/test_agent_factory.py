@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -202,7 +203,8 @@ class TestAgentFactoryResolveKnowledge:
 
 
 class TestAgentFactoryBuild:
-    def test_build_wires_long_term_memory_and_compression(self):
+    @pytest.mark.asyncio
+    async def test_build_wires_long_term_memory_and_compression(self):
         """build() 装配带 memory_id 的 LongTermMemory,压缩参数交给 Agent/Context。"""
         from agent.memory import LongTermMemory
 
@@ -233,6 +235,11 @@ class TestAgentFactoryBuild:
         assert agent._compress_target == 0.4
         assert agent._min_window == 1
         assert agent._window_size == 7
+        # _make_ctx 是唯一把 Agent 参数接到 Context.compress 的链路
+        ctx = await agent._make_ctx("hi", "1", "default")
+        assert ctx.summarize is not None
+        assert ctx.compress_target == 0.4
+        assert ctx.min_window == 1
 
     def test_build_creates_default_agent(self):
         """build() creates a DefaultAgent from an AgentDefinition."""
@@ -399,18 +406,30 @@ async def test_create_agent_memory_type_null():
 
 
 @pytest.mark.asyncio
-async def test_create_agent_long_degrades_to_short():
-    """memory_type='long' 已退役 -> 降级 ShortTermMemory(D8)。"""
+async def test_create_agent_long_degrades_to_short(caplog):
+    """memory_type='long' 已退役 -> 降级 ShortTermMemory(D8) + warning。"""
     from agent.factory import create_agent
     from agent.memory import LongTermMemory, ShortTermMemory
-    agent = await create_agent(
-        {"default": {"protocol": "openai", "model": "x", "api_key": "k"}},
-        memory_type="long",
-        register_mcp=False,
-        db=object(),
-    )
+    with caplog.at_level(logging.WARNING, logger="agent.factory"):
+        agent = await create_agent(
+            {"default": {"protocol": "openai", "model": "x", "api_key": "k"}},
+            memory_type="long",
+            register_mcp=False,
+            db=object(),
+        )
     assert isinstance(agent.memory, ShortTermMemory)
     assert not isinstance(agent.memory, LongTermMemory)
+    assert "已退役" in caplog.text
+
+
+def test_build_chat_agent_uses_short_memory():
+    """源码断言:聊天室默认助手走 memory_type='short'(D2),不再用 long。"""
+    import inspect
+    from web.agent import _build_chat_agent
+
+    src = inspect.getsource(_build_chat_agent)
+    assert 'memory_type="short"' in src
+    assert 'memory_type="long"' not in src
 
 
 # ── create_agent compression wiring (Task 5) ────────────────────
