@@ -7,12 +7,12 @@ import os
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, AIMessageChunk
 
 from agent.factory import AgentFactory, _register_mcp_tools, create_agent
 from agent.agent import DefaultAgent
 from agent.executor import ReActExecutor
-from agent.memory import NullMemory
+from agent.memory import LongTermMemory, NullMemory
 from agent.data import AgentConfig, AgentDefinition, AgentKnowledge, Context
 from agent.tools import Registry
 from agent.tools.base import BaseTool, ToolDef
@@ -471,3 +471,137 @@ async def test_create_agent_short_wires_summarize():
         db=object(),
     )
     assert agent._summarize is not None
+
+
+# ── 角色 agent 端到端回归(Task 8) ───────────────────────────────
+
+
+class _StubLLM:
+    """最小 LLM 客户端桩:不联网,记录收到的 messages。"""
+
+    def __init__(self, reply: str = "从前有一位投资者。"):
+        self.reply = reply
+        self.last_messages: list[dict] = []
+
+    async def chat(self, messages, tools=None, **kwargs) -> AIMessage:
+        self.last_messages = messages
+        return AIMessage(content=self.reply)
+
+    async def chat_stream(self, messages, tools=None, **kwargs):
+        self.last_messages = messages
+        for i in range(0, len(self.reply), 4):
+            yield AIMessageChunk(content=self.reply[i:i + 4])
+
+
+def _e2e_db(this_rows=None, prior_rows=None, facts=None) -> MagicMock:
+    """Fake db:只提供 LongTermMemory.load/save 触及的方法。"""
+    db = MagicMock()
+    db.get_agent_messages.return_value = this_rows or []
+    db.get_latest_agent_messages.return_value = prior_rows or []
+    db.get_recent_memories.return_value = facts or []
+    db.get_agent_knowledge.return_value = None
+    return db
+
+
+def _install_stub_brain(agent: DefaultAgent, client: _StubLLM) -> None:
+    """把 executor 的 brain 换成桩,避免真实 API 调用。"""
+    brain = MagicMock()
+    brain.get.return_value = client
+    brain.get_model_version.return_value = "test-v1"
+    agent.executor._brain = brain
+
+
+def _models_cfg() -> dict:
+    return {"default": {"protocol": "openai", "model": "gpt-4o-mini", "api_key": "sk-test"}}
+
+
+@pytest.mark.asyncio
+async def test_role_agent_full_chain():
+    """角色 agent 全链路:build -> activate -> chat_stream,跨会话不漏进本会话。"""
+    db = _e2e_db(
+        this_rows=[
+            {"role": "user", "content": "本会话问题"},
+            {"role": "assistant", "content": "本会话回答"},
+        ],
+        prior_rows=[
+            {"session_id": 7, "role": "user", "content": "旧会话问题"},
+            {"session_id": 7, "role": "assistant", "content": "旧会话回答"},
+        ],
+    )
+    factory = AgentFactory(
+        _models_cfg(), db, Registry(), base_prompt="# 基座提示",
+    )
+    defn = AgentDefinition(
+        id="agent-9", name="巴菲特", system_prompt="你是巴菲特",
+        tools=[], knowledge_id=None,
+    )
+
+    agent = factory.build(defn)
+
+    # 角色记忆 + 压缩能力 + prompt 拼接
+    assert isinstance(agent.memory, LongTermMemory)
+    assert agent.memory._memory_id == "agent-9"
+    assert agent._summarize is not None
+    assert "# 基座提示" in agent.system_prompt
+    assert "你是巴菲特" in agent.system_prompt
+
+    client = _StubLLM()
+    _install_stub_brain(agent, client)
+
+    await agent.activate("5")
+    # 显示侧只含本会话,上一会话不串入
+    assert [c["content"] for c in agent.get_conversation()] == [
+        "本会话问题", "本会话回答",
+    ]
+    assert all("旧会话" not in c["content"] for c in agent.get_conversation())
+
+    async for _ in agent.chat_stream("你好"):
+        pass
+
+    # assistant 落库带真实 agent_id;user 由 web 层落库,不在此
+    calls = db.save_agent_message.call_args_list
+    assert calls
+    assert all(c.args[1] == "assistant" for c in calls)
+    assert calls[-1].args[0] == 5
+    assert calls[-1].kwargs.get("agent_id") == "agent-9"
+    assert calls[-1].args[2]
+
+    # LLM 首条 system 是基座 + 角色拼接
+    assert client.last_messages[0]["role"] == "system"
+    assert "# 基座提示" in client.last_messages[0]["content"]
+    assert "你是巴菲特" in client.last_messages[0]["content"]
+
+
+@pytest.mark.asyncio
+async def test_role_agent_prior_session_recall_e2e():
+    """上一会话内容只经 ctx.memories 注入 LLM,ctx.messages 保持纯净。"""
+    db = _e2e_db(
+        this_rows=[],
+        prior_rows=[
+            {"session_id": 7, "role": "user", "content": "上一会话问题一"},
+            {"session_id": 7, "role": "assistant", "content": "上一会话回答一"},
+            {"session_id": 7, "role": "user", "content": "上一会话问题二"},
+        ],
+    )
+    factory = AgentFactory(_models_cfg(), db, Registry(), base_prompt="# 基座提示")
+    defn = AgentDefinition(id="agent-9", name="巴菲特", system_prompt="你是巴菲特")
+    agent = factory.build(defn)
+
+    await agent.activate("5")
+
+    # 跨会话轮次不得进入 ctx.messages
+    assert agent._ctx.messages == []
+
+    msgs = agent.executor._build_llm_messages(agent._ctx)
+    recall = [
+        m for m in msgs
+        if m["role"] == "system" and "上一会话回顾" in m["content"]
+    ]
+    assert len(recall) == 1
+    assert "上一会话问题二" in recall[0]["content"]
+    assert "上一会话回答一" in recall[0]["content"]
+
+    # LLM 收到的 user/assistant 消息里没有上一会话原文
+    for m in msgs:
+        if m["role"] in ("user", "assistant"):
+            assert "上一会话" not in m["content"]

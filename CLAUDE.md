@@ -243,13 +243,13 @@ DefaultAgent (编排器,构造时注入组件给 executor)
 │   └── ReActExecutor     - ReAct 循环,三阶段 _prepare/_loop/_finalize
 ├── MemoryModule - 记忆系统（可选,load/save 接口）
 │   ├── NullMemory        - 无记忆
-│   ├── ShortTermMemory   - 持 db,load 历史对话(agent_messages 表)
-│   └── LongTermMemory    - 继承 ShortTerm + agent_memories 检索/提炼
+│   ├── ShortTermMemory   - 持 db,本会话转写读写(agent_messages,带 agent_id)
+│   └── LongTermMemory    - 继承 ShortTerm + agent_memories 角色记忆(memory_id;加载注入回顾/历史块;提炼走 daemon cron)
 ├── Registry - 工具注册中心
 │   ├── FunctionTool      - 内置函数（@tool 装饰器）
 │   └── MCPTool           - 外部 MCP 协议工具
 ├── ExecutorHook - 生命周期 hook（before_chat/after_chat/before_tool/after_tool/on_error）
-└── Context - 数据总线（输入区 history_messages/memories + 执行区 messages/step_count + final_output property）
+└── Context - 数据总线（输入区 history_messages/memories + 执行区 messages/step_count + compress() 压缩 + final_output property）
 ```
 
 ### Key patterns
@@ -349,15 +349,15 @@ WebSocket 端点瘦身为纯传输层，对话任务由 `ChatSession` 托管，�
 
 ### Memory system
 
-`MemoryModule` ABC 提供 `load(ctx)` / `save(ctx)` 接口,executor 在 `_prepare` 调 `load`(注入历史对话 + 长期记忆到 ctx)、`_finalize` 调 `save`(存当前对话 + 提炼长期记忆)。
+`MemoryModule` ABC 提供 `load(ctx)` / `save(ctx)` 接口,executor 首次 chat 时调 `load`、`_finalize` 调 `save`。**压缩归 `Context`,不归 memory**：`Context.compress()`（`agent/data.py`）在 `_prepare` 每轮调用,`last_input_tokens` 超阈值时把最老轮折进滚动摘要；`DefaultAgent` 持 `_summary`/`_summarized_turns` 镜像,跨 activate 重建 ctx 仍存续。所有记忆类型都具备压缩能力（`summarize` 由工厂注入）。
 
 | 记忆类型 | 存储 | load 行为 | save 行为 |
 |---------|------|---------|---------|
 | NullMemory | 无 | no-op | no-op |
-| ShortTermMemory | PG (`agent_messages`) | load 历史对话 -> `ctx.messages` | 增量存 assistant(`messages[_saved_up_to:]`,水位为 memory 私有状态:load 建基线、save 逐条推进;user 由接口层落库) |
-| LongTermMemory | PG (`agent_messages` + `agent_memories`) | 继承 ShortTerm + 检索 `agent_memories` -> `ctx.memories`(MemoryBlock) | 继承 ShortTerm + 提炼关键信息 -> `agent_memories` |
+| ShortTermMemory | PG (`agent_messages`) | 本会话转写 -> `ctx.messages` | 增量存 assistant(`messages[_saved_up_to:]`,水位为 memory 私有状态:load 建基线、save 逐条推进;user 由接口层落库;带构造注入的 `agent_id`) |
+| LongTermMemory | `agent_messages` + `agent_memories` | 继承 ShortTerm(本会话转写) + 角色记忆块 -> `ctx.memories`：「上一会话回顾」(order=7,跨会话转写,字符封顶保尾截断)、「历史记忆」(order=8,`memory_id` 最近 5 条,排除 top-1 会话去重)、每轮「相关记忆」(order=10) | 同 ShortTerm；fact 提炼**不在 save 路径**,由 daemon 定时任务 `extract_new_memories`(默认 10 分钟,增量水位) 写 `agent_memories` |
 
-`ShortTermMemory` 持 db(构造注入),`web/agent.py` 不再自己加载 history,统一靠 `memory.load`。`PgMemoryStorage` 通过 `asyncio.to_thread` 桥接同步 psycopg2 到异步接口。CJK 搜索拆单字 ILIKE，ASCII 搜索用 PG `to_tsvector`。
+`LongTermMemory` 以 `memory_id`(= `AgentDefinition.id`) 隔离角色记忆；跨会话内容只进 `ctx.memories`,不进 `ctx.messages`(显示 `get_conversation()` 与 save 水位零污染)。`ShortTermMemory` 持 db(构造注入),`web/agent.py` 不再自己加载 history,统一靠 `memory.load`。`PgMemoryStorage` 通过 `asyncio.to_thread` 桥接同步 psycopg2 到异步接口。CJK 搜索拆单字 ILIKE，ASCII 搜索用 PG `to_tsvector`。
 
 ### Knowledge Base (`agent/knowledge/`) — Phase A
 
@@ -378,7 +378,7 @@ pgvector 语义检索知识库，作为角色扮演 agent 的专业知识来源�
 
 ### Factory
 
-`agent/factory.create_agent()` 一键构建 Agent（ReActExecutor 构造注入 brain/memory/knowledge/tools + 内置工具 + MCP 工具）。`db` 参数驱动持久化（传 db -> `ShortTermMemory(db)`；不传 -> `NullMemory`）：
+`agent/factory.create_agent()` 一键构建 Agent（ReActExecutor 构造注入 brain/memory/knowledge/tools + 内置工具 + MCP 工具）。`db` 参数驱动持久化（传 db -> `ShortTermMemory(db)`；不传 -> `NullMemory`）。`memory_type="long"` 已退役,降级为 `short`（角色记忆 `LongTermMemory` 唯一入口是 `AgentFactory.build`）：
 
 ```python
 agent = await create_agent(
@@ -392,7 +392,7 @@ agent = await create_agent(
 
 Daemon 启动时启动 MCP Server 并构建 `AgentFactory`（`agent.models` 必填，缺失时 load_config 报错），通过 `app.state.agent_factory` / `app.state.base_prompt` 注入 Web 应用。聊天室 agent 由 `_build_chat_agent` 在首个请求时 per-session 惰性构建。
 
-`AgentFactory.build(defn)` 从 `AgentDefinition` 构建：`LongTermMemory(db, PgMemoryStorage(db))` + `KnowledgeEngine(namespace=kb.namespace)` + `ReActExecutor(brain, memory, knowledge, tools)`。
+`AgentFactory.build(defn)` 从 `AgentDefinition` 构建：`LongTermMemory(db, PgMemoryStorage(db, defn.id), memory_id=defn.id, agent_id=defn.id, recall_max_chars=...)` + `KnowledgeEngine(namespace=kb.namespace)` + `ReActExecutor(brain, memory, knowledge, tools)`；压缩参数（threshold/target/min_window/window_size）与 `summarize` 注入 `DefaultAgent`，system_prompt = `base_prompt + "\n\n" + defn.system_prompt`。
 
 ### Agent 使用场景与隔离约定（重要）
 
