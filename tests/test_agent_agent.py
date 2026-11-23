@@ -1252,6 +1252,8 @@ async def test_tool_result_truncated_to_budget(mock_tools):
 
     assert len(msg.content) < 500           # 远小于 5000 原始结果
     assert "[截断" in msg.content
+    # 截断标记追加后最终长度仍不得超预算(100),标记须预留空间
+    assert len(msg.content) <= 100
 
 
 @pytest.mark.asyncio

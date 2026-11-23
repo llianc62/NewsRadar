@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 from abc import ABC, abstractmethod
 from typing import Any
@@ -12,6 +13,8 @@ import jieba.posseg
 import psycopg2.extras
 
 from .data import Context, MemoryBlock, Message, split_turns, turn_text
+
+logger = logging.getLogger(__name__)
 
 # CJK 字符检测（与 storage/postgres.py 保持一致）
 _CJK_RE = re.compile(r"[一-鿿㐀-䶿豈-﫿]")
@@ -290,6 +293,14 @@ class LongTermMemory(ShortTermMemory):
 
     async def load(self, ctx):
         await super().load(ctx)
+        # 重注入既有摘要:activate() 建的是新 ctx(memories=[]),实例的
+        # _summary 却仍持旧摘要。若续轮未再触发压缩,摘要就永远不给 LLM 看。
+        # compress 同样按 title 替换,故不会重复。
+        if self._summary:
+            ctx.memories.append(MemoryBlock(
+                title="对话摘要", content=self._summary,
+                source="memory", order=5,
+            ))
         if not ctx.user_input:
             return
         query = self._build_search_query(ctx.user_input)
@@ -386,12 +397,16 @@ class LongTermMemory(ShortTermMemory):
                     texts = [
                         self._render_turn(*turn_text(t)) for t in new_overflow
                     ]
-                    self._summary = await self.summarize(self._summary, texts)
-                    self._summarized_turns = overflow_end
+                    # 空摘要不得推进水位:否则这些轮离开 raw 窗口又没写摘要块,
+                    # 等于永久丢轮。保留旧摘要/水位,后续轮次再重试。
+                    new_summary = await self.summarize(self._summary, texts)
+                    if new_summary:
+                        self._summary = new_summary
+                        self._summarized_turns = overflow_end
                 window = max(self._min_window, window // 2)
-        except Exception:
+        except Exception as e:
             # 摘要失败:保留旧摘要与水位,降级不阻断对话
-            pass
+            logger.warning("compress summarize failed, degrade: %s", e)
         # 不变式:未摘要的轮必在 raw 窗口(收缩窗口不得丢轮)
         ctx.raw_turns = max(window, total - self._summarized_turns)
         if self._summary:

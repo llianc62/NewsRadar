@@ -249,6 +249,29 @@ async def test_long_term_load_no_user_input(mock_db, mock_mem_storage):
     assert ctx.memories == []
 
 
+@pytest.mark.asyncio
+async def test_long_term_load_reinjects_existing_summary(mock_db, mock_mem_storage):
+    """activate() 重建 ctx 后,实例持有的旧摘要必须重新注入 memories。
+
+    Regression: activate() 建新 ctx(memories=[]),但 _summary 仍在实例上;
+    若续轮未触发压缩,摘要块永远不到 LLM。load 必须补回。
+    """
+    mock_db.get_agent_messages.return_value = [
+        {"role": "user", "content": "q"},
+        {"role": "assistant", "content": "a"},
+    ]
+    m = LongTermMemory(mock_db, mock_mem_storage)
+    m._summary = "旧摘要"
+    ctx = Context(session_id="1", user_input="")
+    await m.load(ctx)
+
+    blocks = [b for b in ctx.memories if b.title == "对话摘要"]
+    assert len(blocks) == 1
+    assert blocks[0].content == "旧摘要"
+    assert blocks[0].source == "memory"
+    assert blocks[0].order == 5
+
+
 # ── LongTermMemory.save extraction path (C-1 regression) ──────
 
 
@@ -434,6 +457,28 @@ async def test_compress_summary_failure_degrades(mock_db):
     assert mem._summary == ""           # 保留旧摘要(空)
     assert mem._summarized_turns == 0   # 水位移未动
     assert ctx.memories == []           # 无摘要块
+
+
+@pytest.mark.asyncio
+async def test_compress_empty_summary_keeps_turns_in_window(mock_db):
+    """空摘要不得推进水位:那些轮必须留在 raw 窗口,不静默丢结论。"""
+    async def empty_summarize(s, o):
+        return ""
+
+    mem = LongTermMemory(mock_db, PgMemoryStorage(mock_db),
+                         summarize=empty_summarize, window_size=2, min_window=1,
+                         compress_threshold=0.9, compress_target=0.1)
+    ctx = Context(session_id="1", max_context_tokens=100000)
+    ctx.last_input_tokens = 95000  # 触发压缩
+    for i in range(3):
+        ctx.messages += [Message(role="user", content=f"q{i}"),
+                         Message(role="assistant", content=f"a{i}")]
+
+    await mem.compress(ctx)
+
+    assert mem._summarized_turns == 0     # 水位未动
+    assert ctx.raw_turns == 3             # 全部 3 轮仍在 raw 窗口
+    assert not [b for b in ctx.memories if b.title == "对话摘要"]
 
 
 @pytest.mark.asyncio
