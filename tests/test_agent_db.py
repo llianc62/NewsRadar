@@ -123,6 +123,13 @@ class TestGetAgentMessages:
         assert "ORDER BY created_at DESC" in sql
         assert "ORDER BY created_at ASC" in sql
 
+    def test_none_limit_omits_limit_clause(self, pg_agent):
+        mock_cursor = pg_agent._pool.getconn.return_value.cursor.return_value.__enter__.return_value
+        pg_agent.get_agent_messages(1, limit=None)
+        sql, params = capture_sql(mock_cursor)
+        assert "LIMIT" not in sql
+        assert params == (1,)
+
 
 class TestSaveAgentMessage:
     def test_inserts_and_returns_id(self, pg_agent):
