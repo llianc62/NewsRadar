@@ -1236,3 +1236,43 @@ async def test_tool_result_truncated_to_budget(mock_tools):
 
     assert len(msg.content) < 500           # 远小于 5000 原始结果
     assert "[截断" in msg.content
+
+
+@pytest.mark.asyncio
+async def test_last_input_tokens_set_from_usage_stream(mock_brain):
+    """流式路径同样回写 last_input_tokens(生产唯一 chat 路径)。"""
+    async def _stream(*args, **kwargs):
+        yield AIMessageChunk(content="hi", usage_metadata={
+            "input_tokens": 1234, "output_tokens": 5, "total_tokens": 1239,
+        })
+
+    mock_brain.chat_stream = _stream
+    ex = ReActExecutor(brain=mock_brain, memory=NullMemory())
+    ctx = Context(user_input="hi")
+    _ = [t async for t in ex.run_stream(ctx)]
+
+    assert ctx.last_input_tokens == 1234
+    assert ctx.total_input_tokens == 1234
+
+
+@pytest.mark.asyncio
+async def test_tool_result_budget_accumulates_across_calls(mock_brain, mock_tools):
+    """同一助手轮内多个工具共享剩余预算,不各自拿满导致叠加过冲。"""
+    mock_tools.execute.return_value = "x" * 5000
+    ex = ReActExecutor(brain=mock_brain, memory=NullMemory(), tools=mock_tools)
+    ctx = Context(user_input="hi", max_context_tokens=1000, compress_threshold=0.7)
+    ctx.last_input_tokens = 600  # 剩余预算 700-600=100
+    tool_calls = [
+        {"name": "f", "args": {}, "id": "c1"},
+        {"name": "f", "args": {}, "id": "c2"},
+    ]
+
+    await ex._execute_tool_calls(tool_calls, ctx)
+    tool_msgs = [m for m in ctx.messages if m.role == "tool"]
+
+    assert len(tool_msgs) == 2
+    assert mock_tools.execute.await_count == 2
+    # 首个结果受 ~100 预算截断,第二个因已耗尽被截得更狠(甚至空)
+    assert len(tool_msgs[0].content) < 500
+    assert len(tool_msgs[1].content) < len(tool_msgs[0].content)
+    assert sum(len(m.content) for m in tool_msgs) < 5000
