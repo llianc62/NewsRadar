@@ -62,6 +62,8 @@ async def extract_new_memories(db, models_config: dict, llm_chat=None) -> int:
     total = 0
     for agent_id in agent_ids:
         try:
+            # shortcut: 空提炼不推进水位，无新 fact 的会话每轮重发 LLM，
+            # 升级=引入独立 extract 水位/时间戳表
             watermark = await asyncio.to_thread(db.get_memory_watermark, agent_id)
             since = watermark or datetime.min
             rows = await asyncio.to_thread(db.get_messages_since, agent_id, since)
@@ -72,7 +74,10 @@ async def extract_new_memories(db, models_config: dict, llm_chat=None) -> int:
             for row in rows:
                 grouped.setdefault(str(row["session_id"]), []).append(row)
 
-            storage = PgMemoryStorage(db, agent_id)
+            # Buffer the whole agent's facts, flush only after every session's
+            # LLM call succeeded: a mid-run failure then writes nothing for this
+            # agent, so the watermark stays put and it is retried next round.
+            pending: list[tuple[str, str]] = []
             for session_id, session_rows in grouped.items():
                 messages = [
                     {"role": "system", "content": _EXTRACT_SYSTEM_PROMPT},
@@ -81,12 +86,15 @@ async def extract_new_memories(db, models_config: dict, llm_chat=None) -> int:
                 out = (await llm_chat(messages) or "").strip()
                 for line in out.splitlines():
                     fact = line.strip()
-                    if not fact:
-                        continue
-                    await storage.save(
-                        session_id=session_id, content=fact, memory_type="fact",
-                    )
-                    total += 1
+                    if fact:
+                        pending.append((session_id, fact))
+
+            storage = PgMemoryStorage(db, agent_id)
+            for sid, fact in pending:
+                # Residual: a save failure mid-flush may leave earlier rows
+                # written; the dominant loss path (deferring writes) is gone.
+                await storage.save(session_id=sid, content=fact, memory_type="fact")
+                total += 1
         except Exception as e:
             logger.warning("memory extract failed for %s: %s", agent_id, e)
             continue
