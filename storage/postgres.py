@@ -558,23 +558,35 @@ class PostgreSQL:
         finally:
             self._pool.putconn(conn)
 
-    def get_agent_messages(self, session_id: int, limit: int = 50) -> list[dict]:
-        """获取某会话最近 ``limit`` 条消息（按时间正序返回）。"""
+    def get_agent_messages(self, session_id: int, limit: int | None = None) -> list[dict]:
+        """获取某会话最近 ``limit`` 条消息（按时间正序返回）。
+
+        ``limit=None`` 时读取全量消息（按时间正序）；有值时取「最近 N 条正序」。
+        """
         conn = self._pool.getconn()
         try:
             with conn.cursor() as cur:
-                cur.execute(
-                    """SELECT id, session_id, role, agent_id, model_version, content, created_at
-                       FROM (
-                           SELECT id, session_id, role, agent_id, model_version, content, created_at
+                if limit is None:
+                    cur.execute(
+                        """SELECT id, session_id, role, agent_id, model_version, content, created_at
                            FROM agent_messages
                            WHERE session_id = %s
-                           ORDER BY created_at DESC
-                           LIMIT %s
-                       ) t
-                       ORDER BY created_at ASC""",
-                    (session_id, limit),
-                )
+                           ORDER BY created_at ASC""",
+                        (session_id,),
+                    )
+                else:
+                    cur.execute(
+                        """SELECT id, session_id, role, agent_id, model_version, content, created_at
+                           FROM (
+                               SELECT id, session_id, role, agent_id, model_version, content, created_at
+                               FROM agent_messages
+                               WHERE session_id = %s
+                               ORDER BY created_at DESC
+                               LIMIT %s
+                           ) t
+                           ORDER BY created_at ASC""",
+                        (session_id, limit),
+                    )
                 rows = cur.fetchall()
                 return [
                     {
