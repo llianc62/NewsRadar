@@ -16,3 +16,15 @@ def test_run_starts_mcp_server():
     src = inspect.getsource(NewsRadarDaemon.run).splitlines()
     assert any("_start_mcp_server" in ln for ln in src), \
         "run() 必须调用 _start_mcp_server(聊天室 agent 依赖 MCP)"
+
+
+def test_daemon_registers_memory_extract_timer():
+    """回归: run() 必须注册 MemoryExtract Timer/Worker。
+
+    否则 memory_extract_interval_minutes 成为死配置,记忆提炼任务永不运行。
+    """
+    from main import NewsRadarDaemon
+    src = inspect.getsource(NewsRadarDaemon.run)
+    assert "MemoryExtract" in src, "run() 必须注册 MemoryExtract worker/timer"
+    assert "memory_extract_interval_minutes" in src, \
+        "run() 定时器必须使用 agent.memory_extract_interval_minutes"

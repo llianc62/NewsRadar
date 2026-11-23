@@ -66,10 +66,12 @@ class NewsRadarDaemon:
         # ── Channels (asyncio.Queue — Go-style signal + data carrier) ──
         self._crawl_queue: asyncio.Queue = asyncio.Queue()
         self._sync_queue: asyncio.Queue = asyncio.Queue()
+        self._mem_extract_queue: asyncio.Queue = asyncio.Queue()
 
         # ── Locks (prevent duplicate trigger while job is running) ──
         self._crawl_lock = asyncio.Lock()
         self._sync_lock = asyncio.Lock()
+        self._mem_extract_lock = asyncio.Lock()
 
     # ── Helpers ──────────────────────────────────────────────────
 
@@ -201,6 +203,12 @@ class NewsRadarDaemon:
 
         return {"success": True, "summary": summary, "count": total}
 
+    async def _mem_extract_job(self) -> dict:
+        """Extract new long-term memories from recent role-agent messages."""
+        from agent.memory_extract import extract_new_memories
+        n = await extract_new_memories(self.db, self.config["agent"]["models"])
+        return {"success": True, "summary": f"记忆提炼完成，新增 {n} 条", "count": n}
+
     async def _sync_job(self) -> dict:
         """Sync cloud SQLite data into PostgreSQL."""
         cloud_config = self.config["storage"]["cloud"]
@@ -265,6 +273,7 @@ class NewsRadarDaemon:
             compress_threshold=agent_cfg["compress_threshold"],
             compress_target=agent_cfg["compress_target"],
             min_window=agent_cfg["min_window"],
+            recall_max_chars=agent_cfg["recall_max_chars"],
         )
 
         app = create_app(self.db, s3_config, queues=queues, crawler=crawler,
@@ -279,6 +288,7 @@ class NewsRadarDaemon:
         for coro, lock in [
             (lambda: self._worker("Crawl", self._crawl_queue, self._crawl_job, self._crawl_lock), self._crawl_lock),
             (lambda: self._worker("Sync", self._sync_queue, self._sync_job, self._sync_lock), self._sync_lock),
+            (lambda: self._worker("MemoryExtract", self._mem_extract_queue, self._mem_extract_job, self._mem_extract_lock), self._mem_extract_lock),
         ]:
             worker = asyncio.create_task(coro(), name=coro.__name__)
             self._bg_tasks.append(worker)
@@ -290,6 +300,7 @@ class NewsRadarDaemon:
         for queue, interval, name, lock in [
             (self._crawl_queue, crawl_interval, "Crawl", self._crawl_lock),
             (self._sync_queue, sync_interval, "Sync", self._sync_lock),
+            (self._mem_extract_queue, agent_cfg["memory_extract_interval_minutes"], "MemoryExtract", self._mem_extract_lock),
         ]:
             timer = asyncio.create_task(self._timer(queue, interval, name, lock), name=f"timer_{name}")
             self._bg_tasks.append(timer)

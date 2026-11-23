@@ -25,3 +25,10 @@ def test_agent_compression_config_defaults():
     assert cfg["compress_threshold"] == 0.7
     assert cfg["compress_target"] == 0.5
     assert cfg["min_window"] == 2
+
+
+def test_memory_extract_config_defaults():
+    """回归: 记忆提炼间隔与回顾块上限须由 _load_agent_config 回传。"""
+    cfg = load_config("config/config.yaml")["agent"]
+    assert cfg["memory_extract_interval_minutes"] == 10
+    assert cfg["recall_max_chars"] == 6000
