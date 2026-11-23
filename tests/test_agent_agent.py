@@ -1144,29 +1144,29 @@ async def test_run_stream_cancel_appends_partial_assistant(mock_brain):
 
 
 @pytest.mark.asyncio
-async def test_prepare_calls_memory_compress(mock_brain):
-    """_prepare 在 append user 之后调用一次 memory.compress(ctx)。"""
+async def test_prepare_calls_ctx_compress(mock_brain):
+    """_prepare 在 append user 之后调用一次 ctx.compress()(不再走 memory)。"""
     mock_brain.chat.return_value = make_ai(content="answer", tool_calls=[])
 
-    class CompressMemory(NullMemory):
-        def __init__(self):
+    class CompressCtx(Context):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
             self.compress_calls = 0
             self.n_at_call = 0
             self.last_role_at_call = None
 
-        async def compress(self, ctx):
+        async def compress(self):
             self.compress_calls += 1
-            self.n_at_call = len(ctx.messages)
-            self.last_role_at_call = ctx.messages[-1].role if ctx.messages else None
+            self.n_at_call = len(self.messages)
+            self.last_role_at_call = self.messages[-1].role if self.messages else None
 
-    mem = CompressMemory()
-    ex = ReActExecutor(brain=mock_brain, memory=mem)
-    ctx = Context(user_input="hi")
+    ex = ReActExecutor(brain=mock_brain, memory=NullMemory())
+    ctx = CompressCtx(user_input="hi")
     await ex.run(ctx)
 
-    assert mem.compress_calls == 1
-    assert mem.last_role_at_call == "user"   # user 先 append 再压缩
-    assert mem.n_at_call == 1
+    assert ctx.compress_calls == 1
+    assert ctx.last_role_at_call == "user"   # user 先 append 再压缩
+    assert ctx.n_at_call == 1
 
 
 def test_build_llm_messages_filters_old_tool_results_and_window():
@@ -1294,3 +1294,205 @@ async def test_tool_result_budget_accumulates_across_calls(mock_brain, mock_tool
     assert len(tool_msgs[0].content) < 500
     assert len(tool_msgs[1].content) < len(tool_msgs[0].content)
     assert sum(len(m.content) for m in tool_msgs) < 5000
+
+
+# ── Context.compress (moved from LongTermMemory) ─────────────────
+
+
+@pytest.mark.asyncio
+async def test_compress_noop_under_threshold():
+    calls = []
+
+    async def summarize(s, o):
+        calls.append(1)
+        return ""
+
+    ctx = Context(session_id="1", max_context_tokens=100000,
+                  summarize=summarize, compress_threshold=0.9)
+    msgs = [Message(role="user", content="hi"),
+            Message(role="assistant", content="yo")]
+    ctx.messages = msgs
+    await ctx.compress()
+    # 未超阈值：ctx.messages 原样，summarize 未被调
+    assert calls == []
+    assert ctx.messages == msgs
+    assert ctx.memories == []
+
+
+@pytest.mark.asyncio
+async def test_compress_does_not_mutate_messages():
+    async def summarize(s, o):
+        return "摘要文本"
+
+    ctx = Context(session_id="1", max_context_tokens=100000,
+                  summarize=summarize, window_size=2, min_window=1,
+                  compress_threshold=0.9, compress_target=0.1)
+    ctx.last_input_tokens = 95000  # 触发压缩
+    ctx.messages = [
+        Message(role="user", content="q1"),
+        Message(role="assistant", content="a1", tool_calls=[{"id": "c1"}]),
+        Message(role="tool", tool_call_id="c1", name="t", content="结果"),
+        Message(role="assistant", content="final1"),
+        Message(role="user", content="q2"),
+        Message(role="assistant", content="a2"),
+        Message(role="user", content="q3"),
+        Message(role="assistant", content="a3"),
+    ]
+    before = ctx.messages
+    await ctx.compress()
+
+    # ctx.messages 全量 append-only，内容不变
+    assert ctx.messages is before
+    assert [m.content for m in ctx.messages] == \
+        ["q1", "a1", "结果", "final1", "q2", "a2", "q3", "a3"]
+    # summary 写入 ctx.memories、raw_turns 被设为有效窗口
+    summaries = [b for b in ctx.memories if b.title == "对话摘要"]
+    assert len(summaries) == 1
+    assert summaries[0].content == "摘要文本"
+    assert summaries[0].source == "memory"
+    assert summaries[0].order == 5
+    assert ctx.raw_turns == 2
+
+    # 二次压缩不重复追加摘要块（replace 语义）
+    await ctx.compress()
+    assert len([b for b in ctx.memories if b.title == "对话摘要"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_compress_summarizes_overflow_once():
+    calls = []
+
+    async def summarize(s, o):
+        calls.append((s, len(o)))
+        return "摘要"
+
+    ctx = Context(session_id="1", max_context_tokens=100000,
+                  summarize=summarize, window_size=2, min_window=1,
+                  compress_threshold=0.9, compress_target=0.1)
+    ctx.last_input_tokens = 95000  # 触发压缩
+    ctx.messages = [
+        Message(role="user", content="q1"),
+        Message(role="assistant", content="a1"),
+        Message(role="user", content="q2"),
+        Message(role="assistant", content="a2"),
+        Message(role="user", content="q3"),
+        Message(role="assistant", content="a3"),
+    ]
+    await ctx.compress()
+    assert calls == [("", 1)]  # 只折一次、只折溢出
+    await ctx.compress()        # 再压无新增溢出 → 不再调
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_compress_summary_failure_degrades():
+    async def boom(s, o):
+        raise RuntimeError("llm down")
+
+    ctx = Context(session_id="1", max_context_tokens=100000,
+                  summarize=boom, window_size=2, min_window=1,
+                  compress_threshold=0.9, compress_target=0.1)
+    ctx.last_input_tokens = 95000
+    ctx.messages = [
+        Message(role="user", content="q1"),
+        Message(role="assistant", content="a1"),
+        Message(role="user", content="q2"),
+        Message(role="assistant", content="a2"),
+        Message(role="user", content="q3"),
+        Message(role="assistant", content="a3"),
+    ]
+    await ctx.compress()     # 不抛
+    assert ctx._summary == ""           # 保留旧摘要(空)
+    assert ctx._summarized_turns == 0   # 水位移未动
+    assert ctx.memories == []           # 无摘要块
+
+
+@pytest.mark.asyncio
+async def test_compress_empty_summary_keeps_turns_in_window():
+    """空摘要不得推进水位:那些轮必须留在 raw 窗口,不静默丢结论。"""
+    async def empty_summarize(s, o):
+        return ""
+
+    ctx = Context(session_id="1", max_context_tokens=100000,
+                  summarize=empty_summarize, window_size=2, min_window=1,
+                  compress_threshold=0.9, compress_target=0.1)
+    ctx.last_input_tokens = 95000  # 触发压缩
+    for i in range(3):
+        ctx.messages += [Message(role="user", content=f"q{i}"),
+                         Message(role="assistant", content=f"a{i}")]
+
+    await ctx.compress()
+
+    assert ctx._summarized_turns == 0     # 水位未动
+    assert ctx.raw_turns == 3             # 全部 3 轮仍在 raw 窗口
+    assert not [b for b in ctx.memories if b.title == "对话摘要"]
+
+
+@pytest.mark.asyncio
+async def test_compress_no_gap_after_halving():
+    """收缩窗口后必须满覆盖:未摘要的轮都在 raw 窗口内(不丢结论)。
+
+    window_size=4 -> halve 到 min_window=2,但只折到 total-4;若 raw_turns
+    只用 halve 后的 2,中间 2 轮会消失。修复后 raw_turns 必须等于
+    max(window, total - _summarized_turns)。
+    """
+    calls = []
+
+    async def summarize(s, texts):
+        calls.append((s, list(texts)))
+        return "摘要"
+
+    ctx = Context(session_id="1", max_context_tokens=100000,
+                  summarize=summarize, window_size=4, min_window=2,
+                  compress_threshold=0.9, compress_target=0.1)
+    ctx.last_input_tokens = 95000  # 触发压缩
+    for i in range(6):
+        ctx.messages += [Message(role="user", content=f"q{i}"),
+                         Message(role="assistant", content=f"a{i}")]
+
+    await ctx.compress()
+
+    # 只折了越过 window=4 的最老 2 轮,且已投影为纯文本(工具结果丢弃)
+    assert calls == [("", ["用户: q0\n助手: a0", "用户: q1\n助手: a1"])]
+    assert ctx._summarized_turns == 2
+    # 不变式: 6 轮 - 已摘要 2 轮 = 4 轮必须留在 raw 窗口
+    assert ctx.raw_turns == 4
+
+
+@pytest.mark.asyncio
+async def test_activate_survives_summary():
+    """activate() 重建 ctx 后摘要与水位经 DefaultAgent 镜像存续。"""
+    async def summarize(old, texts):
+        return "滚动摘要"
+
+    class FakeExecutor:
+        async def run(self, ctx):
+            ctx.messages = [
+                Message(role="user", content="q1"),
+                Message(role="assistant", content="a1"),
+                Message(role="user", content="q2"),
+                Message(role="assistant", content="a2"),
+                Message(role="user", content="q3"),
+                Message(role="assistant", content="a3"),
+            ]
+            ctx.last_input_tokens = 60
+            await ctx.compress()
+            return "done"
+
+    agent = DefaultAgent(
+        config={},
+        executor=FakeExecutor(),
+        summarize=summarize,
+        max_context_tokens=100,
+        compress_threshold=0.5,
+        compress_target=0.1,
+        min_window=1,
+        window_size=2,
+    )
+    await agent.chat("第一轮", session_id="1")
+    assert agent._ctx_summary == "滚动摘要"       # chat 拷回镜像
+    assert agent._ctx_summarized_turns == 1
+
+    await agent.activate("1")
+    assert agent._ctx._summary == "滚动摘要"      # 镜像播种新 ctx
+    assert agent._ctx._summarized_turns == 1      # 水位不回退

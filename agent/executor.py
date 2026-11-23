@@ -299,9 +299,9 @@ class ReActExecutor(Executor):
                 logger.warning("knowledge.search failed, degrade: %s", e)
         ctx.messages.append(Message(role="user", content=ctx.user_input))
         try:
-            await self._memory.compress(ctx)
+            await ctx.compress()
         except Exception as e:
-            logger.warning("memory.compress failed, degrade: %s", e)
+            logger.warning("ctx.compress failed, degrade: %s", e)
 
     # ── LLM 消息拼装 ───────────────────────────────────────────
 

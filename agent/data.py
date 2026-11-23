@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Callable
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -48,6 +51,16 @@ def turn_text(turn: list[Message]) -> tuple[str, str]:
     a = next((m.content for m in reversed(turn)
               if m.role == "assistant" and not m.tool_calls and m.content), "")
     return u, a
+
+
+def _render_turn(user: str, assistant: str) -> str:
+    """把一轮投影为纯文本(丢弃工具结果/工具调用),空半截省略。"""
+    parts = []
+    if user:
+        parts.append(f"用户: {user}")
+    if assistant:
+        parts.append(f"助手: {assistant}")
+    return "\n".join(parts)
 
 
 @dataclass
@@ -97,6 +110,14 @@ class Context:
     compress_threshold: float = 0.7   # Task 4 停手/截断用
     raw_turns: int = 20               # 有效窗口,_prepare 写、_build_llm_messages 读
 
+    # ── 压缩 ─────────────────────────────────
+    summarize: Callable | None = None  # async (old_summary, overflow_texts) -> str;None 则不压缩
+    compress_target: float = 0.5
+    min_window: int = 2
+    window_size: int = 20
+    _summary: str = ""
+    _summarized_turns: int = 0
+
     @property
     def final_output(self) -> str:
         """最终 assistant 输出(messages 最后一条 assistant 的 content)。"""
@@ -111,6 +132,57 @@ class Context:
         total = self.total_input_tokens + self.total_output_tokens
         limit = self.max_context_tokens - self.reserve_tokens
         return total / limit if limit > 0 else 0.0
+
+    async def compress(self) -> None:
+        """压缩上下文:超阈值时把最老文本轮折进滚动摘要,不删 ``self.messages``。
+
+        只产出摘要(写 ``self.memories``)并可收缩 ``self.raw_turns``;
+        summarize 失败降级(保留旧摘要/水位,不抛)。
+        """
+        size = self.last_input_tokens
+        if size <= 0:
+            size = sum(len(m.content or "") for m in self.messages)
+        if size < self.compress_threshold * self.max_context_tokens:
+            return
+        if self.summarize is None:  # 无摘要器则只回设窗口,压缩无从谈起
+            self.raw_turns = self.window_size
+            return
+        turns = split_turns(self.messages)
+        total = len(turns)
+        window = self.window_size
+        try:
+            while (size >= self.compress_target * self.max_context_tokens
+                   and window > self.min_window):
+                overflow_end = total - window
+                # 只折新增溢出:从上次折到的位置开始,而非重折整个前缀
+                new_overflow = turns[self._summarized_turns:overflow_end]
+                if new_overflow:
+                    texts = [
+                        _render_turn(*turn_text(t)) for t in new_overflow
+                    ]
+                    # 空摘要不得推进水位:否则这些轮离开 raw 窗口又没写摘要块,
+                    # 等于永久丢轮。保留旧摘要/水位,后续轮次再重试。
+                    new_summary = await self.summarize(self._summary, texts)
+                    if new_summary:
+                        self._summary = new_summary
+                        self._summarized_turns = overflow_end
+                window = max(self.min_window, window // 2)
+        except Exception as e:
+            # 摘要失败:保留旧摘要与水位,降级不阻断对话
+            logger.warning("compress summarize failed, degrade: %s", e)
+        # 不变式:未摘要的轮必在 raw 窗口(收缩窗口不得丢轮)
+        self.raw_turns = max(window, total - self._summarized_turns)
+        if self._summary:
+            summary_block = MemoryBlock(
+                title="对话摘要", content=self._summary,
+                source="memory", order=5,
+            )
+            for i, b in enumerate(self.memories):
+                if b.title == "对话摘要":
+                    self.memories[i] = summary_block  # replace,非追加
+                    break
+            else:
+                self.memories.append(summary_block)
 
 
 @dataclass
