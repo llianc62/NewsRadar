@@ -242,6 +242,8 @@ def _load_agent_config(raw: dict) -> dict:
         "min_window": agent.get("min_window", 2),
         "memory_enabled": agent.get("memory_enabled", True),
         "compression_strategy": agent.get("compression_strategy", "window"),
+        "memory_extract_interval_minutes": agent.get("memory_extract_interval_minutes", 10),
+        "recall_max_chars": agent.get("recall_max_chars", 6000),
         "default_model": agent.get("default_model", "quick"),
         "models": _load_models_config(agent),
     }

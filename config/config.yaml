@@ -349,6 +349,8 @@ agent:
   min_window: 2              # 窗口下限
   memory_enabled: true
   compression_strategy: window
+  memory_extract_interval_minutes: 10   # 角色记忆提炼定时任务周期(分钟)
+  recall_max_chars: 6000                # 上一会话回顾注入块的字符上限(保尾截断)
   default_model: quick
   # 模型配置 - key 为别名(default/quick/deep)，value 为 {protocol, model, base_url, api_key}。
   # env 覆盖：MODELS_<NAME>_MODEL / _BASE_URL / _API_KEY。必填，缺失时 load_config 报错。
