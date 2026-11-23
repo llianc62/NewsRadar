@@ -8,7 +8,6 @@ from abc import ABC, abstractmethod
 from typing import Any
 
 import jieba.analyse
-import jieba.posseg
 import psycopg2.extras
 
 from .data import Context, MemoryBlock, Message
@@ -260,24 +259,69 @@ class PgMemoryStorage(MemoryStorage):
 
 
 class LongTermMemory(ShortTermMemory):
-    """长期记忆 -- 继承 ShortTerm,叠加 agent_memories 检索/提炼。
+    """长期记忆（角色记忆）-- 继承 ShortTerm,叠加跨会话注入块。
 
-    记忆提取策略:
-    - 触发性: 检测到关键信息时即时存储(实体/长回复 -> fact)
+    加载（build/activate 时总是执行）:
+    - 「上一会话回顾」(order=7): 该角色最近其他会话的完整转写,按字符封顶保尾截断。
+    - 「历史记忆」(order=8): 该 memory_id 最近 5 条记忆,排除 top-1 会话去重。
+    跨会话内容只进 ``ctx.memories``,``ctx.messages`` 保持本会话纯净(显示/水位零改动)。
+    每轮按输入检索「相关记忆」(order=10),范围覆盖该 memory_id 全部会话。
+
+    提炼不在 save 路径(移至 daemon 定时任务)。
     """
 
-    def __init__(self, db, mem_storage, window_size: int = 20):
-        super().__init__(db, window_size)
+    def __init__(self, db, mem_storage, memory_id: str, window_size: int = 20,
+                 agent_id: str = "0", recall_max_chars: int = 6000):
+        super().__init__(db, window_size, agent_id)
         self._mem_storage = mem_storage
+        self._memory_id = memory_id
+        self._recall_max_chars = recall_max_chars
 
     async def load(self, ctx):
-        await super().load(ctx)
+        await super().load(ctx)  # ctx.messages 只装本会话
+        sid = self._parse_session_id(ctx.session_id)
+        if sid is None:
+            return
+
+        # 1) 上一会话回顾
+        top1_session_id = None
+        rows = await asyncio.to_thread(
+            self._db.get_latest_agent_messages, self._agent_id, sid
+        )
+        if rows:
+            top1_session_id = rows[0]["session_id"]
+            text = "\n".join(
+                f"用户: {r['content']}" if r["role"] == "user"
+                else f"助手: {r['content']}"
+                for r in rows
+            )
+            if len(text) > self._recall_max_chars:
+                text = "…[较早部分已省略]\n" + text[-self._recall_max_chars:]
+            ctx.memories.append(MemoryBlock(
+                title="上一会话回顾", content=text, source="memory", order=7,
+            ))
+
+        # 2) 历史记忆（排除 top-1 会话,其内容已在回顾块）
+        exclude = str(top1_session_id) if top1_session_id is not None else None
+        mems = await asyncio.to_thread(
+            self._db.get_recent_memories, self._memory_id, 5, exclude
+        )
+        if mems:
+            lines = [
+                f"- [{m.get('memory_type', 'note')}] {m['content']}"
+                for m in reversed(mems)  # DB 新->旧,反转为旧->新便于阅读
+            ]
+            ctx.memories.append(MemoryBlock(
+                title="历史记忆", content="\n".join(lines), source="memory", order=8,
+            ))
+
+        # 3) 每轮相关记忆检索（去掉 session 过滤,跨会话 facts 才可达）
         if not ctx.user_input:
             return
         query = self._build_search_query(ctx.user_input)
         if not query:
             return
-        mems = await self._mem_storage.search(query, top_k=5, session_id=ctx.session_id)
+        mems = await self._mem_storage.search(query, top_k=5, session_id="")
         if mems:
             ctx.memories.append(MemoryBlock(
                 title="相关记忆", source="memory",
@@ -285,10 +329,7 @@ class LongTermMemory(ShortTermMemory):
             ))
 
     async def save(self, ctx) -> int:
-        n = await super().save(ctx)
-        if n > 0 and self._should_extract(ctx):  # 仅实际落库的轮次才提炼
-            await self._extract_and_store(ctx)
-        return n
+        return await super().save(ctx)
 
     def _build_search_query(self, user_input: str) -> str:
         """提取检索关键词。
@@ -308,38 +349,6 @@ class LongTermMemory(ShortTermMemory):
         else:
             # 英文 -> 跳过 jieba，PG FTS 自己处理
             return stripped
-
-    def _should_extract(self, ctx: Any) -> bool:
-        """判断本次对话是否需要触发记忆提取。
-
-        触发条件（任一满足即可）:
-        1. 用户输入包含命名实体（人名、地名、机构名），值得记住
-        2. assistant 输出较长（>100 字符），可能包含值得记住的信息
-        """
-        if self._has_notable_entities(ctx.user_input):
-            return True
-        return len(ctx.final_output) > 100
-
-    @staticmethod
-    def _has_notable_entities(text: str) -> bool:
-        """用 jieba POS 标签检测是否包含值得记忆的命名实体。"""
-        if not text or len(text) < 3:
-            return False
-        words = jieba.posseg.lcut(text)
-        for w in words:
-            if w.flag in ("nr", "ns", "nt") and len(w.word) >= 2:
-                return True
-        return False
-
-    async def _extract_and_store(self, ctx: Any) -> None:
-        """提取关键信息并存储。"""
-        summary = ctx.final_output[:200]
-
-        await self._mem_storage.save(
-            session_id=ctx.session_id,
-            content=summary,
-            memory_type="fact",
-        )
 
     @staticmethod
     def _format_memories(memories: list[dict]) -> str:

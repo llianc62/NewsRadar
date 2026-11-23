@@ -11,8 +11,10 @@ from agent.memory import (
     LongTermMemory,
     Memory,
     NullMemory,
+    PgMemoryStorage,
     ShortTermMemory,
 )
+from tests.conftest_db import capture_sql
 
 
 # ── Fixtures ──────────────────────────────────────────────────
@@ -20,9 +22,11 @@ from agent.memory import (
 
 @pytest.fixture
 def mock_db():
-    """Mock db with get_agent_messages / save_agent_message."""
+    """Mock db with the message/memory queries LongTermMemory touches."""
     db = MagicMock()
     db.get_agent_messages.return_value = []
+    db.get_latest_agent_messages.return_value = []
+    db.get_recent_memories.return_value = []
     return db
 
 
@@ -243,9 +247,10 @@ async def test_short_term_load_skips_non_numeric_session_id(mock_db):
 
 @pytest.mark.asyncio
 async def test_long_term_load_history_and_memories(mock_db, mock_mem_storage):
+    """本会话转写进 ctx.messages,每轮检索结果进 ctx.memories(order=10)。"""
     mock_db.get_agent_messages.return_value = [{"role": "user", "content": "q"}]
     mock_mem_storage.search.return_value = [{"memory_type": "fact", "content": "remembered"}]
-    m = LongTermMemory(mock_db, mock_mem_storage)
+    m = LongTermMemory(mock_db, mock_mem_storage, memory_id="m1")
     ctx = Context(session_id="1", user_input="hi")
     await m.load(ctx)
     assert len(ctx.messages) == 1
@@ -257,79 +262,127 @@ async def test_long_term_load_history_and_memories(mock_db, mock_mem_storage):
 @pytest.mark.asyncio
 async def test_long_term_load_no_user_input(mock_db, mock_mem_storage):
     mock_db.get_agent_messages.return_value = []
-    m = LongTermMemory(mock_db, mock_mem_storage)
+    m = LongTermMemory(mock_db, mock_mem_storage, memory_id="m1")
     ctx = Context(session_id="1", user_input="")
     await m.load(ctx)
     assert ctx.memories == []
 
 
-# ── LongTermMemory.save extraction path (C-1 regression) ──────
-
-
 @pytest.mark.asyncio
-async def test_long_term_save_extracts_on_long_output(mock_db, mock_mem_storage):
-    """save() with long assistant output triggers _extract_and_store (fact).
-
-    Regression: ctx.assistant_output was deleted (Task 2), replaced by
-    ctx.final_output property.  _should_extract / _extract_and_store /
-    _batch_merge must use final_output, not assistant_output.
-    """
-    from agent.data import Message
-
-    m = LongTermMemory(mock_db, mock_mem_storage)
-    ctx = Context(session_id="1", user_input="普通问题")
-    ctx.messages = [
-        Message(role="assistant", content="A" * 101),  # >100 chars -> _should_extract True
+async def test_long_load_injects_recall_block(mock_db, mock_mem_storage):
+    """上一会话回顾进 ctx.memories(order=7),但不污染 ctx.messages。"""
+    mock_db.get_agent_messages.return_value = [
+        {"role": "user", "content": "this-session"},
     ]
-    await m.save(ctx)
-    # _extract_and_store called -> mem_storage.save with memory_type="fact"
-    mock_mem_storage.save.assert_awaited_once()
-    args = mock_mem_storage.save.call_args
-    assert args.kwargs.get("memory_type") == "fact"
-    assert args.kwargs.get("session_id") == "1"
+    mock_db.get_latest_agent_messages.return_value = [
+        {"session_id": 7, "role": "user", "content": "prev q"},
+        {"session_id": 7, "role": "assistant", "content": "prev a"},
+    ]
+    m = LongTermMemory(mock_db, mock_mem_storage, memory_id="m1", agent_id="agent-1")
+    ctx = Context(session_id="1", user_input="")
+    await m.load(ctx)
+
+    blocks = [b for b in ctx.memories if b.title == "上一会话回顾"]
+    assert len(blocks) == 1
+    assert blocks[0].order == 7
+    assert blocks[0].source == "memory"
+    assert "用户: prev q" in blocks[0].content
+    assert "助手: prev a" in blocks[0].content
+    # Review Focus #1: ctx.messages 只含本会话消息
+    assert [msg.content for msg in ctx.messages] == ["this-session"]
+    mock_db.get_latest_agent_messages.assert_called_once_with("agent-1", 1)
 
 
 @pytest.mark.asyncio
-async def test_long_term_save_extracts_on_long_output_no_entity(mock_db, mock_mem_storage):
-    """save() with long output triggers extraction even without named entities."""
-    from agent.data import Message
+async def test_long_load_recall_block_truncates_tail(mock_db, mock_mem_storage):
+    """超长回顾保尾截断,头部标注省略,尾部保留最新一轮。"""
+    mock_db.get_agent_messages.return_value = []
+    mock_db.get_latest_agent_messages.return_value = [
+        {"session_id": 7, "role": "user", "content": "OLD" * 100},
+        {"session_id": 7, "role": "assistant", "content": "NEWEST"},
+    ]
+    m = LongTermMemory(mock_db, mock_mem_storage, memory_id="m1", recall_max_chars=50)
+    ctx = Context(session_id="1", user_input="")
+    await m.load(ctx)
 
-    m = LongTermMemory(mock_db, mock_mem_storage)
-    ctx = Context(session_id="1", user_input="普通问题没有命名实体")
-    ctx.messages = [Message(role="assistant", content="X" * 101)]  # >100 chars
-    await m.save(ctx)
-    mock_mem_storage.save.assert_awaited_once()
-    assert mock_mem_storage.save.call_args.kwargs.get("memory_type") == "fact"
-
-
-@pytest.mark.asyncio
-async def test_long_term_save_no_reextract_when_already_saved(mock_db, mock_mem_storage):
-    """freeze 重调(本轮已存)不重复落库、不重复提炼长期记忆。"""
-    from agent.data import Message
-
-    m = LongTermMemory(mock_db, mock_mem_storage)
-    ctx = Context(session_id="1", user_input="普通问题")
-    ctx.messages = [Message(role="assistant", content="A" * 150)]
-    await m.save(ctx)   # _finalize: 存 assistant + 提炼
-    await m.save(ctx)   # freeze 重调: 幂等跳过,不重复提炼
-    assert mock_db.save_agent_message.call_count == 1
-    assert mock_mem_storage.save.await_count == 1
+    block = next(b for b in ctx.memories if b.title == "上一会话回顾")
+    marker = "…[较早部分已省略]\n"
+    assert marker in block.content
+    assert block.content.endswith("NEWEST")
+    assert len(block.content) <= len(marker) + 50
 
 
 @pytest.mark.asyncio
-async def test_long_term_save_no_attribute_error(mock_db, mock_mem_storage):
-    """Regression: save() must not raise AttributeError for ctx.assistant_output.
+async def test_long_load_injects_history_memories_excluding_top1(mock_db, mock_mem_storage):
+    """历史记忆块(order=8)排除 top-1 会话,按旧到新渲染。"""
+    mock_db.get_agent_messages.return_value = []
+    mock_db.get_latest_agent_messages.return_value = [
+        {"session_id": 7, "role": "user", "content": "q"},
+    ]
+    mock_db.get_recent_memories.return_value = [
+        {"memory_type": "fact", "content": "fact newer"},
+        {"memory_type": "fact", "content": "fact older"},
+    ]
+    m = LongTermMemory(mock_db, mock_mem_storage, memory_id="m1", agent_id="a")
+    ctx = Context(session_id="1", user_input="")
+    await m.load(ctx)
 
-    ctx.final_output is a property reading ctx.messages; if _should_extract /
-    _extract_and_store / _batch_merge referenced the deleted assistant_output
-    field, the error would be swallowed by executor._finalize try/except,
-    silently breaking long-term memory extraction.
-    """
-    from agent.data import Message
+    mock_db.get_recent_memories.assert_called_once_with("m1", 5, "7")
+    block = next(b for b in ctx.memories if b.title == "历史记忆")
+    assert block.order == 8
+    assert "- [fact] fact newer" in block.content
+    assert block.content.index("fact older") < block.content.index("fact newer")
 
-    m = LongTermMemory(mock_db, mock_mem_storage)
-    ctx = Context(session_id="1", user_input="巴菲特投资苹果")
-    ctx.messages = [Message(role="assistant", content="B" * 150)]
-    # Must not raise AttributeError
-    await m.save(ctx)
-    assert not hasattr(ctx, "assistant_output")  # field deleted (spec 2.2)
+
+@pytest.mark.asyncio
+async def test_long_load_no_prior_session_no_blocks(mock_db, mock_mem_storage):
+    """无上一会话:回顾/历史块都不追加,exclude_session_id 传 None。"""
+    mock_db.get_agent_messages.return_value = []
+    m = LongTermMemory(mock_db, mock_mem_storage, memory_id="m1")
+    ctx = Context(session_id="1", user_input="")
+    await m.load(ctx)
+
+    titles = {b.title for b in ctx.memories}
+    assert "上一会话回顾" not in titles
+    assert "历史记忆" not in titles
+    mock_db.get_recent_memories.assert_called_once_with("m1", 5, None)
+
+
+@pytest.mark.asyncio
+async def test_long_save_is_short_save(mock_db, mock_mem_storage):
+    """save 只做转写落库(assistant),不触发任何提炼/记忆写入。"""
+    m = LongTermMemory(mock_db, mock_mem_storage, memory_id="m1", agent_id="a1")
+    ctx = Context(session_id="1", user_input="q")
+    ctx.messages = [Message(role="assistant", content="A" * 200)]
+    n = await m.save(ctx)
+
+    assert n == 1
+    mock_db.save_agent_message.assert_called_once_with(
+        1, "assistant", "A" * 200, agent_id="a1")
+    mock_mem_storage.save.assert_not_called()
+
+
+def _mock_pg_db():
+    """Fake PostgreSQL whose get_conn()/cursor() chain feeds a capturable cursor."""
+    db = MagicMock()
+    conn = MagicMock()
+    cur = MagicMock()
+    db.get_conn.return_value.__enter__.return_value = conn
+    conn.cursor.return_value.__enter__.return_value = cur
+    cur.fetchall.return_value = []
+    return db, cur
+
+
+@pytest.mark.asyncio
+async def test_long_memory_id_isolation():
+    """PgMemoryStorage 把构造的 memory_id 贯通到 search/save 的 SQL 参数。"""
+    db, cur = _mock_pg_db()
+    store = PgMemoryStorage(db, memory_id="m1")
+
+    await store.search("x")
+    _, params = capture_sql(cur)
+    assert params[0] == "m1"
+
+    await store.save(session_id="1", content="f")
+    _, params = capture_sql(cur)
+    assert params[1] == "m1"
