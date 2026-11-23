@@ -443,7 +443,7 @@ class PgMemoryStorage(MemoryStorage):
         agent_memories (
             id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
             session_id  TEXT NOT NULL,
-            agent_name  TEXT NOT NULL DEFAULT '',
+            memory_id   TEXT NOT NULL DEFAULT '',
             memory_type TEXT NOT NULL DEFAULT 'summary',
             content     TEXT NOT NULL,
             created_at  TIMESTAMPTZ DEFAULT now(),
@@ -456,9 +456,9 @@ class PgMemoryStorage(MemoryStorage):
         - idx_memories_search_trgm: GIN (content gin_trgm_ops)
     """
     
-    def __init__(self, db, agent_name: str = ""):
+    def __init__(self, db, memory_id: str = ""):
         self._db = db
-        self._agent_name = agent_name
+        self._memory_id = memory_id
 
     async def search(self, query: str, top_k: int = 5) -> list[dict]:
         return await asyncio.to_thread(self._search_sync, query, top_k)
@@ -472,18 +472,18 @@ class PgMemoryStorage(MemoryStorage):
                     cur.execute("""
                         SELECT id, session_id, memory_type, content, created_at
                         FROM agent_memories
-                        WHERE agent_name = %s AND content ILIKE ANY(%s)
+                        WHERE memory_id = %s AND content ILIKE ANY(%s)
                         ORDER BY created_at DESC LIMIT %s
-                    """, (self._agent_name, patterns, top_k))
+                    """, (self._memory_id, patterns, top_k))
                 else:
                     tsq = " | ".join(query.split())
                     cur.execute("""
                         SELECT id, session_id, memory_type, content, created_at
                         FROM agent_memories
-                        WHERE agent_name = %s
+                        WHERE memory_id = %s
                           AND to_tsvector('english', content) @@ to_tsquery('english', %s)
                         ORDER BY ts_rank(...) DESC LIMIT %s
-                    """, (self._agent_name, tsq, tsq, top_k))
+                    """, (self._memory_id, tsq, tsq, top_k))
                 return [dict(r) for r in cur.fetchall()]
 
     async def save(self, session_id, content, memory_type="summary"):

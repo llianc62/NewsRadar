@@ -1,7 +1,7 @@
 """增量记忆提炼定时任务。
 
 每轮扫描各角色 agent 的新消息（新于该 memory_id 的 agent_memories 水位），
-按会话分组调 LLM 提炼值得长期记住的 fact，逐行追加到 ``agent_memories``。
+按会话分组调 LLM 提炼值得长期记住的 fact，单事务批量追加到 ``agent_memories``。
 daemon 接线见 Task 7。
 """
 
@@ -42,6 +42,11 @@ def _render_conversation(rows: list[dict]) -> str:
     )
 
 
+def _parse_ts(value):
+    """``get_messages_since`` 的 created_at 可能是 datetime 或 isoformat 字符串。"""
+    return value if isinstance(value, datetime) else datetime.fromisoformat(value)
+
+
 async def extract_new_memories(db, models_config: dict, llm_chat=None) -> int:
     """扫描各角色的新消息,提炼为 ``agent_memories`` fact。返回写入行数。
 
@@ -69,6 +74,9 @@ async def extract_new_memories(db, models_config: dict, llm_chat=None) -> int:
             rows = await asyncio.to_thread(db.get_messages_since, agent_id, since)
             if not rows:
                 continue
+            # 水位以「批次内最新源消息时间」为准,而非 fact 的 INSERT 时间:
+            # 提炼期间到达的新消息时间 > 该水位,下一轮仍会被扫到。
+            batch_max = max(_parse_ts(r["created_at"]) for r in rows)
 
             grouped: dict[str, list[dict]] = {}
             for row in rows:
@@ -89,12 +97,15 @@ async def extract_new_memories(db, models_config: dict, llm_chat=None) -> int:
                     if fact:
                         pending.append((session_id, fact))
 
-            storage = PgMemoryStorage(db, agent_id)
-            for sid, fact in pending:
-                # Residual: a save failure mid-flush may leave earlier rows
-                # written; the dominant loss path (deferring writes) is gone.
-                await storage.save(session_id=sid, content=fact, memory_type="fact")
-                total += 1
+            # 单条 execute_values = 单事务:整批 fact 全写或全不写,
+            # 中途失败不会推进水位丢掉未写 fact 的源消息。
+            records = [
+                {"session_id": sid, "content": fact,
+                 "memory_type": "fact", "created_at": batch_max}
+                for sid, fact in pending
+            ]
+            await PgMemoryStorage(db, agent_id).batch_save(records)
+            total += len(records)
         except Exception as e:
             logger.warning("memory extract failed for %s: %s", agent_id, e)
             continue

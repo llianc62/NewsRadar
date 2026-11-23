@@ -158,18 +158,21 @@ class Context:
             while (size >= self.compress_target * self.max_context_tokens
                    and window > self.min_window):
                 overflow_end = total - window
-                # 只折新增溢出:从上次折到的位置开始,而非重折整个前缀
-                new_overflow = turns[self._summarized_turns:overflow_end]
-                if new_overflow:
-                    texts = [
-                        _render_turn(*turn_text(t)) for t in new_overflow
-                    ]
-                    # 空摘要不得推进水位:否则这些轮离开 raw 窗口又没写摘要块,
-                    # 等于永久丢轮。保留旧摘要/水位,后续轮次再重试。
-                    new_summary = await self.summarize(self._summary, texts)
-                    if new_summary:
-                        self._summary = new_summary
-                        self._summarized_turns = overflow_end
+                # total < window 时 overflow_end 为负:负切片会绕到尾部、
+                # 把窗口内的轮折走并写入负水位。只有真正越界才折。
+                if overflow_end > self._summarized_turns:
+                    new_overflow = turns[self._summarized_turns:overflow_end]
+                    if new_overflow:
+                        texts = [
+                            _render_turn(*turn_text(t)) for t in new_overflow
+                        ]
+                        # 空摘要不得推进水位:否则这些轮离开 raw 窗口又没写摘要块,
+                        # 等于永久丢轮。保留旧摘要/水位,后续轮次再重试。
+                        new_summary = await self.summarize(self._summary, texts)
+                        if new_summary:
+                            self._summary = new_summary
+                            self._summarized_turns = max(
+                                self._summarized_turns, overflow_end)
                 window = max(self.min_window, window // 2)
         except Exception as e:
             # 摘要失败:保留旧摘要与水位,降级不阻断对话

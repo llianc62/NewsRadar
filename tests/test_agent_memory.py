@@ -269,9 +269,28 @@ async def test_long_load_turn_injects_related_memory(mock_db, mock_mem_storage):
     assert ctx.memories[0].title == "相关记忆"
     assert ctx.memories[0].source == "memory"
     assert ctx.memories[0].order == 10
-    assert "remembered" in ctx.memories[0].content
+    assert "- [fact] remembered" in ctx.memories[0].content
+    # 标题由 prompt builder 统一加 "## {title}",块内容不得重复
+    assert "## 相关记忆" not in ctx.memories[0].content
     mock_mem_storage.search.assert_awaited_once()
     assert mock_mem_storage.search.await_args.kwargs["session_id"] == ""
+
+
+@pytest.mark.asyncio
+async def test_long_load_turn_clears_stale_block_when_no_results(
+        mock_db, mock_mem_storage):
+    """本轮检索为空时撤掉上轮遗留块,避免无关问题仍带旧「相关记忆」。"""
+    mock_mem_storage.search.return_value = [
+        {"memory_type": "fact", "content": "old"}]
+    m = LongTermMemory(mock_db, mock_mem_storage, memory_id="m1")
+    ctx = Context(session_id="1", user_input="hi")
+    await m.load_turn(ctx)
+    assert any(b.title == "相关记忆" for b in ctx.memories)
+
+    mock_mem_storage.search.return_value = []
+    ctx.user_input = "unrelated question"
+    await m.load_turn(ctx)
+    assert not [b for b in ctx.memories if b.title == "相关记忆"]
 
 
 @pytest.mark.asyncio
@@ -341,6 +360,22 @@ async def test_long_load_recall_block_truncates_tail(mock_db, mock_mem_storage):
     assert marker in block.content
     assert block.content.endswith("NEWEST")
     assert len(block.content) <= len(marker) + 50
+
+
+@pytest.mark.asyncio
+async def test_long_load_recall_zero_limit_keeps_full_text(mock_db, mock_mem_storage):
+    """recall_max_chars<=0 视为不限:不截断、不加省略标记(避免 [-0:])。"""
+    mock_db.get_agent_messages.return_value = []
+    mock_db.get_latest_agent_messages.return_value = [
+        {"session_id": 7, "role": "user", "content": "x" * 100},
+    ]
+    m = LongTermMemory(mock_db, mock_mem_storage, memory_id="m1", recall_max_chars=0)
+    ctx = Context(session_id="1", user_input="")
+    await m.load(ctx)
+
+    block = next(b for b in ctx.memories if b.title == "上一会话回顾")
+    assert "较早部分已省略" not in block.content
+    assert block.content == "用户: " + "x" * 100
 
 
 @pytest.mark.asyncio

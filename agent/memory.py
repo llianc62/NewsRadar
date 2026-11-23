@@ -177,9 +177,10 @@ class PgMemoryStorage(MemoryStorage):
         return await asyncio.to_thread(self._search_sync, query, top_k, session_id)
 
     async def save(self, session_id: str, content: str,
-                   memory_type: str = "summary", **meta: Any) -> None:
+                   memory_type: str = "summary", created_at=None,
+                   **meta: Any) -> None:
         return await asyncio.to_thread(
-            self._save_sync, session_id, content, memory_type,
+            self._save_sync, session_id, content, memory_type, created_at,
         )
 
     async def batch_save(self, records: list[dict]) -> None:
@@ -231,34 +232,61 @@ class PgMemoryStorage(MemoryStorage):
                 return [dict(r) for r in cur.fetchall()]
 
     def _save_sync(self, session_id: str, content: str,
-                   memory_type: str = "summary") -> None:
+                   memory_type: str = "summary", created_at=None) -> None:
         with self._db.get_conn() as conn:
             with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    INSERT INTO agent_memories
-                        (session_id, memory_id, memory_type, content)
-                    VALUES (%s, %s, %s, %s)
-                    """,
-                    (session_id, self._memory_id, memory_type, content),
-                )
+                if created_at is not None:
+                    cur.execute(
+                        """
+                        INSERT INTO agent_memories
+                            (session_id, memory_id, memory_type, content, created_at)
+                        VALUES (%s, %s, %s, %s, %s)
+                        """,
+                        (session_id, self._memory_id, memory_type, content, created_at),
+                    )
+                else:
+                    cur.execute(
+                        """
+                        INSERT INTO agent_memories
+                            (session_id, memory_id, memory_type, content)
+                        VALUES (%s, %s, %s, %s)
+                        """,
+                        (session_id, self._memory_id, memory_type, content),
+                    )
 
     def _batch_save_sync(self, records: list[dict]) -> None:
+        stamp = next((r["created_at"] for r in records if "created_at" in r), None)
         with self._db.get_conn() as conn:
             with conn.cursor() as cur:
-                psycopg2.extras.execute_values(
-                    cur,
-                    """
-                    INSERT INTO agent_memories
-                        (session_id, memory_id, memory_type, content)
-                    VALUES %s
-                    """,
-                    [
-                        (r["session_id"], self._memory_id,
-                         r.get("memory_type", "summary"), r["content"])
-                        for r in records
-                    ],
-                )
+                if stamp is not None:
+                    psycopg2.extras.execute_values(
+                        cur,
+                        """
+                        INSERT INTO agent_memories
+                            (session_id, memory_id, memory_type, content, created_at)
+                        VALUES %s
+                        """,
+                        [
+                            (r["session_id"], self._memory_id,
+                             r.get("memory_type", "summary"), r["content"],
+                             r.get("created_at", stamp))
+                            for r in records
+                        ],
+                    )
+                else:
+                    psycopg2.extras.execute_values(
+                        cur,
+                        """
+                        INSERT INTO agent_memories
+                            (session_id, memory_id, memory_type, content)
+                        VALUES %s
+                        """,
+                        [
+                            (r["session_id"], self._memory_id,
+                             r.get("memory_type", "summary"), r["content"])
+                            for r in records
+                        ],
+                    )
 
 
 # ── LongTermMemory ─────────────────────────────────────────────
@@ -301,7 +329,7 @@ class LongTermMemory(ShortTermMemory):
                 else f"助手: {r['content']}"
                 for r in rows
             )
-            if len(text) > self._recall_max_chars:
+            if len(text) > self._recall_max_chars > 0:
                 text = "…[较早部分已省略]\n" + text[-self._recall_max_chars:]
             ctx.memories.append(MemoryBlock(
                 title="上一会话回顾", content=text, source="memory", order=7,
@@ -333,6 +361,8 @@ class LongTermMemory(ShortTermMemory):
             return
         mems = await self._mem_storage.search(query, top_k=5, session_id="")
         if not mems:
+            # 本轮无检索结果:撤掉上轮遗留的「相关记忆」块,避免答非所问时仍注入
+            ctx.memories = [b for b in ctx.memories if b.title != "相关记忆"]
             return
         block = MemoryBlock(
             title="相关记忆", source="memory",
@@ -368,8 +398,7 @@ class LongTermMemory(ShortTermMemory):
 
     @staticmethod
     def _format_memories(memories: list[dict]) -> str:
-        """将记忆列表格式化为可注入 Context 的文本。"""
-        lines = ["## 相关记忆"]
-        for m in memories:
-            lines.append(f"- [{m.get('memory_type', 'note')}] {m['content']}")
-        return "\n".join(lines)
+        """将记忆列表格式化为 bullet 文本(标题由 prompt builder 统一添加)。"""
+        return "\n".join(
+            f"- [{m.get('memory_type', 'note')}] {m['content']}" for m in memories
+        )

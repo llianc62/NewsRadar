@@ -384,6 +384,25 @@ class PostgreSQL:
                     conn.commit()
                     print("[DB] Migration complete: agent_messages extended with agent_id + model_version.")
 
+                # Migration 010: rename agent_memories.agent_name -> memory_id.
+                # Schema rename only: existing rows keep their values (no backfill).
+                cur.execute(
+                    """SELECT column_name
+                       FROM information_schema.columns
+                       WHERE table_schema = 'public'
+                         AND table_name = 'agent_memories'
+                         AND column_name IN ('agent_name', 'memory_id')"""
+                )
+                mem_cols = {r[0] for r in cur.fetchall()}
+                if "agent_name" in mem_cols and "memory_id" not in mem_cols:
+                    print("[DB] Migrating: renaming agent_memories.agent_name -> memory_id...")
+                    cur.execute(
+                        """ALTER TABLE agent_memories
+                           RENAME COLUMN agent_name TO memory_id"""
+                    )
+                    conn.commit()
+                    print("[DB] Migration complete: agent_memories.memory_id renamed.")
+
         finally:
             self._pool.putconn(conn)
 

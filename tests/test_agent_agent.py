@@ -1460,6 +1460,35 @@ async def test_compress_no_gap_after_halving():
 
 
 @pytest.mark.asyncio
+async def test_compress_negative_overflow_keeps_watermark_nonnegative():
+    """total < window 时 overflow_end 为负:不得负切片折轮或写入负水位。
+
+    旧实现 turns[0:-5] 会把窗口内的 10 轮折走且水位变 -5;修复后
+    水位单调非负,二次压缩不回退。
+    """
+    async def summarize(s, texts):
+        return "摘要"
+
+    ctx = Context(session_id="1", max_context_tokens=100000,
+                  summarize=summarize, window_size=20, min_window=2,
+                  compress_threshold=0.9, compress_target=0.1)
+    ctx.last_input_tokens = 95000  # 触发压缩
+    for i in range(15):
+        ctx.messages += [Message(role="user", content=f"q{i}"),
+                         Message(role="assistant", content=f"a{i}")]
+
+    await ctx.compress()
+
+    assert ctx._summarized_turns >= 0
+    summarized = ctx._summarized_turns
+    assert summarized <= 15
+    # 未摘要的轮必须仍在 raw 窗口内(不丢结论)
+    assert ctx.raw_turns >= 15 - summarized
+    await ctx.compress()                       # 二次压缩不得回折
+    assert ctx._summarized_turns >= summarized
+
+
+@pytest.mark.asyncio
 async def test_activate_survives_summary():
     """activate() 重建 ctx 后摘要与水位经 DefaultAgent 镜像存续。"""
     async def summarize(old, texts):

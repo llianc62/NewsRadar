@@ -192,13 +192,13 @@ class TestSaveAgentMessage:
 class TestMemoryLayering:
     def test_latest_agent_messages_picks_latest_other_session(self, pg_agent):
         mock_cursor = pg_agent._pool.getconn.return_value.cursor.return_value.__enter__.return_value
+        # fetchone 有值才会执行第二条(取该会话全部行)语句
+        mock_cursor.fetchone.return_value = (7,)
         pg_agent.get_latest_agent_messages("agent-1", exclude_session_id=9)
         sql, params = capture_sql(mock_cursor)
-        assert "agent_id = %s" in sql
-        assert "session_id != %s" in sql
-        assert "MAX(created_at)" in sql
-        assert "ORDER BY created_at ASC" in sql
-        assert params.count("agent-1") >= 2
+        # 第二条语句必须带 per-agent 隔离过滤,防止串入其他 agent 的消息
+        assert "session_id = %s AND agent_id = %s" in sql
+        assert params == (7, "agent-1")
 
     def test_recent_memories_filters_and_excludes(self, pg_agent):
         mock_cursor = pg_agent._pool.getconn.return_value.cursor.return_value.__enter__.return_value

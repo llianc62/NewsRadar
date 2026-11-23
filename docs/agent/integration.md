@@ -80,7 +80,7 @@ CREATE INDEX IF NOT EXISTS idx_agent_messages_session
 CREATE TABLE IF NOT EXISTS agent_memories (
     id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     session_id  TEXT NOT NULL,
-    agent_name  TEXT NOT NULL DEFAULT '',
+    memory_id   TEXT NOT NULL DEFAULT '',
     memory_type TEXT NOT NULL DEFAULT 'summary',
     content     TEXT NOT NULL,
     created_at  TIMESTAMPTZ DEFAULT now(),
