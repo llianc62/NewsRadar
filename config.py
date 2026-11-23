@@ -72,14 +72,16 @@ def _load_app_config(raw: Dict) -> Dict:
 def _load_crawler_config(raw: Dict) -> Dict:
     crawler = raw.get("crawler", {})
     return {
-        "daemon_interval_minutes": crawler.get("daemon_interval_minutes", 60),
-        "sync_interval_minutes": crawler.get("sync_interval_minutes", 60),
+        "crawl_circle": crawler.get("crawl_circle", 60),
+        "sync_circle": crawler.get("sync_circle", 60),
         "max_retry": _get_env_int("CRAWLER_MAX_RETRY")
         or crawler.get("max_retry", 3),
         "failure_retention_days": crawler.get("failure_retention_days", 7),
         "retry_batch_size": crawler.get("retry_batch_size", 200),
         "max_workers": crawler.get("max_workers", 8),
         "timeout": crawler.get("timeout", 30),
+        "waf_request_interval": crawler.get("waf_request_interval", 3),
+        "retry_backoff_base_minutes": crawler.get("retry_backoff_base_minutes", 60),
         "newsnow": _load_newsnow_config(raw),
         "rss": _load_rss_config(raw),
     }
@@ -233,7 +235,7 @@ def _load_models_config(agent_section: Dict) -> dict:
 def _load_agent_config(raw: dict) -> dict:
     agent = raw.get("agent", {})
     return {
-        "window_size": agent.get("window_size", 10),
+        "window_size": agent.get("window_size", 200),
         "memory_enabled": agent.get("memory_enabled", True),
         "compression_strategy": agent.get("compression_strategy", "window"),
         "default_model": agent.get("default_model", "quick"),

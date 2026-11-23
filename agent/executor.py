@@ -362,7 +362,7 @@ class ReActExecutor(Executor):
         """从 AIMessage 构建 assistant Message(可选覆盖 content,用于流式累积)。"""
         return Message(
             role="assistant",
-            content=content if content is not None else (ai.content or None),
+            content=content if content is not None else (_chunk_text(ai) or None),
             tool_calls=tool_calls or None,
             usage=_ai_usage_to_dict(ai) or None,
             reasoning_content=_ai_reasoning_content(ai) or None,
@@ -718,7 +718,7 @@ class DirectExecutor(ReActExecutor):
 
         llm_messages = self._build_llm_messages(ctx)
         ai = await self._call_llm(client, llm_messages, None, ctx)
-        content = ai.content or ""
+        content = _chunk_text(ai)
         for h in self._hooks:
             try: await h.after_chat(ctx, ai)
             except Exception as e: logger.warning("after_chat hook: %s", e)

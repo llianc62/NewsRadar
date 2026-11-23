@@ -115,6 +115,14 @@ class TestGetAgentMessages:
         sql, params = capture_sql(mock_cursor)
         assert params == (1, 10)
 
+    def test_limit_takes_most_recent_in_asc_order(self, pg_agent):
+        """limit 语义为「最近 N 条」:内层 DESC 取最新,外层 ASC 正序返回。"""
+        mock_cursor = pg_agent._pool.getconn.return_value.cursor.return_value.__enter__.return_value
+        pg_agent.get_agent_messages(1, limit=10)
+        sql, _ = capture_sql(mock_cursor)
+        assert "ORDER BY created_at DESC" in sql
+        assert "ORDER BY created_at ASC" in sql
+
 
 class TestSaveAgentMessage:
     def test_inserts_and_returns_id(self, pg_agent):

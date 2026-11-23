@@ -770,6 +770,20 @@ class TestPolicy:
         ctx = Context(user_input="hi", running_mode="strict")
         assert ctx.running_mode == "strict"
 
+    @pytest.mark.asyncio
+    async def test_ctx_reuse_refreshes_running_mode(self):
+        """复用 ctx 时同步刷新 running_mode(strict 降级失效的根因回归)。"""
+        from agent import DefaultAgent
+
+        agent = DefaultAgent(config={}, running_mode="normal")
+        ctx = await agent._get_or_create_ctx("hi", "s1", "default")
+        assert ctx.running_mode == "normal"
+
+        agent.running_mode = "strict"
+        ctx2 = await agent._get_or_create_ctx("hi2", "s1", "default")
+        assert ctx2 is ctx
+        assert ctx2.running_mode == "strict"
+
     def test_function_tool_level_default(self):
         """FunctionTool 默认 level=1。"""
         tool = FunctionTool(

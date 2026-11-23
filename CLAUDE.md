@@ -287,7 +287,7 @@ WebSocket 端点瘦身为纯传输层，对话任务由 `ChatSession` 托管，�
 | `_drive` | 泵 `agent.chat_stream`:`buffer += token`(先) + `broadcast`(后,同一同步步骤→保证快照不重不漏)。`CancelledError`(用户 stop)→广播 `done(stopped)`;assistant 落库由 agent 内部 `_finalize`。 |
 | `_forward` | 转发事件到 WS。`snapshot=True`(连接/重连):running 时先 `subscribe()` 再同步读 `buffer`(两步间无 await,原子快照)→发 `snapshot{messages, partial, running, agent}`→续推队列至 done/error;已完成任务不 replay(快照已含最终回复)。`snapshot=False`(新 chat)仅续推队列。 |
 | `_start_chat` | 启动对话任务:防重入 + 复用/惰性构建 `current_agent`(无则构建默认 agent 并 `activate`)+ **接口层落库 user**(接收即存,不进 agent)+ 绑定审批通道。chat 路径零 agent 判断。 |
-| `_switch_agent` | 显式切换(WS `switch` 消息,点击触发,只在轮间):freeze 旧→build/复用→activate 新(reload 全量历史,切回缓存 agent 不再 ctx 陈旧)→换 `current_agent`。生成中拒绝。 |
+| `_switch_agent` | 显式切换(WS `switch` 消息,点击触发,只在轮间):freeze 旧→build/复用→activate 新(reload 最近 window_size 条历史,切回缓存 agent 不再 ctx 陈旧)→换 `current_agent`。生成中拒绝。 |
 
 **写权限契约：** user 消息由接口层(`_start_chat`)接收即落库;assistant 回复 + 长期记忆由 agent 的 `memory.save`(`_finalize`,增量水位幂等)落库;读取开放(显示走 snapshot 就近读 agent、兜底 DB)。stop 中断时 executor 先把已流出 partial append 进 ctx 再 `_finalize`,不丢。
 
