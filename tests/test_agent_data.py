@@ -6,6 +6,8 @@ from agent.data import (
     MemoryBlock,
     Message,
     ToolResult,
+    split_turns,
+    turn_text,
 )
 
 
@@ -114,3 +116,23 @@ def test_context_removed_fields():
     assert not hasattr(ctx, "model_used")
     assert not hasattr(ctx, "tool_calls")
     assert not hasattr(ctx, "total_tokens")
+
+
+def test_split_turns_and_turn_text():
+    msgs = [
+        Message(role="user", content="q1"),
+        Message(role="assistant", tool_calls=[{"id": "1"}]),
+        Message(role="tool", tool_call_id="1", content="r1"),
+        Message(role="assistant", content="a1"),
+        Message(role="user", content="q2"),
+        Message(role="assistant", content="a2"),
+    ]
+    turns = split_turns(msgs)
+    assert [t[0].content for t in turns] == ["q1", "q2"]
+    assert turn_text(turns[0]) == ("q1", "a1")
+
+
+def test_split_turns_empty_and_trailing_user():
+    assert split_turns([]) == []
+    turns = split_turns([Message(role="user", content="q")])
+    assert turn_text(turns[0]) == ("q", "")

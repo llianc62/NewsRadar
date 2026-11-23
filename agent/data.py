@@ -29,6 +29,27 @@ class Message:
             self.timestamp = time.time()
 
 
+def split_turns(messages: list[Message]) -> list[list[Message]]:
+    """按 role=="user" 边界切轮;无 user 前缀的游离消息兜底成单独块。"""
+    turns = []
+    for m in messages:
+        if m.role == "user":
+            turns.append([m])
+        elif turns:
+            turns[-1].append(m)
+        else:
+            turns.append([m])
+    return turns
+
+
+def turn_text(turn: list[Message]) -> tuple[str, str]:
+    """返回 (user文本, 该轮最终 assistant 文本)(最终 = 末尾第一个无 tool_calls 且有 content 的)。"""
+    u = next((m.content for m in turn if m.role == "user"), "")
+    a = next((m.content for m in reversed(turn)
+              if m.role == "assistant" and not m.tool_calls and m.content), "")
+    return u, a
+
+
 @dataclass
 class MemoryBlock:
     """可注入 prompt 的背景块 -- 长期记忆/知识等。"""
@@ -72,6 +93,8 @@ class Context:
     total_output_tokens: int = 0
     max_context_tokens: int = 128000
     reserve_tokens: int = 4000
+    compress_threshold: float = 0.7   # Task 4 停手/截断用
+    raw_turns: int = 20               # 有效窗口,_prepare 写、_build_llm_messages 读
 
     @property
     def final_output(self) -> str:
