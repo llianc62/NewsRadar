@@ -54,6 +54,7 @@ async def test_short_term_load_from_db(mock_db):
     assert len(ctx.messages) == 2
     assert ctx.messages[0].role == "user"
     assert ctx.messages[0].content == "old q"
+    mock_db.get_agent_messages.assert_called_once_with(1, 20)
 
 
 @pytest.mark.asyncio

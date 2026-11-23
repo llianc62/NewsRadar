@@ -619,6 +619,27 @@ async def test_run_normal(mock_brain):
 
 
 @pytest.mark.asyncio
+async def test_run_normalizes_anthropic_block_content(mock_brain, mock_memory):
+    """非流式 Anthropic 返回 content block 列表时归一化成 str 再落库(#8)。
+
+    list 直接进 memory.save 会在 ``m.content.strip()`` 抛 AttributeError 被
+    _finalize 吞掉,assistant 不落库;final_output 也会变成 list。
+    """
+    mock_brain.chat.return_value = make_ai(
+        content=[
+            {"type": "thinking", "thinking": "内部思考", "signature": "s"},
+            {"type": "text", "text": "最终回答"},
+        ],
+        tool_calls=[],
+    )
+    ex = ReActExecutor(brain=mock_brain, memory=mock_memory)
+    ctx = Context(user_input="hi", session_id="s1")
+    output = await ex.run(ctx)
+    assert output == "最终回答"
+    assert isinstance(ctx.final_output, str)
+
+
+@pytest.mark.asyncio
 async def test_run_llm_failure_returns_error_text(mock_brain):
     mock_brain.chat.side_effect = RuntimeError("api down")
     ex = ReActExecutor(brain=mock_brain, memory=NullMemory(), llm_max_retries=0)
@@ -909,6 +930,23 @@ async def test_direct_executor_single_chat(mock_brain):
     mock_brain.chat.assert_awaited_once()
 
 
+@pytest.mark.asyncio
+async def test_direct_executor_normalizes_block_content(mock_brain):
+    """DirectExecutor 单次直答同样归一化 Anthropic block 列表(#8)。"""
+    mock_brain.chat.return_value = make_ai(
+        content=[
+            {"type": "thinking", "thinking": "内部思考", "signature": "s"},
+            {"type": "text", "text": "direct answer"},
+        ],
+        tool_calls=[],
+    )
+    ex = DirectExecutor(brain=mock_brain, memory=NullMemory())
+    ctx = Context(user_input="hi")
+    output = await ex.run(ctx)
+    assert output == "direct answer"
+    assert isinstance(ctx.final_output, str)
+
+
 # ── Test DefaultAgent 跨轮复用 Context (Task 1) ─────────────────
 
 
@@ -962,7 +1000,7 @@ def _make_agent(monkeypatch, memory=None) -> DefaultAgent:
 
 @pytest.mark.asyncio
 async def test_agent_activate_reloads_ctx(monkeypatch):
-    """activate: 重置 ctx 并 memory.load 全量(切换回来时的手动 reload)。"""
+    """activate: 重置 ctx 并 memory.load 最近 window_size 条(切换回来时的手动 reload)。"""
     mem = _CapMemory()
     agent = _make_agent(monkeypatch, memory=mem)
     await agent.chat("第一轮", session_id="1")

@@ -259,6 +259,7 @@ class NewsRadarDaemon:
             self.db,
             tool_registry,
             base_prompt=base_prompt,
+            window_size=self.config["agent"]["window_size"],
         )
 
         app = create_app(self.db, s3_config, queues=queues, crawler=crawler,

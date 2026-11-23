@@ -47,6 +47,7 @@ class AgentFactory:
         db: ``PostgreSQL`` 实例，用于知识库查询与 LongTermMemory 存储。
         registry: 全局工具注册表（``Registry``），所有可用工具。
         top_k: 知识库检索返回片段数，默认 5。
+        window_size: 记忆加载窗口(最近 N 条)，默认 20。
     """
 
     def __init__(
@@ -57,12 +58,14 @@ class AgentFactory:
         *,
         base_prompt: str = "",
         top_k: int = 5,
+        window_size: int = 20,
     ):
         self._models_config = models_config
         self._db = db
         self._registry = registry
         self._base_prompt = base_prompt
         self._top_k = top_k
+        self._window_size = window_size
 
     def build(self, defn: AgentDefinition) -> DefaultAgent:
         """从角色定义构建可运行的 :class:`DefaultAgent`。
@@ -81,7 +84,7 @@ class AgentFactory:
         tools = self._resolve_tools(defn.tools)
         knowledge, _kb_namespace = self._resolve_knowledge(defn.knowledge_id)
         brain = ModelHub(self._models_config)
-        memory = LongTermMemory(self._db, PgMemoryStorage(self._db))
+        memory = LongTermMemory(self._db, PgMemoryStorage(self._db), window_size=self._window_size)
         executor = ReActExecutor(
             brain=brain, memory=memory,
             knowledge=knowledge, tools=tools,
@@ -154,6 +157,7 @@ async def create_agent(
     mcp_cfg: dict | None = None,
     db=None,
     memory_type: str = "short",
+    window_size: int = 20,
 ) -> DefaultAgent:
     """创建配置完整的 DefaultAgent（ReActExecutor + 工具）。
 
@@ -165,6 +169,7 @@ async def create_agent(
         mcp_cfg: ``config["mcp_server"]``，为 None 时不注册 MCP 工具
         db: 可选 PostgreSQL 实例，传入时使用 ShortTermMemory 持久化对话
         memory_type: 记忆类型 "null"(无记忆)/"short"(ShortTermMemory)/"long"(LongTermMemory)，默认 "short"。无 db 时强制 "null"。
+        window_size: 记忆加载窗口(最近 N 条)，默认 20。
 
     Returns:
         已装配好 ReActExecutor 和 Registry 的 DefaultAgent
@@ -186,9 +191,9 @@ async def create_agent(
     if memory_type == "null" or not db:
         memory = NullMemory()
     elif memory_type == "long":
-        memory = LongTermMemory(db, PgMemoryStorage(db))
+        memory = LongTermMemory(db, PgMemoryStorage(db), window_size=window_size)
     else:
-        memory = ShortTermMemory(db, window_size=20)
+        memory = ShortTermMemory(db, window_size=window_size)
 
     # 4. 创建 ReActExecutor（构造时注入 brain/memory/tools）
     executor = ReActExecutor(

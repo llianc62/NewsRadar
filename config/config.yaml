@@ -342,7 +342,7 @@ web:
   port: 8000
 
 agent:
-  window_size: 10
+  window_size: 200
   memory_enabled: true
   compression_strategy: window
   default_model: quick

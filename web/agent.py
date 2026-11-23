@@ -260,6 +260,7 @@ async def _build_chat_agent(app_state):
         mcp_cfg=mcp_cfg if mcp_cfg.get("enabled") else None,
         db=db,
         memory_type="long",
+        window_size=config.get("agent", {}).get("window_size", 200),
     )
 
 
@@ -312,8 +313,8 @@ async def _start_chat(
 async def _switch_agent(sess: ChatSession, agent_id: str, app_state) -> str:
     """切换执行体(点击触发,只在轮间):freeze 旧 -> build/复用 -> activate 新。
 
-    freeze 手动保存旧 agent 状态(幂等,通常 no-op);activate 重载全量
-    历史 -> 切回已缓存 agent 不再 ctx 陈旧。生成中拒绝。
+    freeze 手动保存旧 agent 状态(幂等,通常 no-op);activate 重载最近
+    window_size 条历史 -> 切回已缓存 agent 不再 ctx 陈旧。生成中拒绝。
     """
     if sess.chat_task and not sess.chat_task.done:
         raise RuntimeError("生成中,无法切换智能体")

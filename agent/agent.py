@@ -120,6 +120,7 @@ class DefaultAgent:
             ctx = self._ctx
             ctx.user_input = user_input
             ctx.model_name = model_name or "default"
+            ctx.running_mode = self._running_mode
             return ctx
         ctx = await self._make_ctx(user_input, session_id, model_name)
         try:
@@ -133,7 +134,7 @@ class DefaultAgent:
     # ── public API ──────────────────────────────────────────────
 
     async def activate(self, session_id: str = "") -> None:
-        """手动 reload:重置 ctx 并从 DB 加载全量历史。
+        """手动 reload:重置 ctx 并从 DB 加载最近 window_size 条历史(可配)。
 
         切换 agent 时由 session 调用(切回的缓存 agent ctx 可能陈旧,
         缺其他 agent 期间的轮次)。同 agent 连续对话无需调用(ctx 复用)。
