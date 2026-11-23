@@ -67,6 +67,9 @@ class DefaultAgent:
         max_context_tokens: int = 128000,
         compress_threshold: float = 0.7,
         window_size: int = 20,
+        summarize=None,
+        compress_target: float = 0.5,
+        min_window: int = 2,
     ):
         if running_mode not in ("strict", "normal", "loose"):
             raise ValueError(f"Invalid running_mode: {running_mode}")
@@ -75,6 +78,11 @@ class DefaultAgent:
         self._max_context_tokens = max_context_tokens
         self._compress_threshold = compress_threshold
         self._window_size = window_size
+        self._summarize = summarize
+        self._compress_target = compress_target
+        self._min_window = min_window
+        self._ctx_summary = ""            # 摘要镜像:activate 重建 ctx 仍存续
+        self._ctx_summarized_turns = 0
         self.brain = ModelHub(config=config)
         self.memory = memory or NullMemory()
         self._knowledge = knowledge
@@ -115,6 +123,12 @@ class DefaultAgent:
             max_context_tokens=self._max_context_tokens,
             compress_threshold=self._compress_threshold,
             raw_turns=self._window_size,
+            summarize=self._summarize,
+            compress_target=self._compress_target,
+            min_window=self._min_window,
+            window_size=self._window_size,
+            _summary=self._ctx_summary,
+            _summarized_turns=self._ctx_summarized_turns,
         )
 
     async def _get_or_create_ctx(
@@ -202,6 +216,8 @@ class DefaultAgent:
         """执行一次完整的 Agent 调用（非流式）。"""
         ctx = await self._get_or_create_ctx(user_input, session_id, model_name)
         output = await self.executor.run(ctx)
+        self._ctx_summary = ctx._summary
+        self._ctx_summarized_turns = ctx._summarized_turns
         return AgentResult(
             content=output,
             model_used=ctx.final_output and _last_model_used(ctx),
@@ -219,3 +235,5 @@ class DefaultAgent:
         ctx = await self._get_or_create_ctx(user_input, session_id, model_name)
         async for token in self.executor.run_stream(ctx):
             yield token
+        self._ctx_summary = ctx._summary
+        self._ctx_summarized_turns = ctx._summarized_turns
