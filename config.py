@@ -235,7 +235,11 @@ def _load_models_config(agent_section: Dict) -> dict:
 def _load_agent_config(raw: dict) -> dict:
     agent = raw.get("agent", {})
     return {
-        "window_size": agent.get("window_size", 200),
+        "window_size": agent.get("window_size", 20),
+        "max_context_tokens": agent.get("max_context_tokens", 128000),
+        "compress_threshold": agent.get("compress_threshold", 0.7),
+        "compress_target": agent.get("compress_target", 0.5),
+        "min_window": agent.get("min_window", 2),
         "memory_enabled": agent.get("memory_enabled", True),
         "compression_strategy": agent.get("compression_strategy", "window"),
         "default_model": agent.get("default_model", "quick"),

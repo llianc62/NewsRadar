@@ -324,6 +324,22 @@ class TestDefaultAgent:
         with pytest.raises(TypeError):
             DefaultAgent()  # type: ignore
 
+    @pytest.mark.asyncio
+    async def test_make_ctx_carries_compression_params(self):
+        """_make_ctx 把压缩参数写入 Context。"""
+        agent = DefaultAgent(
+            config={
+                "default": {"protocol": "openai", "model": "gpt-4o", "api_key": "sk-xxx"},
+            },
+            max_context_tokens=64000,
+            compress_threshold=0.6,
+            window_size=7,
+        )
+        ctx = await agent._make_ctx("hi", "s1", "default")
+        assert ctx.max_context_tokens == 64000
+        assert ctx.compress_threshold == 0.6
+        assert ctx.raw_turns == 7
+
 
 # ── Test Executor ABC ────────────────────────────────────────────
 

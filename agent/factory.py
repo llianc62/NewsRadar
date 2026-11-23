@@ -14,7 +14,7 @@ import time
 from typing import TYPE_CHECKING
 
 from .agent import DefaultAgent
-from .executor import ReActExecutor
+from .executor import ReActExecutor, _chunk_text
 from .memory import LongTermMemory, PgMemoryStorage
 from .model_hub import ModelHub
 from .data import AgentDefinition
@@ -34,6 +34,23 @@ LEVEL_MAP = {
     "analyze_sentiment": 1,
     "get_source_stats": 1,
 }
+
+
+def _build_summarizer(hub: ModelHub):
+    """构造上下文压缩用 summarize 闭包(模型 ``default``)。
+
+    客户端惰性构建,仅在实际压缩时发一次 chat 调用;无重试
+    (compress 自身 try/except 降级)。
+    """
+    async def summarize(old_summary: str, overflow_texts: list[str]) -> str:
+        joined = "\n\n".join(t for t in overflow_texts if t)
+        user = (f"已有摘要:\n{old_summary}\n\n" if old_summary else "") + f"新增对话:\n{joined}"
+        ai = await hub.get("default").chat(messages=[
+            {"role": "system", "content": "你是对话摘要助手。把对话压缩成简洁要点摘要,保留结论、事实、用户偏好;不要丢关键结论。"},
+            {"role": "user", "content": user},
+        ])
+        return _chunk_text(ai) or old_summary
+    return summarize
 
 
 class AgentFactory:
@@ -59,6 +76,10 @@ class AgentFactory:
         base_prompt: str = "",
         top_k: int = 5,
         window_size: int = 20,
+        max_context_tokens: int = 128000,
+        compress_threshold: float = 0.7,
+        compress_target: float = 0.5,
+        min_window: int = 2,
     ):
         self._models_config = models_config
         self._db = db
@@ -66,6 +87,10 @@ class AgentFactory:
         self._base_prompt = base_prompt
         self._top_k = top_k
         self._window_size = window_size
+        self._max_context_tokens = max_context_tokens
+        self._compress_threshold = compress_threshold
+        self._compress_target = compress_target
+        self._min_window = min_window
 
     def build(self, defn: AgentDefinition) -> DefaultAgent:
         """从角色定义构建可运行的 :class:`DefaultAgent`。
@@ -84,7 +109,14 @@ class AgentFactory:
         tools = self._resolve_tools(defn.tools)
         knowledge, _kb_namespace = self._resolve_knowledge(defn.knowledge_id)
         brain = ModelHub(self._models_config)
-        memory = LongTermMemory(self._db, PgMemoryStorage(self._db), window_size=self._window_size)
+        memory = LongTermMemory(
+            self._db, PgMemoryStorage(self._db),
+            summarize=_build_summarizer(brain),
+            window_size=self._window_size,
+            compress_threshold=self._compress_threshold,
+            compress_target=self._compress_target,
+            min_window=self._min_window,
+        )
         executor = ReActExecutor(
             brain=brain, memory=memory,
             knowledge=knowledge, tools=tools,
@@ -102,6 +134,9 @@ class AgentFactory:
             knowledge=knowledge,
             tools=tools,
             system_prompt=full_prompt,
+            max_context_tokens=self._max_context_tokens,
+            compress_threshold=self._compress_threshold,
+            window_size=self._window_size,
         )
         return agent
 
@@ -158,6 +193,10 @@ async def create_agent(
     db=None,
     memory_type: str = "short",
     window_size: int = 20,
+    max_context_tokens: int = 128000,
+    compress_threshold: float = 0.7,
+    compress_target: float = 0.5,
+    min_window: int = 2,
 ) -> DefaultAgent:
     """创建配置完整的 DefaultAgent（ReActExecutor + 工具）。
 
@@ -188,16 +227,24 @@ async def create_agent(
 
     # 3. 记忆:按 memory_type 选择(无 db 时强制 NullMemory)
     from .memory import ShortTermMemory, NullMemory, LongTermMemory, PgMemoryStorage
+    brain = ModelHub(config)
     if memory_type == "null" or not db:
         memory = NullMemory()
     elif memory_type == "long":
-        memory = LongTermMemory(db, PgMemoryStorage(db), window_size=window_size)
+        memory = LongTermMemory(
+            db, PgMemoryStorage(db),
+            summarize=_build_summarizer(brain),
+            window_size=window_size,
+            compress_threshold=compress_threshold,
+            compress_target=compress_target,
+            min_window=min_window,
+        )
     else:
         memory = ShortTermMemory(db, window_size=window_size)
 
     # 4. 创建 ReActExecutor（构造时注入 brain/memory/tools）
     executor = ReActExecutor(
-        brain=ModelHub(config), memory=memory,
+        brain=brain, memory=memory,
         tools=registry, max_steps=max_steps,
     )
 
@@ -208,6 +255,9 @@ async def create_agent(
         memory=memory,
         tools=registry,
         system_prompt=system_prompt,
+        max_context_tokens=max_context_tokens,
+        compress_threshold=compress_threshold,
+        window_size=window_size,
     )
     return agent
 
