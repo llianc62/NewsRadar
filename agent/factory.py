@@ -82,6 +82,7 @@ class AgentFactory:
         compress_threshold: float = 0.7,
         compress_target: float = 0.5,
         min_window: int = 2,
+        recall_max_chars: int = 6000,
     ):
         self._models_config = models_config
         self._db = db
@@ -93,6 +94,7 @@ class AgentFactory:
         self._compress_threshold = compress_threshold
         self._compress_target = compress_target
         self._min_window = min_window
+        self._recall_max_chars = recall_max_chars
 
     def build(self, defn: AgentDefinition) -> DefaultAgent:
         """从角色定义构建可运行的 :class:`DefaultAgent`。
@@ -112,12 +114,9 @@ class AgentFactory:
         knowledge, _kb_namespace = self._resolve_knowledge(defn.knowledge_id)
         brain = ModelHub(self._models_config)
         memory = LongTermMemory(
-            self._db, PgMemoryStorage(self._db),
-            summarize=_build_summarizer(brain),
-            window_size=self._window_size,
-            compress_threshold=self._compress_threshold,
-            compress_target=self._compress_target,
-            min_window=self._min_window,
+            self._db, PgMemoryStorage(self._db, defn.id),
+            memory_id=defn.id, window_size=self._window_size,
+            agent_id=defn.id, recall_max_chars=self._recall_max_chars,
         )
         executor = ReActExecutor(
             brain=brain, memory=memory,
@@ -136,8 +135,11 @@ class AgentFactory:
             knowledge=knowledge,
             tools=tools,
             system_prompt=full_prompt,
+            summarize=_build_summarizer(brain),
             max_context_tokens=self._max_context_tokens,
             compress_threshold=self._compress_threshold,
+            compress_target=self._compress_target,
+            min_window=self._min_window,
             window_size=self._window_size,
         )
         return agent
@@ -209,7 +211,7 @@ async def create_agent(
         register_mcp: 是否注册 News MCP Server 的工具
         mcp_cfg: ``config["mcp_server"]``，为 None 时不注册 MCP 工具
         db: 可选 PostgreSQL 实例，传入时使用 ShortTermMemory 持久化对话
-        memory_type: 记忆类型 "null"(无记忆)/"short"(ShortTermMemory)/"long"(LongTermMemory)，默认 "short"。无 db 时强制 "null"。
+        memory_type: 记忆类型 "null"(无记忆)/"short"(ShortTermMemory)，默认 "short"。无 db 时强制 "null"；"long" 已退役,降级为 "short"。
         window_size: 记忆加载窗口(最近 N 条)，默认 20。
 
     Returns:
@@ -228,20 +230,13 @@ async def create_agent(
         await _register_mcp_tools(registry, mcp_cfg)
 
     # 3. 记忆:按 memory_type 选择(无 db 时强制 NullMemory)
-    from .memory import ShortTermMemory, NullMemory, LongTermMemory, PgMemoryStorage
+    from .memory import ShortTermMemory, NullMemory
     brain = ModelHub(config)
     if memory_type == "null" or not db:
         memory = NullMemory()
-    elif memory_type == "long":
-        memory = LongTermMemory(
-            db, PgMemoryStorage(db),
-            summarize=_build_summarizer(brain),
-            window_size=window_size,
-            compress_threshold=compress_threshold,
-            compress_target=compress_target,
-            min_window=min_window,
-        )
     else:
+        if memory_type == "long":
+            logger.warning("memory_type='long' 已退役,降级为 'short'")
         memory = ShortTermMemory(db, window_size=window_size)
 
     # 4. 创建 ReActExecutor（构造时注入 brain/memory/tools）
@@ -257,8 +252,11 @@ async def create_agent(
         memory=memory,
         tools=registry,
         system_prompt=system_prompt,
+        summarize=_build_summarizer(brain),
         max_context_tokens=max_context_tokens,
         compress_threshold=compress_threshold,
+        compress_target=compress_target,
+        min_window=min_window,
         window_size=window_size,
     )
     return agent

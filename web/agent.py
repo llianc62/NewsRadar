@@ -244,7 +244,7 @@ async def _forward(ws: WebSocket, sess: ChatSession, session_id: int,
 async def _build_chat_agent(app_state):
     """聊天室默认 agent -- per-session 独立构建。
 
-    LongTermMemory + 内置工具 + News MCP Server(SSE) + base_prompt。
+    ShortTermMemory + 内置工具 + News MCP Server(SSE) + base_prompt。
     与 agent_id 路径(AgentFactory.build)并列,均 per-session 隔离。
     """
     from agent.factory import create_agent
@@ -260,7 +260,7 @@ async def _build_chat_agent(app_state):
         register_mcp=True,
         mcp_cfg=mcp_cfg if mcp_cfg.get("enabled") else None,
         db=db,
-        memory_type="long",
+        memory_type="short",
         window_size=agent_cfg.get("window_size", 20),
         max_context_tokens=agent_cfg.get("max_context_tokens", 128000),
         compress_threshold=agent_cfg.get("compress_threshold", 0.7),

@@ -203,7 +203,7 @@ class TestAgentFactoryResolveKnowledge:
 
 class TestAgentFactoryBuild:
     def test_build_wires_long_term_memory_and_compression(self):
-        """build() 装配 LongTermMemory + summarize + 全部压缩参数(镜像 create_agent)。"""
+        """build() 装配带 memory_id 的 LongTermMemory,压缩参数交给 Agent/Context。"""
         from agent.memory import LongTermMemory
 
         models = {"default": {"protocol": "openai", "model": "gpt-4o-mini", "api_key": "sk-test"}}
@@ -213,6 +213,7 @@ class TestAgentFactoryBuild:
             models, db, make_registry([]),
             window_size=7, compress_threshold=0.6,
             compress_target=0.4, min_window=1,
+            recall_max_chars=1234,
         )
         defn = AgentDefinition(
             id="agent-comp", name="Comp Agent", system_prompt="x",
@@ -221,11 +222,17 @@ class TestAgentFactoryBuild:
         agent = factory.build(defn)
 
         assert isinstance(agent.memory, LongTermMemory)
-        assert agent.memory.summarize is not None
+        assert agent.memory._memory_id == defn.id
+        assert agent.memory._agent_id == defn.id
+        assert agent.memory._recall_max_chars == 1234
         assert agent.memory._window_size == 7
-        assert agent.memory._compress_threshold == 0.6
-        assert agent.memory._compress_target == 0.4
-        assert agent.memory._min_window == 1
+        assert agent.memory._mem_storage._memory_id == defn.id
+        # 压缩参数落在 Agent(→ Context)
+        assert agent._summarize is not None
+        assert agent._compress_threshold == 0.6
+        assert agent._compress_target == 0.4
+        assert agent._min_window == 1
+        assert agent._window_size == 7
 
     def test_build_creates_default_agent(self):
         """build() creates a DefaultAgent from an AgentDefinition."""
@@ -392,18 +399,18 @@ async def test_create_agent_memory_type_null():
 
 
 @pytest.mark.asyncio
-async def test_create_agent_memory_type_long(monkeypatch):
-    """memory_type='long' -> LongTermMemory。"""
+async def test_create_agent_long_degrades_to_short():
+    """memory_type='long' 已退役 -> 降级 ShortTermMemory(D8)。"""
     from agent.factory import create_agent
-    from agent.memory import LongTermMemory, PgMemoryStorage
-    # PgMemoryStorage 构造只存 db 引用,不连库
+    from agent.memory import LongTermMemory, ShortTermMemory
     agent = await create_agent(
         {"default": {"protocol": "openai", "model": "x", "api_key": "k"}},
         memory_type="long",
         register_mcp=False,
         db=object(),
     )
-    assert isinstance(agent.memory, LongTermMemory)
+    assert isinstance(agent.memory, ShortTermMemory)
+    assert not isinstance(agent.memory, LongTermMemory)
 
 
 # ── create_agent compression wiring (Task 5) ────────────────────
@@ -411,9 +418,9 @@ async def test_create_agent_memory_type_long(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_create_agent_long_wires_compression():
-    """memory_type='long' wires summarize + all compression params into LongTermMemory."""
+    """memory_type='long' 降级 short 后,压缩参数仍接到 Agent。"""
     from agent.factory import create_agent
-    from agent.memory import LongTermMemory
+    from agent.memory import ShortTermMemory
 
     agent = await create_agent(
         {"default": {"protocol": "openai", "model": "x", "api_key": "k"}},
@@ -426,9 +433,22 @@ async def test_create_agent_long_wires_compression():
         compress_target=0.4,
         min_window=1,
     )
-    assert isinstance(agent.memory, LongTermMemory)
-    assert agent.memory.summarize is not None
-    assert agent.memory._window_size == 7
-    assert agent.memory._compress_threshold == 0.6
-    assert agent.memory._compress_target == 0.4
-    assert agent.memory._min_window == 1
+    assert isinstance(agent.memory, ShortTermMemory)
+    assert agent._summarize is not None
+    assert agent._compress_threshold == 0.6
+    assert agent._compress_target == 0.4
+    assert agent._min_window == 1
+
+
+@pytest.mark.asyncio
+async def test_create_agent_short_wires_summarize():
+    """memory_type='short' 也接 summarize(压缩归 Context,所有类型统一)。"""
+    from agent.factory import create_agent
+
+    agent = await create_agent(
+        {"default": {"protocol": "openai", "model": "x", "api_key": "k"}},
+        memory_type="short",
+        register_mcp=False,
+        db=object(),
+    )
+    assert agent._summarize is not None
