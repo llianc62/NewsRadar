@@ -354,7 +354,7 @@ async def test_compress_does_not_mutate_messages(mock_db):
                          window_size=2, min_window=1,
                          compress_threshold=0.9, compress_target=0.1)
     ctx = Context(session_id="1", max_context_tokens=100000)
-    ctx.total_input_tokens = 95000  # 触发压缩
+    ctx.last_input_tokens = 95000  # 触发压缩
     ctx.messages = [
         Message(role="user", content="q1"),
         Message(role="assistant", content="a1", tool_calls=[{"id": "c1"}]),
@@ -397,7 +397,7 @@ async def test_compress_summarizes_overflow_once(mock_db):
                          window_size=2, min_window=1,
                          compress_threshold=0.9, compress_target=0.1)
     ctx = Context(session_id="1", max_context_tokens=100000)
-    ctx.total_input_tokens = 95000  # 触发压缩
+    ctx.last_input_tokens = 95000  # 触发压缩
     ctx.messages = [
         Message(role="user", content="q1"),
         Message(role="assistant", content="a1"),
@@ -421,7 +421,7 @@ async def test_compress_summary_failure_degrades(mock_db):
                          window_size=2, min_window=1,
                          compress_threshold=0.9, compress_target=0.1)
     ctx = Context(session_id="1", max_context_tokens=100000)
-    ctx.total_input_tokens = 95000
+    ctx.last_input_tokens = 95000
     ctx.messages = [
         Message(role="user", content="q1"),
         Message(role="assistant", content="a1"),
@@ -454,7 +454,7 @@ async def test_compress_no_gap_after_halving(mock_db):
                          window_size=4, min_window=2,
                          compress_threshold=0.9, compress_target=0.1)
     ctx = Context(session_id="1", max_context_tokens=100000)
-    ctx.total_input_tokens = 95000  # 触发压缩
+    ctx.last_input_tokens = 95000  # 触发压缩
     for i in range(6):
         ctx.messages += [Message(role="user", content=f"q{i}"),
                          Message(role="assistant", content=f"a{i}")]

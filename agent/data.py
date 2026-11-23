@@ -90,6 +90,7 @@ class Context:
 
     # ── token 状态 ─────────────────────────────
     total_input_tokens: int = 0
+    last_input_tokens: int = 0        # 上一次实际发给 LLM 的输入 token(压缩/停手用)
     total_output_tokens: int = 0
     max_context_tokens: int = 128000
     reserve_tokens: int = 4000
