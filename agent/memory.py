@@ -149,7 +149,7 @@ class PgMemoryStorage(MemoryStorage):
         agent_memories (
             id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
             session_id  TEXT NOT NULL,
-            agent_name  TEXT NOT NULL DEFAULT '',
+            memory_id   TEXT NOT NULL DEFAULT '',
             memory_type TEXT NOT NULL DEFAULT 'summary',
             content     TEXT NOT NULL,
             created_at  TIMESTAMPTZ DEFAULT now(),
@@ -161,9 +161,9 @@ class PgMemoryStorage(MemoryStorage):
         - idx_memories_search: GIN (to_tsvector('simple', content))
     """
 
-    def __init__(self, db, agent_name: str = ""):
+    def __init__(self, db, memory_id: str = ""):
         self._db = db
-        self._agent_name = agent_name
+        self._memory_id = memory_id
 
     async def search(self, query: str, top_k: int = 5, session_id: str = "") -> list[dict]:
         """使用 PostgreSQL 全文搜索检索相关记忆。
@@ -201,13 +201,13 @@ class PgMemoryStorage(MemoryStorage):
                         """
                         SELECT id, session_id, memory_type, content, created_at
                         FROM agent_memories
-                        WHERE agent_name = %s
+                        WHERE memory_id = %s
                           AND content ILIKE ANY(%s)
                           AND (%s = '' OR session_id = %s)
                         ORDER BY created_at DESC
                         LIMIT %s
                         """,
-                        (self._agent_name, patterns, session_id, session_id, top_k),
+                        (self._memory_id, patterns, session_id, session_id, top_k),
                     )
                 else:
                     # ASCII 搜索：拆成 OR 连接，PG 的 english 配置处理停用词
@@ -219,13 +219,13 @@ class PgMemoryStorage(MemoryStorage):
                         """
                         SELECT id, session_id, memory_type, content, created_at
                         FROM agent_memories
-                        WHERE agent_name = %s
+                        WHERE memory_id = %s
                           AND to_tsvector('english', content) @@ to_tsquery('english', %s)
                           AND (%s = '' OR session_id = %s)
                         ORDER BY ts_rank(to_tsvector('english', content), to_tsquery('english', %s)) DESC
                         LIMIT %s
                         """,
-                        (self._agent_name, tsq_parts, session_id, session_id, tsq_parts, top_k),
+                        (self._memory_id, tsq_parts, session_id, session_id, tsq_parts, top_k),
                     )
                 return [dict(r) for r in cur.fetchall()]
 
@@ -236,10 +236,10 @@ class PgMemoryStorage(MemoryStorage):
                 cur.execute(
                     """
                     INSERT INTO agent_memories
-                        (session_id, agent_name, memory_type, content)
+                        (session_id, memory_id, memory_type, content)
                     VALUES (%s, %s, %s, %s)
                     """,
-                    (session_id, self._agent_name, memory_type, content),
+                    (session_id, self._memory_id, memory_type, content),
                 )
 
     def _batch_save_sync(self, records: list[dict]) -> None:
@@ -249,11 +249,11 @@ class PgMemoryStorage(MemoryStorage):
                     cur,
                     """
                     INSERT INTO agent_memories
-                        (session_id, agent_name, memory_type, content)
+                        (session_id, memory_id, memory_type, content)
                     VALUES %s
                     """,
                     [
-                        (r["session_id"], self._agent_name,
+                        (r["session_id"], self._memory_id,
                          r.get("memory_type", "summary"), r["content"])
                         for r in records
                     ],

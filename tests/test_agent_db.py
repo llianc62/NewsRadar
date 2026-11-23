@@ -187,3 +187,46 @@ class TestSaveAgentMessage:
     def test_raises_valueerror_for_zero_session_id(self, pg_agent):
         with pytest.raises(ValueError, match="session_id must be positive"):
             pg_agent.save_agent_message(0, "user", "content")
+
+
+class TestMemoryLayering:
+    def test_latest_agent_messages_picks_latest_other_session(self, pg_agent):
+        mock_cursor = pg_agent._pool.getconn.return_value.cursor.return_value.__enter__.return_value
+        pg_agent.get_latest_agent_messages("agent-1", exclude_session_id=9)
+        sql, params = capture_sql(mock_cursor)
+        assert "agent_id = %s" in sql
+        assert "session_id != %s" in sql
+        assert "MAX(created_at)" in sql
+        assert "ORDER BY created_at ASC" in sql
+        assert params.count("agent-1") >= 2
+
+    def test_recent_memories_filters_and_excludes(self, pg_agent):
+        mock_cursor = pg_agent._pool.getconn.return_value.cursor.return_value.__enter__.return_value
+        pg_agent.get_recent_memories("agent-1", limit=5, exclude_session_id="9")
+        sql, params = capture_sql(mock_cursor)
+        assert "memory_id = %s" in sql
+        assert "session_id != %s" in sql
+        assert "ORDER BY created_at DESC" in sql
+        assert "LIMIT %s" in sql
+
+    def test_memory_watermark_max_created_at(self, pg_agent):
+        mock_cursor = pg_agent._pool.getconn.return_value.cursor.return_value.__enter__.return_value
+        pg_agent.get_memory_watermark("agent-1")
+        sql, params = capture_sql(mock_cursor)
+        assert "MAX(created_at)" in sql
+        assert "memory_id = %s" in sql
+
+    def test_messages_since_filters_agent_and_time(self, pg_agent):
+        mock_cursor = pg_agent._pool.getconn.return_value.cursor.return_value.__enter__.return_value
+        pg_agent.get_messages_since("agent-1", since="2026-11-24T00:00:00")
+        sql, params = capture_sql(mock_cursor)
+        assert "agent_id = %s" in sql
+        assert "created_at > %s" in sql
+        assert "ORDER BY created_at ASC" in sql
+
+    def test_distinct_agent_ids_excludes_default(self, pg_agent):
+        mock_cursor = pg_agent._pool.getconn.return_value.cursor.return_value.__enter__.return_value
+        pg_agent.get_distinct_agent_ids()
+        sql, _ = capture_sql(mock_cursor)
+        assert "DISTINCT agent_id" in sql
+        assert "agent_id != '0'" in sql

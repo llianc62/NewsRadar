@@ -420,7 +420,7 @@ class PostgreSQL:
                     CREATE TABLE IF NOT EXISTS agent_memories (
                         id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
                         session_id  TEXT NOT NULL,
-                        agent_name  TEXT NOT NULL DEFAULT '',
+                        memory_id   TEXT NOT NULL DEFAULT '',
                         memory_type TEXT NOT NULL DEFAULT 'summary',
                         content     TEXT NOT NULL,
                         created_at  TIMESTAMPTZ DEFAULT now(),
@@ -643,6 +643,145 @@ class PostgreSQL:
                     )
             conn.commit()
             return msg_id
+        finally:
+            self._pool.putconn(conn)
+
+    def get_latest_agent_messages(self, agent_id: str, exclude_session_id: int) -> list[dict]:
+        """返回该 agent 最近其他会话的完整转写（行含 ``session_id``）。
+
+        先按 ``agent_id=%s AND session_id != %s`` 的 MAX(created_at) 定出
+        最新会话，再取该会话中该 agent 的全部行 ASC。无记录返回 ``[]``。
+        """
+        conn = self._pool.getconn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """SELECT session_id
+                       FROM agent_messages
+                       WHERE agent_id = %s AND session_id != %s
+                         AND created_at = (
+                             SELECT MAX(created_at) FROM agent_messages
+                             WHERE agent_id = %s AND session_id != %s
+                         )
+                       ORDER BY created_at ASC
+                       LIMIT 1""",
+                    (agent_id, exclude_session_id, agent_id, exclude_session_id),
+                )
+                row = cur.fetchone()
+                if row is None:
+                    return []
+                cur.execute(
+                    """SELECT id, session_id, role, agent_id, model_version, content, created_at
+                       FROM agent_messages
+                       WHERE session_id = %s AND agent_id = %s
+                       ORDER BY created_at ASC""",
+                    (row[0], agent_id),
+                )
+                rows = cur.fetchall()
+                return [
+                    {
+                        "id": r[0], "session_id": r[1], "role": r[2],
+                        "agent_id": r[3], "model_version": r[4],
+                        "content": r[5],
+                        "created_at": r[6].isoformat() if r[6] else None,
+                    }
+                    for r in rows
+                ]
+        finally:
+            self._pool.putconn(conn)
+
+    def get_recent_memories(self, memory_id: str, limit: int = 5,
+                            exclude_session_id: str | None = None) -> list[dict]:
+        """返回该 ``memory_id`` 最近 ``limit`` 条记忆（新到旧序）。
+
+        行形状 ``{id, session_id, memory_type, content, created_at}``。
+        """
+        conn = self._pool.getconn()
+        try:
+            with conn.cursor() as cur:
+                if exclude_session_id is None:
+                    cur.execute(
+                        """SELECT id, session_id, memory_type, content, created_at
+                           FROM agent_memories
+                           WHERE memory_id = %s
+                           ORDER BY created_at DESC
+                           LIMIT %s""",
+                        (memory_id, limit),
+                    )
+                else:
+                    cur.execute(
+                        """SELECT id, session_id, memory_type, content, created_at
+                           FROM agent_memories
+                           WHERE memory_id = %s AND session_id != %s
+                           ORDER BY created_at DESC
+                           LIMIT %s""",
+                        (memory_id, exclude_session_id, limit),
+                    )
+                rows = cur.fetchall()
+                return [
+                    {
+                        "id": r[0], "session_id": r[1], "memory_type": r[2],
+                        "content": r[3],
+                        "created_at": r[4].isoformat() if r[4] else None,
+                    }
+                    for r in rows
+                ]
+        finally:
+            self._pool.putconn(conn)
+
+    def get_distinct_agent_ids(self) -> list[str]:
+        """返回 ``agent_messages`` 中所有非默认(≠'0')的 agent_id。"""
+        conn = self._pool.getconn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """SELECT DISTINCT agent_id
+                       FROM agent_messages
+                       WHERE agent_id != '0'"""
+                )
+                rows = cur.fetchall()
+                return [r[0] for r in rows]
+        finally:
+            self._pool.putconn(conn)
+
+    def get_messages_since(self, agent_id: str, since: datetime) -> list[dict]:
+        """返回该 agent 全部会话中 ``created_at > since`` 的消息（ASC，行含 ``session_id``）。"""
+        conn = self._pool.getconn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """SELECT id, session_id, role, agent_id, model_version, content, created_at
+                       FROM agent_messages
+                       WHERE agent_id = %s AND created_at > %s
+                       ORDER BY created_at ASC""",
+                    (agent_id, since),
+                )
+                rows = cur.fetchall()
+                return [
+                    {
+                        "id": r[0], "session_id": r[1], "role": r[2],
+                        "agent_id": r[3], "model_version": r[4],
+                        "content": r[5],
+                        "created_at": r[6].isoformat() if r[6] else None,
+                    }
+                    for r in rows
+                ]
+        finally:
+            self._pool.putconn(conn)
+
+    def get_memory_watermark(self, memory_id: str) -> datetime | None:
+        """返回该 ``memory_id`` 记忆的最新 ``created_at``；无行返回 None。"""
+        conn = self._pool.getconn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """SELECT MAX(created_at)
+                       FROM agent_memories
+                       WHERE memory_id = %s""",
+                    (memory_id,),
+                )
+                row = cur.fetchone()
+                return row[0] if row and row[0] else None
         finally:
             self._pool.putconn(conn)
 
