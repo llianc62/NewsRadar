@@ -419,7 +419,8 @@ class NewsRadarDaemon:
         """监控 MCP 子进程,退出且未关闭时重启。
 
         只重启服务进程,不碰 MCPClient —— 服务恢复后下一次工具调用
-        由 client 的 L1 按需重连自愈。
+        由 client 的 L1 按需重连自愈。重启失败显式打印并继续循环,
+        既不让看门狗静默死掉,也不做无延迟的重启风暴。
         """
         while not self._shutdown_event.is_set():
             proc = self._mcp_server_proc
@@ -429,7 +430,13 @@ class NewsRadarDaemon:
             await proc.wait()
             if self._shutdown_event.is_set():
                 return
-            await self._start_mcp_server(self.config.get("mcp_server", {}))
+            await self._sleep_or_shutdown(2.0)
+            if self._shutdown_event.is_set():
+                return
+            try:
+                await self._start_mcp_server(self.config.get("mcp_server", {}))
+            except Exception as exc:
+                print(f"[Daemon] MCP Server restart failed (non-fatal): {exc}")
 
     async def _stop_mcp_server(self) -> None:
         """关闭 MCP Server 子进程：先 terminate，超时或异常则 kill。"""
