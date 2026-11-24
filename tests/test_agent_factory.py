@@ -106,6 +106,7 @@ class TestAgentFactoryStart:
 
         async def fake_register(registry, mcp_cfg):
             calls.append((registry, mcp_cfg))
+            return True
 
         monkeypatch.setattr(factory_mod, "_register_mcp_tools", fake_register)
 
@@ -113,6 +114,7 @@ class TestAgentFactoryStart:
         factory = AgentFactory(_models_cfg(), MagicMock(), Registry(), mcp_cfg=mcp_cfg)
         await factory.start()
         assert len(calls) == 1
+        assert calls[0][0] is factory.registry, "必须注册进工厂自己的 registry"
         assert calls[0][1] is mcp_cfg
 
         await AgentFactory(
@@ -122,6 +124,22 @@ class TestAgentFactoryStart:
             _models_cfg(), MagicMock(), Registry(), mcp_cfg=None,
         ).start()
         assert len(calls) == 1, "disabled/None 不应触发注册"
+
+    @pytest.mark.asyncio
+    async def test_start_raises_when_mcp_registration_fails(self, monkeypatch):
+        """注册失败(3 次耗尽)必须显式抛错,不得静默降级为无 MCP 工具的 daemon。"""
+        import agent.factory as factory_mod
+
+        async def fake_register(registry, mcp_cfg):
+            return False
+
+        monkeypatch.setattr(factory_mod, "_register_mcp_tools", fake_register)
+
+        factory = AgentFactory(
+            _models_cfg(), MagicMock(), Registry(), mcp_cfg={"enabled": True},
+        )
+        with pytest.raises(RuntimeError, match="MCP 工具注册失败"):
+            await factory.start()
 
 
 def test_full_prompt_base_only_when_role_empty():

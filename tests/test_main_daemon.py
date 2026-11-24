@@ -18,6 +18,14 @@ def test_run_starts_mcp_server():
         "run() 必须调用 _start_mcp_server(聊天室 agent 依赖 MCP)"
 
 
+def test_run_registers_mcp_watchdog():
+    """回归:run() 必须注册 MCP 看门狗任务(子进程崩溃自动重启)。"""
+    from main import NewsRadarDaemon
+    src = inspect.getsource(NewsRadarDaemon.run)
+    assert "_watch_mcp_server" in src, "run() 必须注册 MCP 看门狗任务"
+    assert "mcp_watch" in src, "看门狗任务必须命名为 mcp_watch"
+
+
 def test_daemon_registers_memory_extract_timer():
     """回归: run() 必须注册 MemoryExtract Timer/Worker。
 
