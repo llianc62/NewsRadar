@@ -23,6 +23,7 @@ from .tools.tools import setup_builtin_tools
 
 if TYPE_CHECKING:
     from .knowledge import KnowledgeEngine
+    from .mcp import MCPClient
 
 logger = logging.getLogger("agent.factory")
 
@@ -98,6 +99,7 @@ class AgentFactory:
         self._db = db
         self._registry = registry if registry is not None else setup_builtin_tools()
         self._mcp_cfg = mcp_cfg
+        self._mcp_client: MCPClient | None = None  # start() 建立并保留,close() 释放
         self._base_prompt = base_prompt
         self._top_k = top_k
         self._window_size = window_size
@@ -115,8 +117,24 @@ class AgentFactory:
                 无 MCP 工具的 daemon(角色 agent 会因此退化成 DSML 纯文本)。
         """
         if self._mcp_cfg and self._mcp_cfg.get("enabled"):
-            if not await _register_mcp_tools(self._registry, self._mcp_cfg):
-                raise RuntimeError("MCP 工具注册失败: 3 次重试耗尽")
+            client = await _register_mcp_tools(self._registry, self._mcp_cfg)
+            if client is None:
+                raise RuntimeError("MCP 工具注册失败: 3 次尝试仍失败")
+            self._mcp_client = client
+
+    async def close(self) -> None:
+        """关闭共享 MCP 连接(幂等;失败只记录,不抛)。
+
+        释放客户端会让其长期 owner 任务正常退出,否则 shutdown 的
+        gather 会等到超时。子进程由 daemon 的 ``_stop_mcp_server`` 负责。
+        """
+        client, self._mcp_client = self._mcp_client, None
+        if client is None:
+            return
+        try:
+            await client.close()
+        except Exception:
+            logger.exception("AgentFactory 关闭共享 MCP 连接失败")
 
     @property
     def registry(self) -> Registry:
@@ -240,23 +258,32 @@ async def start_mcp_server(mcp_cfg: dict) -> subprocess.Popen:
     Args:
         mcp_cfg: ``config["mcp_server"]``，含 host/port/transport
     """
+    # stdout/stderr 无人 drain:用 PIPE 会被子进程写满 64KB 后阻塞,proc.wait()
+    # 永不返回。就绪由 TCP 探针判定,管道不承载信号,直接丢弃。
     proc = await asyncio.create_subprocess_exec(
         "python", "-m", "agent.mcp.news_server",
         "--transport", mcp_cfg["transport"],
         "--port", str(mcp_cfg["port"]),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
     )
     try:
         await _wait_for_server(mcp_cfg["port"], timeout=10)
     except BaseException:
         # 就绪失败/被取消时子进程尚未交给调用方,必须在这里回收,
         # 否则看门狗的重试会不断泄漏孤儿进程(甚至占住端口阻断恢复)。
-        proc.terminate()
+        # 清理失败不得掩盖原始异常。
+        try:
+            proc.terminate()
+        except OSError:
+            pass
         try:
             await asyncio.wait_for(proc.wait(), timeout=5)
         except BaseException:
-            proc.kill()
+            try:
+                proc.kill()
+            except OSError:
+                pass
         raise
     logger.info(
         "MCP Server started (%s mode, http://%s:%s).",
@@ -297,15 +324,17 @@ async def _create_agent_connector(mcp_cfg: dict):
     return session
 
 
-async def _register_mcp_tools(registry: Registry, mcp_cfg: dict) -> bool:
+async def _register_mcp_tools(registry: Registry, mcp_cfg: dict) -> MCPClient | None:
     """连接到 MCP Server（SSE）并注册其工具到 Registry。
 
-    每个 agent 持有独立的 SSE 连接，FastMCP 服务端 async 处理并发请求。
+    工厂持有一条共享 SSE 连接,所有 agent 复用;FastMCP 服务端 async
+    处理并发请求。
 
     Returns:
-        True 注册成功;False 3 次尝试全部失败(调用方需显式处理)。
+        注册成功的 ``MCPClient``(调用方负责 close());3 次尝试全部失败返回 None。
     """
     for attempt in range(1, 4):
+        client: MCPClient | None = None
         try:
             client = await _create_agent_connector(mcp_cfg)
             registry.add_mcp(client, level_map=LEVEL_MAP)
@@ -314,8 +343,14 @@ async def _register_mcp_tools(registry: Registry, mcp_cfg: dict) -> bool:
                 "Registered %d MCP tools (attempt %d): %s",
                 len(tool_names), attempt, tool_names,
             )
-            return True
+            return client
         except Exception as exc:
+            # 连接已建立但后续步骤失败:先关掉,避免每次重试泄漏 owner 任务/连接。
+            if client is not None:
+                try:
+                    await client.close()
+                except Exception:
+                    logger.exception("关闭失败的 MCP 连接时出错")
             if attempt < 3:
                 wait = 1.0 * (2 ** (attempt - 1))
                 logger.warning(
@@ -327,5 +362,5 @@ async def _register_mcp_tools(registry: Registry, mcp_cfg: dict) -> bool:
                 logger.error(
                     "MCP register failed after 3 attempts: %s", exc,
                 )
-    return False
+    return None
 

@@ -152,15 +152,15 @@ class MCPClient:
         self._streams_ctx = sse_ctx
         read, write = streams
         session_ctx = ClientSession(read, write)
-        session = await session_ctx.__aenter__()
         self._session_ctx = session_ctx
-        self._session = session
         try:
+            session = await session_ctx.__aenter__()
+            self._session = session
             await session.initialize()
             self._connected = True
             await self._load_tools()
         except Exception:
-            # 初始化失败就地回滚，避免上下文泄漏
+            # 进入/初始化任一失败都就地回滚，避免上下文泄漏
             await self._disconnect()
             raise
 

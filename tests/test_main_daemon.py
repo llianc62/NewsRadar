@@ -5,6 +5,7 @@
 """
 import asyncio
 import inspect
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -145,7 +146,82 @@ def test_daemon_registers_memory_extract_timer():
 def test_run_builds_factory_self_registry():
     """回归:main.py 不再手工建 registry,registry 由工厂自建并经 start() 注册 MCP 工具。"""
     from main import NewsRadarDaemon
-    src = inspect.getsource(NewsRadarDaemon.run)
+    src = (
+        inspect.getsource(NewsRadarDaemon.run)
+        + inspect.getsource(NewsRadarDaemon._build_agent_factory)
+    )
     assert "setup_builtin_tools" not in src, "registry 应由 AgentFactory 自建,main 不再手工建"
     assert "await agent_factory.start()" in src, "共享 MCP 注册应由 start() 完成"
     assert "agent_factory.registry" in src, "registry 应经工厂 property 暴露给 app"
+
+
+def _daemon_with_agent_config():
+    from main import NewsRadarDaemon
+
+    daemon = object.__new__(NewsRadarDaemon)
+    daemon.db = MagicMock()
+    daemon.config = {"agent": {
+        "models": {"default": {}},
+        "window_size": 20,
+        "max_context_tokens": 128000,
+        "compress_threshold": 0.7,
+        "compress_target": 0.5,
+        "min_window": 2,
+        "recall_max_chars": 6000,
+    }}
+    return daemon
+
+
+@pytest.mark.asyncio
+async def test_factory_start_failure_stops_mcp_child(monkeypatch):
+    """工厂 start() 失败(如工具注册重试耗尽)-> 必须回收已拉起的 MCP 子进程。"""
+    daemon = _daemon_with_agent_config()
+    stopped = []
+
+    async def fake_stop():
+        stopped.append(True)
+
+    monkeypatch.setattr(daemon, "_stop_mcp_server", fake_stop)
+
+    class _FailingFactory:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def start(self):
+            raise RuntimeError("register failed")
+
+    monkeypatch.setattr("main.AgentFactory", _FailingFactory)
+
+    with pytest.raises(RuntimeError, match="register failed"):
+        await daemon._build_agent_factory({"enabled": True}, "")
+
+    assert stopped == [True], "start 失败必须回收已拉起的 MCP 子进程,不留孤儿"
+
+
+@pytest.mark.asyncio
+async def test_shutdown_closes_agent_factory(monkeypatch):
+    """关闭时必须先关工厂的共享 MCP 连接,否则 owner 任务拖满 shutdown 超时。"""
+    from main import NewsRadarDaemon
+
+    daemon = object.__new__(NewsRadarDaemon)
+    daemon._uvicorn_server = None
+    daemon._bg_tasks = []
+    daemon._mcp_server_proc = None
+    daemon._executor = MagicMock()
+    daemon.db = MagicMock()
+    closed = []
+
+    class _FakeFactory:
+        async def close(self):
+            closed.append(True)
+
+    daemon._agent_factory = _FakeFactory()
+
+    async def fake_stop():
+        pass
+
+    monkeypatch.setattr(daemon, "_stop_mcp_server", fake_stop)
+
+    await daemon._shutdown()
+
+    assert closed == [True], "shutdown 必须先 close() 工厂共享 MCP 连接"

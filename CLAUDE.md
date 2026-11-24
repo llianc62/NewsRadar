@@ -380,8 +380,8 @@ pgvector 语义检索知识库，作为角色扮演 agent 的专业知识来源�
 
 `AgentFactory` 是唯一的 Agent 构造入口（`agent/factory.py`），没有其它快捷构造函数：
 
-- `AgentFactory(models, db, registry=None, *, mcp_cfg=..., base_prompt=...)` — 工厂构造。`registry=None` 时自建内置工具表；MCP 工具在 `start()` 时注册进同一 registry。
-- `await AgentFactory.start()` — MCP 启用时连接 MCP Server（SSE）并注册其工具；3 次重试耗尽仍失败则抛 `RuntimeError`（显式失败，不静默降级为无 MCP 工具的 daemon）。
+- `AgentFactory(models_config, db, registry=None, *, mcp_cfg=..., base_prompt=...)` — 工厂构造。`registry=None` 时自建内置工具表；MCP 工具在 `start()` 时注册进同一 registry。
+- `await AgentFactory.start()` — MCP 启用时连接 MCP Server（SSE）并注册其工具；3 次尝试仍失败则抛 `RuntimeError`（显式失败，不静默降级为无 MCP 工具的 daemon）。建立并保留共享连接，由 `await AgentFactory.close()` 释放。
 - `AgentFactory.build(defn)` — 从 `AgentDefinition` 构建 `DefaultAgent`：`tools=None` 用全量共享 registry，否则按名解析；`knowledge_id` 构建 `KnowledgeEngine(namespace=kb.namespace)`；`memory_type="short"` 装配 `ShortTermMemory`，否则 `LongTermMemory(db, PgMemoryStorage(db, defn.id), memory_id=defn.id, ...)`；压缩参数与 `summarize` 注入 `DefaultAgent`，system_prompt = `base_prompt + "\n\n" + defn.system_prompt`。
 - `default_assistant_definition()` — 内置默认助手定义（无角色个性、`tools=None`、`short` 记忆）。
 
@@ -394,7 +394,7 @@ agent = factory.build(default_assistant_definition())
 
 MCP 连接鲁棒性分两级：
 
-- **L1**（`agent/mcp/client.py`）— `MCPClient.call_tool` 连接级失败（session 缺失或调用抛异常）时按需重连并重试一次；工具级错误（`result.isError`）不重连；`close()` 后拒绝重连防复活。
+- **L1**（`agent/mcp/client.py`）— `MCPClient.call_tool` 连接级失败（session 缺失或调用抛异常）时对共享 SSE 连接按需重连并重试一次（stdio 无 URL，不自愈）；工具级错误（`result.isError`）不重连；`close()` 后拒绝重连防复活。
 - **L2**（`main.py:_watch_mcp_server`）— daemon 看门狗监视 MCP 子进程，崩溃后 2s 退避重启；重启失败显式打印并继续循环。
 
 Daemon 启动时启动 MCP Server 并构建 `AgentFactory`（`agent.models` 必填，缺失时 load_config 报错），通过 `app.state.agent_factory` / `app.state.base_prompt` 注入 Web 应用。聊天室 agent 由 `_build_chat_agent` 在首个请求时 per-session 惰性构建（`factory.build(default_assistant_definition())`）。
