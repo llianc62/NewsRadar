@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING
 
 from .agent import DefaultAgent
 from .executor import ReActExecutor, _chunk_text
-from .memory import LongTermMemory, PgMemoryStorage
+from .memory import LongTermMemory, PgMemoryStorage, ShortTermMemory
 from .model_hub import ModelHub
 from .data import AgentDefinition
 from .tools import Registry
@@ -55,6 +55,14 @@ def _build_summarizer(hub: ModelHub):
     return summarize
 
 
+def default_assistant_definition() -> AgentDefinition:
+    """聊天室默认助手的角色定义:无角色个性/全量工具/会话级记忆。"""
+    return AgentDefinition(
+        id="", name="默认助手", system_prompt="",
+        tools=None, knowledge_id=None, memory_type="short",
+    )
+
+
 class AgentFactory:
     """从 :class:`AgentDefinition` 组装 :class:`DefaultAgent` 实例。
 
@@ -63,8 +71,9 @@ class AgentFactory:
 
     Args:
         models_config: 模型配置 dict（``config["agent"]["models"]``）。
-        db: ``PostgreSQL`` 实例，用于知识库查询与 LongTermMemory 存储。
-        registry: 全局工具注册表（``Registry``），所有可用工具。
+        db: ``PostgreSQL`` 实例，用于知识库查询与记忆存储。
+        registry: 全局工具注册表（``Registry``）；``None`` 时自建内置工具表。
+        mcp_cfg: ``config["mcp_server"]``，``start()`` 时按它注册 MCP 工具。
         top_k: 知识库检索返回片段数，默认 5。
         window_size: 记忆加载窗口(最近 N 条)，默认 20。
     """
@@ -73,8 +82,9 @@ class AgentFactory:
         self,
         models_config: dict,
         db,
-        registry: Registry,
+        registry: Registry | None = None,
         *,
+        mcp_cfg: dict | None = None,
         base_prompt: str = "",
         top_k: int = 5,
         window_size: int = 20,
@@ -86,7 +96,8 @@ class AgentFactory:
     ):
         self._models_config = models_config
         self._db = db
-        self._registry = registry
+        self._registry = registry if registry is not None else setup_builtin_tools()
+        self._mcp_cfg = mcp_cfg
         self._base_prompt = base_prompt
         self._top_k = top_k
         self._window_size = window_size
@@ -95,6 +106,16 @@ class AgentFactory:
         self._compress_target = compress_target
         self._min_window = min_window
         self._recall_max_chars = recall_max_chars
+
+    async def start(self) -> None:
+        """建立工厂共享的运行时资源:按需注册 MCP 工具到全局 registry。"""
+        if self._mcp_cfg and self._mcp_cfg.get("enabled"):
+            await _register_mcp_tools(self._registry, self._mcp_cfg)
+
+    @property
+    def registry(self) -> Registry:
+        """工厂持有的全局工具注册表（``tools=None`` 的 agent 共享此引用）。"""
+        return self._registry
 
     def build(self, defn: AgentDefinition) -> DefaultAgent:
         """从角色定义构建可运行的 :class:`DefaultAgent`。
@@ -113,20 +134,11 @@ class AgentFactory:
         tools = self._resolve_tools(defn.tools)
         knowledge, _kb_namespace = self._resolve_knowledge(defn.knowledge_id)
         brain = ModelHub(self._models_config)
-        memory = LongTermMemory(
-            self._db, PgMemoryStorage(self._db, defn.id),
-            memory_id=defn.id, window_size=self._window_size,
-            agent_id=defn.id, recall_max_chars=self._recall_max_chars,
-        )
+        memory = self._build_memory(defn)
         executor = ReActExecutor(
             brain=brain, memory=memory,
             knowledge=knowledge, tools=tools,
         )
-
-        # 拼接基座提示词 + 角色个性
-        full_prompt = defn.system_prompt
-        if self._base_prompt:
-            full_prompt = self._base_prompt + "\n\n" + full_prompt
 
         agent = DefaultAgent(
             config=self._models_config,
@@ -134,7 +146,7 @@ class AgentFactory:
             memory=memory,
             knowledge=knowledge,
             tools=tools,
-            system_prompt=full_prompt,
+            system_prompt=self._full_prompt(defn),
             summarize=_build_summarizer(brain),
             max_context_tokens=self._max_context_tokens,
             compress_threshold=self._compress_threshold,
@@ -144,11 +156,40 @@ class AgentFactory:
         )
         return agent
 
-    def _resolve_tools(self, tool_names: list[str]) -> Registry:
+    def _build_memory(self, defn: AgentDefinition):
+        """按 ``memory_type`` 装配记忆模块。
+
+        ``"short"`` -> 会话级 ``ShortTermMemory``（默认助手）；否则角色级
+        ``LongTermMemory``（含跨会话回顾与角色记忆）。两者都持 ``db``。
+        """
+        if defn.memory_type == "short":
+            # 默认助手无角色 id，用 "0" 占位(与 web 层会话级消息约定一致)
+            return ShortTermMemory(
+                self._db, window_size=self._window_size,
+                agent_id=defn.id or "0",
+            )
+        return LongTermMemory(
+            self._db, PgMemoryStorage(self._db, defn.id),
+            memory_id=defn.id, window_size=self._window_size,
+            agent_id=defn.id, recall_max_chars=self._recall_max_chars,
+        )
+
+    def _full_prompt(self, defn: AgentDefinition) -> str:
+        """拼接基座提示词与角色个性；任一侧为空时只用另一侧。"""
+        if not self._base_prompt:
+            return defn.system_prompt
+        if not defn.system_prompt:
+            return self._base_prompt
+        return f"{self._base_prompt}\n\n{defn.system_prompt}"
+
+    def _resolve_tools(self, tool_names: list[str] | None) -> Registry:
         """从全局注册表按名解析工具，创建子注册表。
 
-        未知工具名静默跳过（不阻断构建）。
+        ``None`` 表示使用全部工具，直接返回全局 registry 同一对象
+        （executor 只读，不拷贝）。未知工具名静默跳过（不阻断构建）。
         """
+        if tool_names is None:
+            return self._registry
         reg = Registry()
         for name in tool_names:
             tool = self._registry.get_tool(name)
