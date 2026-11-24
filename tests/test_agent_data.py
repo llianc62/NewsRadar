@@ -60,9 +60,15 @@ def test_agent_definition_defaults():
     assert definition.system_prompt == ""
     assert definition.tools == []
     assert definition.knowledge_id is None
+    assert definition.memory_type == "long"
     assert definition.metadata == {}
     assert definition.created_at == ""
     assert definition.updated_at == ""
+
+
+def test_agent_definition_tools_none_allowed():
+    d = AgentDefinition(id="x", name="n", tools=None)
+    assert d.tools is None
 
 
 def test_agent_definition_tools_isolation():
