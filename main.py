@@ -29,7 +29,7 @@ from config import load_config
 from storage.postgres import PostgreSQL
 from web.app import create_app
 from news.crawler import Crawler, OutputStyle
-from agent.factory import AgentFactory, start_mcp_server
+from agent.factory import AgentFactory, start_mcp_server, _register_mcp_tools
 from agent.tools.tools import setup_builtin_tools
 
 
@@ -60,7 +60,7 @@ class NewsRadarDaemon:
         self._bg_tasks: list[asyncio.Task] = []
         self._uvicorn_server = None
         self._mcp_server_proc = None
-        # Dedicated executor — we control its lifecycle
+        # Background executor — we control its lifecycle
         self._executor = ThreadPoolExecutor(max_workers=4)
 
         # ── Channels (asyncio.Queue — Go-style signal + data carrier) ──
@@ -239,16 +239,6 @@ class NewsRadarDaemon:
         for sig in (signal.SIGINT, signal.SIGTERM):
             loop.add_signal_handler(sig, self._handle_signal)
 
-        # 3. Start web server first — non-blocking
-        queues = {
-            "crawl": self._crawl_queue,
-            "sync": self._sync_queue,
-            "crawl_lock": self._crawl_lock,
-            "sync_lock": self._sync_lock,
-        }
-        s3_config = self.config.get("storage", {}).get("resource", {})
-        crawler = Crawler(self.config, pg_db=self.db)
-
         # 读取系统级基座提示词 agent/Agent.md
         base_prompt_path = Path(__file__).parent / "agent" / "Agent.md"
         base_prompt = ""
@@ -262,6 +252,12 @@ class NewsRadarDaemon:
 
         # 创建 Web 应用（注册 Agent 路由）
         tool_registry = setup_builtin_tools()
+        # 角色 agent 走 AgentFactory.build -> _resolve_tools 从全局 registry 按名解析工具，
+        # 若 registry 只含内置函数工具则 search_news 等 MCP 工具解析为空 -> 请求不带
+        # tools -> DeepSeek 把工具意图写成 DSML 文本（session 44/67 同因）。故在此
+        # 把 MCP 新闻工具注册进共享 registry（SSE 连接已在上方启动）。
+        if mcp_cfg.get("enabled"):
+            await _register_mcp_tools(tool_registry, mcp_cfg)
         agent_cfg = self.config["agent"]
         agent_factory = AgentFactory(
             agent_cfg["models"],
@@ -276,6 +272,15 @@ class NewsRadarDaemon:
             recall_max_chars=agent_cfg["recall_max_chars"],
         )
 
+        # 3. Start web server first — non-blocking
+        queues = {
+            "crawl": self._crawl_queue,
+            "sync": self._sync_queue,
+            "crawl_lock": self._crawl_lock,
+            "sync_lock": self._sync_lock,
+        }
+        s3_config = self.config.get("storage", {}).get("resource", {})
+        crawler = Crawler(self.config, pg_db=self.db)
         app = create_app(self.db, s3_config, queues=queues, crawler=crawler,
                           agent_config=self.config,
                           tool_registry=tool_registry,
