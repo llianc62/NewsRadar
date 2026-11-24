@@ -377,7 +377,10 @@ class NewsRadarDaemon:
         # 2b. 关掉工厂的共享 MCP 连接:其 owner 任务是长驻的(不在 _bg_tasks),
         # 不先关会让下面的 gather 等满超时。
         if self._agent_factory is not None:
-            await self._agent_factory.close()
+            try:
+                await asyncio.wait_for(self._agent_factory.close(), timeout=5)
+            except asyncio.TimeoutError:
+                print("[Daemon] Agent factory close timed out.")
 
         # 3. Wait for async tasks (with timeout)
         all_tasks = self._bg_tasks + [

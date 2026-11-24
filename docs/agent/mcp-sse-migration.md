@@ -1,5 +1,7 @@
 # MCP Server SSE 化改造方案
 
+> **历史文档，已归档。** 文中 `create_agent` 等旧 API 已被 `AgentFactory` 取代；现状见 `CLAUDE.md` 的 Factory 小节。
+
 ## 背景
 
 当前问题：每个 agent 创建时都启动一个独立的 `python -m agent.mcp.news_server` stdio 子进程，
