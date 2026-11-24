@@ -369,12 +369,7 @@ class NewsRadarDaemon:
         if self._uvicorn_server is not None:
             self._uvicorn_server.should_exit = True
 
-        # 2. Cancel all background async tasks
-        for task in self._bg_tasks:
-            if not task.done():
-                task.cancel()
-
-        # 2b. 关掉工厂的共享 MCP 连接:其 owner 任务是长驻的(不在 _bg_tasks),
+        # 2. 关掉工厂的共享 MCP 连接:其 owner 任务是长驻的,
         # 不先关会让下面的 gather 等满超时。
         if self._agent_factory is not None:
             try:
@@ -382,18 +377,22 @@ class NewsRadarDaemon:
             except asyncio.TimeoutError:
                 print("[Daemon] Agent factory close timed out.")
 
-        # 3. Wait for async tasks (with timeout)
-        all_tasks = self._bg_tasks + [
-            t for t in asyncio.all_tasks()
-            if t is not asyncio.current_task() and t not in self._bg_tasks
-        ]
+        # 3. 取消所有仍在运行的任务再等它们退出。uvicorn 的连接处理任务
+        # (浏览器 WS / SSE 长连接)不属于 _bg_tasks,只设 should_exit 它们不会被
+        # 取消,会让关闭卡到超时——必须显式取消。
+        all_tasks = [t for t in asyncio.all_tasks()
+                     if t is not asyncio.current_task()]
+        for task in all_tasks:
+            if not task.done():
+                task.cancel()
         try:
             await asyncio.wait_for(
                 asyncio.gather(*all_tasks, return_exceptions=True),
                 timeout=_SHUTDOWN_TIMEOUT,
             )
         except asyncio.TimeoutError:
-            print("[Daemon] Some async tasks did not stop in time.")
+            stuck = [t.get_name() for t in all_tasks if not t.done()]
+            print(f"[Daemon] Some async tasks did not stop in time: {stuck}")
 
         # 4. Shut down the thread pool — cancel pending, don't wait for running
         self._executor.shutdown(wait=False, cancel_futures=True)
@@ -417,6 +416,9 @@ class NewsRadarDaemon:
 
         config = uvicorn.Config(
             app, host=host, port=port, log_level="info",
+            # 浏览器/SSE 长连接会让 uvicorn 无限期等下去,卡住整个关闭序列;
+            # 3s 后强制断开,残留连接由下面的 _SHUTDOWN_TIMEOUT 兜底。
+            timeout_graceful_shutdown=3,
         )
         server = uvicorn.Server(config)
         self._uvicorn_server = server
