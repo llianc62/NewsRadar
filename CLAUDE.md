@@ -268,8 +268,8 @@ DefaultAgent (编排器,构造时注入组件给 executor)
 
 MCP 协议实现的新闻查询服务，两种传输模式：
 
-- **stdio**: 子进程管道，Agent 启动时自动连接（`create_agent(register_mcp=True)`）
-- **SSE**: HTTP 服务，外部 Agent 可通过 `MCPClient.connect_sse()` 连接
+- **stdio**: 子进程管道，`python -m agent.mcp.news_server` 默认模式；客户端用 `MCPClient.connect_stdio()` 连接（不支持断线自愈）
+- **SSE**: HTTP 服务，daemon 启动后由 `AgentFactory.start()` 连接并把工具注册进共享 registry；外部 Agent 可通过 `MCPClient.connect_sse()` 连接
 
 工具列表：`search_news` / `get_hot_topics` / `get_news_detail` / `analyze_sentiment` / `get_source_stats`
 
@@ -378,21 +378,26 @@ pgvector 语义检索知识库，作为角色扮演 agent 的专业知识来源�
 
 ### Factory
 
-`agent/factory.create_agent()` 一键构建 Agent（ReActExecutor 构造注入 brain/memory/knowledge/tools + 内置工具 + MCP 工具）。`db` 参数驱动持久化（传 db -> `ShortTermMemory(db)`；不传 -> `NullMemory`）。`memory_type="long"` 已退役,降级为 `short`（角色记忆 `LongTermMemory` 唯一入口是 `AgentFactory.build`）：
+`AgentFactory` 是唯一的 Agent 构造入口（`agent/factory.py`），没有其它快捷构造函数：
+
+- `AgentFactory(models, db, registry=None, *, mcp_cfg=..., base_prompt=...)` — 工厂构造。`registry=None` 时自建内置工具表；MCP 工具在 `start()` 时注册进同一 registry。
+- `await AgentFactory.start()` — MCP 启用时连接 MCP Server（SSE）并注册其工具；3 次重试耗尽仍失败则抛 `RuntimeError`（显式失败，不静默降级为无 MCP 工具的 daemon）。
+- `AgentFactory.build(defn)` — 从 `AgentDefinition` 构建 `DefaultAgent`：`tools=None` 用全量共享 registry，否则按名解析；`knowledge_id` 构建 `KnowledgeEngine(namespace=kb.namespace)`；`memory_type="short"` 装配 `ShortTermMemory`，否则 `LongTermMemory(db, PgMemoryStorage(db, defn.id), memory_id=defn.id, ...)`；压缩参数与 `summarize` 注入 `DefaultAgent`，system_prompt = `base_prompt + "\n\n" + defn.system_prompt`。
+- `default_assistant_definition()` — 内置默认助手定义（无角色个性、`tools=None`、`short` 记忆）。
 
 ```python
-agent = await create_agent(
-    config["agent"]["models"],
-    system_prompt="你是 NewsRadar 新闻助手",
-    register_mcp=True,
-    mcp_cfg=config["mcp_server"],
-    db=db,
-)
+factory = AgentFactory(config["agent"]["models"], db,
+                       mcp_cfg=config["mcp_server"], base_prompt=base_prompt)
+await factory.start()
+agent = factory.build(default_assistant_definition())
 ```
 
-Daemon 启动时启动 MCP Server 并构建 `AgentFactory`（`agent.models` 必填，缺失时 load_config 报错），通过 `app.state.agent_factory` / `app.state.base_prompt` 注入 Web 应用。聊天室 agent 由 `_build_chat_agent` 在首个请求时 per-session 惰性构建。
+MCP 连接鲁棒性分两级：
 
-`AgentFactory.build(defn)` 从 `AgentDefinition` 构建：`LongTermMemory(db, PgMemoryStorage(db, defn.id), memory_id=defn.id, agent_id=defn.id, recall_max_chars=...)` + `KnowledgeEngine(namespace=kb.namespace)` + `ReActExecutor(brain, memory, knowledge, tools)`；压缩参数（threshold/target/min_window/window_size）与 `summarize` 注入 `DefaultAgent`，system_prompt = `base_prompt + "\n\n" + defn.system_prompt`。
+- **L1**（`agent/mcp/client.py`）— `MCPClient.call_tool` 连接级失败（session 缺失或调用抛异常）时按需重连并重试一次；工具级错误（`result.isError`）不重连；`close()` 后拒绝重连防复活。
+- **L2**（`main.py:_watch_mcp_server`）— daemon 看门狗监视 MCP 子进程，崩溃后 2s 退避重启；重启失败显式打印并继续循环。
+
+Daemon 启动时启动 MCP Server 并构建 `AgentFactory`（`agent.models` 必填，缺失时 load_config 报错），通过 `app.state.agent_factory` / `app.state.base_prompt` 注入 Web 应用。聊天室 agent 由 `_build_chat_agent` 在首个请求时 per-session 惰性构建（`factory.build(default_assistant_definition())`）。
 
 ### Agent 使用场景与隔离约定（重要）
 

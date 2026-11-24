@@ -468,9 +468,11 @@ class TestBackwardCompatibility:
 
     def test_create_agent_removed(self):
         """create_agent 已删除,统一构建入口是 AgentFactory.build。"""
+        import agent as pkg
         import agent.factory as f
 
         assert not hasattr(f, "create_agent")
+        assert not hasattr(pkg, "create_agent")
 
     def test_register_mcp_tools_signature(self):
         """_register_mcp_tools is still importable and callable."""

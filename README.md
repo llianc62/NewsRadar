@@ -230,7 +230,7 @@ NewsRadar/
 │   ├── executor.py          # ReAct / Direct 推理循环
 │   ├── model_hub.py         # ModelHub 多模型池
 │   ├── memory.py            # MemoryModule（短期/长期记忆）
-│   ├── factory.py           # create_agent / AgentFactory
+│   ├── factory.py           # AgentFactory 统一构造（build / start）
 │   ├── data.py              # AgentDefinition / AgentKnowledge
 │   ├── llm/                 # LLM 客户端（base / openai / anthropic / deepseek）
 │   ├── tools/               # @tool 装饰器 + Registry + 内置工具

@@ -12,8 +12,9 @@ import pytest
 def test_run_starts_mcp_server():
     """回归:run() 必须启动 MCP Server。
 
-    聊天室 per-session agent(_build_chat_agent) 调 create_agent(register_mcp=True)
-    会连接 MCP Server,故 daemon 启动时 MCP 必须已启动,否则首个聊天请求 MCP 连接失败。
+    聊天室 per-session agent(_build_chat_agent) 经 AgentFactory.build 使用
+    AgentFactory.start() 注册的 MCP 工具,故 daemon 启动时 MCP 必须已启动,
+    否则首个聊天请求 MCP 连接失败。
     """
     from main import NewsRadarDaemon
     src = inspect.getsource(NewsRadarDaemon.run).splitlines()
