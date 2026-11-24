@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-import logging
 import os
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from langchain_core.messages import AIMessage, AIMessageChunk
 
-from agent.factory import AgentFactory, _register_mcp_tools, create_agent
+from agent.factory import AgentFactory, _register_mcp_tools
 from agent.agent import DefaultAgent
 from agent.executor import ReActExecutor
 from agent.memory import LongTermMemory, NullMemory
@@ -366,12 +365,13 @@ def test_default_assistant_definition():
 
 
 class TestBackwardCompatibility:
-    """Verify existing create_agent remains intact."""
+    """Verify factory exports after create_agent removal."""
 
-    def test_create_agent_signature(self):
-        """create_agent is still importable and callable."""
-        # Just verify the function exists and is importable
-        assert callable(create_agent)
+    def test_create_agent_removed(self):
+        """create_agent 已删除,统一构建入口是 AgentFactory.build。"""
+        import agent.factory as f
+
+        assert not hasattr(f, "create_agent")
 
     def test_register_mcp_tools_signature(self):
         """_register_mcp_tools is still importable and callable."""
@@ -420,89 +420,11 @@ class TestDefaultAgentExecutorIntegration:
         assert "".join(tokens).startswith("hello")
 
 
-# ── create_agent memory_type (Task 3) ───────────────────────────
-
-
-@pytest.mark.asyncio
-async def test_create_agent_memory_type_null():
-    """memory_type='null' -> NullMemory(即使传 db)。"""
-    from agent.factory import create_agent
-    from agent.memory import NullMemory
-    agent = await create_agent(
-        {"default": {"protocol": "openai", "model": "x", "api_key": "k"}},
-        memory_type="null",
-        register_mcp=False,
-        db=object(),
-    )
-    assert isinstance(agent.memory, NullMemory)
-
-
-@pytest.mark.asyncio
-async def test_create_agent_long_degrades_to_short(caplog):
-    """memory_type='long' 已退役 -> 降级 ShortTermMemory(D8) + warning。"""
-    from agent.factory import create_agent
-    from agent.memory import LongTermMemory, ShortTermMemory
-    with caplog.at_level(logging.WARNING, logger="agent.factory"):
-        agent = await create_agent(
-            {"default": {"protocol": "openai", "model": "x", "api_key": "k"}},
-            memory_type="long",
-            register_mcp=False,
-            db=object(),
-        )
-    assert isinstance(agent.memory, ShortTermMemory)
-    assert not isinstance(agent.memory, LongTermMemory)
-    assert "已退役" in caplog.text
-
-
 def test_default_assistant_definition_uses_short_memory():
-    """源码断言:默认助手角色定义走 memory_type='short'(D2),不用 long。"""
-    import inspect
+    """默认助手定义走 memory_type='short'(D2),不用 long。"""
     from agent.factory import default_assistant_definition
 
-    src = inspect.getsource(default_assistant_definition)
-    assert 'memory_type="short"' in src
-    assert 'memory_type="long"' not in src
-
-
-# ── create_agent compression wiring (Task 5) ────────────────────
-
-
-@pytest.mark.asyncio
-async def test_create_agent_long_wires_compression():
-    """memory_type='long' 降级 short 后,压缩参数仍接到 Agent。"""
-    from agent.factory import create_agent
-    from agent.memory import ShortTermMemory
-
-    agent = await create_agent(
-        {"default": {"protocol": "openai", "model": "x", "api_key": "k"}},
-        memory_type="long",
-        register_mcp=False,
-        mcp_cfg=None,
-        db=object(),
-        window_size=7,
-        compress_threshold=0.6,
-        compress_target=0.4,
-        min_window=1,
-    )
-    assert isinstance(agent.memory, ShortTermMemory)
-    assert agent._summarize is not None
-    assert agent._compress_threshold == 0.6
-    assert agent._compress_target == 0.4
-    assert agent._min_window == 1
-
-
-@pytest.mark.asyncio
-async def test_create_agent_short_wires_summarize():
-    """memory_type='short' 也接 summarize(压缩归 Context,所有类型统一)。"""
-    from agent.factory import create_agent
-
-    agent = await create_agent(
-        {"default": {"protocol": "openai", "model": "x", "api_key": "k"}},
-        memory_type="short",
-        register_mcp=False,
-        db=object(),
-    )
-    assert agent._summarize is not None
+    assert default_assistant_definition().memory_type == "short"
 
 
 # ── 角色 agent 端到端回归(Task 8) ───────────────────────────────

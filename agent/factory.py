@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING
 
 from .agent import DefaultAgent
 from .executor import ReActExecutor, _chunk_text
-from .memory import LongTermMemory, PgMemoryStorage, ShortTermMemory
+from .memory import LongTermMemory, Memory, PgMemoryStorage, ShortTermMemory
 from .model_hub import ModelHub
 from .data import AgentDefinition
 from .tools import Registry
@@ -121,8 +121,8 @@ class AgentFactory:
         """从角色定义构建可运行的 :class:`DefaultAgent`。
 
         自动解析工具（从全局 Registry 按名查找）、知识库（从 DB
-        查询 ``AgentKnowledge`` -> 构建 ``KnowledgeEngine``），
-        并装配 ReActExecutor + LongTermMemory。所有运行时组件在构造时
+        查询 ``AgentKnowledge`` -> 构建 ``KnowledgeEngine``），并按
+        ``memory_type`` 装配会话级/角色级记忆。所有运行时组件在构造时
         注入 executor，DefaultAgent 只持有引用。
 
         Args:
@@ -156,7 +156,7 @@ class AgentFactory:
         )
         return agent
 
-    def _build_memory(self, defn: AgentDefinition):
+    def _build_memory(self, defn: AgentDefinition) -> Memory:
         """按 ``memory_type`` 装配记忆模块。
 
         ``"short"`` -> 会话级 ``ShortTermMemory``（默认助手）；否则角色级
@@ -226,81 +226,6 @@ class AgentFactory:
             namespace=kb.namespace or "",
         )
         return engine, kb.namespace or None
-
-
-async def create_agent(
-    config: dict,
-    *,
-    system_prompt: str = "",
-    max_steps: int = 50,
-    register_mcp: bool = True,
-    mcp_cfg: dict | None = None,
-    db=None,
-    memory_type: str = "short",
-    window_size: int = 20,
-    max_context_tokens: int = 128000,
-    compress_threshold: float = 0.7,
-    compress_target: float = 0.5,
-    min_window: int = 2,
-) -> DefaultAgent:
-    """创建配置完整的 DefaultAgent（ReActExecutor + 工具）。
-
-    Args:
-        config: 模型配置 dict（即 config.yaml 的 agent.models 段）
-        system_prompt: 系统提示词
-        max_steps: ReAct 循环最大步数
-        register_mcp: 是否注册 News MCP Server 的工具
-        mcp_cfg: ``config["mcp_server"]``，为 None 时不注册 MCP 工具
-        db: 可选 PostgreSQL 实例，传入时使用 ShortTermMemory 持久化对话
-        memory_type: 记忆类型 "null"(无记忆)/"short"(ShortTermMemory)，默认 "short"。无 db 时强制 "null"；"long" 已退役,降级为 "short"。
-        window_size: 记忆加载窗口(最近 N 条)，默认 20。
-
-    Returns:
-        已装配好 ReActExecutor 和 Registry 的 DefaultAgent
-
-    用法::
-        agent = await create_agent(config={
-            "default": {"protocol": "openai", "model": "gpt-4o", "api_key": "..."},
-        })
-    """
-    # 1. 创建内置工具注册表
-    registry = setup_builtin_tools()
-
-    # 2. 连接 MCP Server 并注册其工具（SSE 模式）
-    if register_mcp and mcp_cfg:
-        await _register_mcp_tools(registry, mcp_cfg)
-
-    # 3. 记忆:按 memory_type 选择(无 db 时强制 NullMemory)
-    from .memory import ShortTermMemory, NullMemory
-    brain = ModelHub(config)
-    if memory_type == "null" or not db:
-        memory = NullMemory()
-    else:
-        if memory_type == "long":
-            logger.warning("memory_type='long' 已退役,降级为 'short'")
-        memory = ShortTermMemory(db, window_size=window_size)
-
-    # 4. 创建 ReActExecutor（构造时注入 brain/memory/tools）
-    executor = ReActExecutor(
-        brain=brain, memory=memory,
-        tools=registry, max_steps=max_steps,
-    )
-
-    # 5. 创建 Agent
-    agent = DefaultAgent(
-        config=config,
-        executor=executor,
-        memory=memory,
-        tools=registry,
-        system_prompt=system_prompt,
-        summarize=_build_summarizer(brain),
-        max_context_tokens=max_context_tokens,
-        compress_threshold=compress_threshold,
-        compress_target=compress_target,
-        min_window=min_window,
-        window_size=window_size,
-    )
-    return agent
 
 
 async def start_mcp_server(mcp_cfg: dict) -> subprocess.Popen:
