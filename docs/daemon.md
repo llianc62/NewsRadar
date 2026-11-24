@@ -34,19 +34,21 @@ Manual trigger ──put(callback)──▶  (callback 用于 SSE 通知)
 
 ## Agent 集成
 
-Daemon 启动时启动 MCP Server（SSE 模式，供聊天室 agent 连接）并构建 `AgentFactory` + `tool_registry` + `base_prompt`，通过 `create_app()` 注入 Web 应用：
+Daemon 启动时启动 MCP Server（SSE 模式，供聊天室 agent 连接）并构建 `AgentFactory`，通过 `create_app()` 注入 Web 应用：
 
 ```python
 await self._start_mcp_server(mcp_cfg)          # 聊天室 agent 依赖 MCP
-tool_registry = setup_builtin_tools()
 agent_factory = AgentFactory(self.config["agent"]["models"], self.db,
-                             tool_registry, base_prompt=base_prompt)
+                             mcp_cfg=mcp_cfg, base_prompt=base_prompt)
+await agent_factory.start()                    # 注册 MCP 工具；失败抛 RuntimeError
 app = create_app(self.db, s3_config, queues=queues, crawler=crawler,
-                 agent_config=self.config, tool_registry=tool_registry,
+                 agent_config=self.config, tool_registry=agent_factory.registry,
                  agent_factory=agent_factory, base_prompt=base_prompt)
 ```
 
-聊天室 agent 由 `web/agent.py:_build_chat_agent` 在首个请求时 per-session 惰性构建（`create_agent(register_mcp=True)`），不持有全局单例。Agent 路由始终注册。
+聊天室 agent 由 `web/agent.py:_build_chat_agent` 在首个请求时 per-session 惰性构建（`factory.build(default_assistant_definition())`），不持有全局单例。Agent 路由始终注册。
+
+MCP 子进程由 `_watch_mcp_server` 看门狗监控（崩溃后 2s 退避重启，L2）；客户端侧由 `MCPClient.call_tool` 按需重连并重试一次（L1）。
 
 ## 可配参数
 
