@@ -19,7 +19,9 @@ from typing import Any, Callable
 from fastapi import APIRouter, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, JSONResponse
 
+from agent.agent import DefaultAgent
 from agent.data import AgentDefinition, AgentKnowledge
+from agent.factory import default_assistant_definition
 from web.config import render_template
 
 router = APIRouter()
@@ -241,32 +243,13 @@ async def _forward(ws: WebSocket, sess: ChatSession, session_id: int,
             ct.unsubscribe(q)
 
 
-async def _build_chat_agent(app_state):
-    """聊天室默认 agent -- per-session 独立构建。
+def _build_chat_agent(app_state) -> DefaultAgent:
+    """聊天室默认 agent -- 走统一 AgentFactory.build 入口。
 
-    ShortTermMemory + 内置工具 + News MCP Server(SSE) + base_prompt。
-    与 agent_id 路径(AgentFactory.build)并列,均 per-session 隔离。
+    ``default_assistant_definition()`` 声明会话级记忆 + 全量工具;
+    工厂持有 base_prompt / MCP 共享 registry,per-session 隔离构建。
     """
-    from agent.factory import create_agent
-    config = getattr(app_state, "agent_config", None) or {}
-    agent_cfg = config.get("agent", {})
-    model_cfg = agent_cfg.get("models", {})
-    db = getattr(app_state, "db", None)
-    base_prompt = getattr(app_state, "base_prompt", "") or ""
-    mcp_cfg = config.get("mcp_server", {})
-    return await create_agent(
-        model_cfg,
-        system_prompt=base_prompt,
-        register_mcp=True,
-        mcp_cfg=mcp_cfg if mcp_cfg.get("enabled") else None,
-        db=db,
-        memory_type="short",
-        window_size=agent_cfg.get("window_size", 20),
-        max_context_tokens=agent_cfg.get("max_context_tokens", 128000),
-        compress_threshold=agent_cfg.get("compress_threshold", 0.7),
-        compress_target=agent_cfg.get("compress_target", 0.5),
-        min_window=agent_cfg.get("min_window", 2),
-    )
+    return app_state.agent_factory.build(default_assistant_definition())
 
 
 async def _start_chat(
@@ -288,7 +271,7 @@ async def _start_chat(
         return sess.chat_task  # 防重入
 
     if sess.current_agent is None:
-        agent = await _build_chat_agent(app_state)
+        agent = _build_chat_agent(app_state)
         await agent.activate(str(sess.session_id))
         sess.agents["chat"] = agent
         sess.current_agent = agent
@@ -342,7 +325,7 @@ async def _switch_agent(sess: ChatSession, agent_id: str, app_state) -> str:
         agent = factory.build(defn)
         sess.agents[key] = agent
     else:
-        agent = await _build_chat_agent(app_state)
+        agent = _build_chat_agent(app_state)
         sess.agents[key] = agent
 
     await agent.activate(str(sess.session_id))

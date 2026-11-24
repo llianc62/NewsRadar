@@ -454,12 +454,12 @@ async def test_create_agent_long_degrades_to_short(caplog):
     assert "已退役" in caplog.text
 
 
-def test_build_chat_agent_uses_short_memory():
-    """源码断言:聊天室默认助手走 memory_type='short'(D2),不再用 long。"""
+def test_default_assistant_definition_uses_short_memory():
+    """源码断言:默认助手角色定义走 memory_type='short'(D2),不用 long。"""
     import inspect
-    from web.agent import _build_chat_agent
+    from agent.factory import default_assistant_definition
 
-    src = inspect.getsource(_build_chat_agent)
+    src = inspect.getsource(default_assistant_definition)
     assert 'memory_type="short"' in src
     assert 'memory_type="long"' not in src
 
