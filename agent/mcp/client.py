@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from mcp import ClientSession, StdioServerParameters
@@ -34,8 +35,9 @@ class MCPClient:
     兼容 ``MCPTool`` 和 ``Registry.add_mcp()`` 的接口约定。
 
     注意:
-        由于 ``stdio_client`` 内部使用 ``anyio`` cancel scopes，
-        ``close()`` 必须在调用 ``connect_*`` 的同一 asyncio 任务中执行。
+        stdio 连接（``stdio_client`` 内部使用 ``anyio`` cancel scopes）的
+        ``close()`` 必须在调用 ``connect_*`` 的同一 asyncio 任务中执行；
+        SSE 连接无此限制（``_reconnect`` 依赖这一点）。
     """
 
     def __init__(self) -> None:
@@ -44,6 +46,8 @@ class MCPClient:
         self._streams_ctx = None  # 传输层上下文管理器
         self._session_ctx = None  # ClientSession 上下文管理器
         self._connected = False
+        self._base_url: str | None = None  # 仅 SSE 连接有，用于断线自愈
+        self._reconnect_lock = asyncio.Lock()
 
     # ── 工厂方法 ────────────────────────────────────────────────
 
@@ -58,19 +62,8 @@ class MCPClient:
             已初始化并加载好工具列表的 ``MCPClient`` 实例。
         """
         self = cls()
-        url = base_url.rstrip("/") + "/sse"
-        sse_ctx = sse_client(url)
-        streams = await sse_ctx.__aenter__()
-        self._streams_ctx = sse_ctx
-        self._streams = streams
-        read, write = streams
-        session_ctx = ClientSession(read, write)
-        session = await session_ctx.__aenter__()
-        self._session_ctx = session_ctx
-        self._session = session
-        await session.initialize()
-        self._connected = True
-        await self._load_tools()
+        self._base_url = base_url.rstrip("/") + "/sse"
+        await self._connect()
         return self
 
     @classmethod
@@ -99,6 +92,46 @@ class MCPClient:
 
     # ── 内部方法 ────────────────────────────────────────────────
 
+    async def _connect(self) -> None:
+        """建立 SSE 连接 + 初始化会话 + 加载工具列表。
+
+        从 ``connect_sse`` 抽出，供 ``_reconnect`` 重建连接时复用。
+        """
+        if self._base_url is None:
+            raise RuntimeError("MCPClient 无 base_url，无法建立 SSE 连接")
+        sse_ctx = sse_client(self._base_url)
+        streams = await sse_ctx.__aenter__()
+        self._streams_ctx = sse_ctx
+        self._streams = streams
+        read, write = streams
+        session_ctx = ClientSession(read, write)
+        session = await session_ctx.__aenter__()
+        self._session_ctx = session_ctx
+        self._session = session
+        await session.initialize()
+        self._connected = True
+        await self._load_tools()
+
+    async def _reconnect(self, stale_session: ClientSession | None = None) -> None:
+        """关闭旧连接并重建 SSE 连接（单飞：并发时只真正重连一次）。
+
+        Args:
+            stale_session: 触发本次重连的旧 session。若持锁后发现有别的任务
+                已经把 session 换成了新对象，说明重连已完成，直接返回。
+
+        SSE 传输层的 ``close()`` 跨 asyncio 任务调用是安全的，
+        因此这里可在任意任务里关闭连接（stdio 不走此路径）。
+        """
+        async with self._reconnect_lock:
+            if (
+                self._connected
+                and self._session is not None
+                and self._session is not stale_session
+            ):
+                return
+            await self.close()
+            await self._connect()
+
     async def _load_tools(self) -> None:
         """从 MCP Server 加载工具列表。"""
         if self._session is None:
@@ -118,6 +151,9 @@ class MCPClient:
     async def call_tool(self, name: str, args: dict[str, Any] | None = None) -> str:
         """调用 MCP 工具。
 
+        连接级失败（session 缺失或 ``call_tool`` 抛异常）时重连并重试一次；
+        工具级错误（``result.isError``）直接抛 ``RuntimeError``，不重连。
+
         Args:
             name: 工具名
             args: 工具参数字典
@@ -125,9 +161,30 @@ class MCPClient:
         Returns:
             工具执行结果的文本内容
         """
+        stale = self._session
+        if stale is None:
+            if self._base_url is None:  # stdio 连接无 URL 无法自愈
+                raise RuntimeError("MCPClient not connected")
+            await self._reconnect()
+        else:
+            try:
+                result = await stale.call_tool(name, arguments=args or {})
+            except Exception:
+                if self._base_url is None:  # stdio 连接无 URL 无法自愈
+                    raise
+                await self._reconnect(stale)
+            else:
+                return self._render_result(result, name)
+
         if self._session is None:
             raise RuntimeError("MCPClient not connected")
+        # 第二次失败照常抛给调用方，不做无限重试
         result = await self._session.call_tool(name, arguments=args or {})
+        return self._render_result(result, name)
+
+    @staticmethod
+    def _render_result(result: Any, name: str) -> str:
+        """把 CallToolResult 渲染成文本；``isError`` 转 ``RuntimeError``。"""
         if result.isError:
             error_text = ""
             for item in result.content:
