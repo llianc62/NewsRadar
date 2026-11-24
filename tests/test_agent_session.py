@@ -418,6 +418,34 @@ class _FakeAppState:
         self.base_prompt = base_prompt
 
 
+def test_build_chat_agent_uses_factory_build():
+    """默认助手改走 AgentFactory.build,不再走 create_agent。"""
+    import inspect
+    from web.agent import _build_chat_agent
+    src = inspect.getsource(_build_chat_agent)
+    assert "factory.build" in src or "agent_factory" in src
+    assert "create_agent" not in src          # 不再走 create_agent
+    assert "default_assistant_definition" in src
+
+
+def test_build_chat_agent_delegates_to_factory():
+    """同步调用 factory.build(default_assistant_definition()) 并原样返回。"""
+    from agent.factory import default_assistant_definition
+    from web.agent import _build_chat_agent
+
+    class _Factory:
+        def __init__(self):
+            self.defns = []
+
+        def build(self, defn):
+            self.defns.append(defn)
+            return "built-agent"
+
+    factory = _Factory()
+    assert _build_chat_agent(_FakeAppState(agent_factory=factory)) == "built-agent"
+    assert factory.defns == [default_assistant_definition()]
+
+
 class _CaptureDB:
     """记录 save_agent_message / get_agent_messages 调用。"""
 
@@ -445,7 +473,7 @@ async def test_start_chat_builds_default_and_saves_user(monkeypatch):
     sess = get_session(1, db=db)
     fake_agent = _FakeAgent(["hi"])
 
-    async def fake_build(state):
+    def fake_build(state):
         return fake_agent
 
     monkeypatch.setattr("web.agent._build_chat_agent", fake_build)
@@ -469,7 +497,7 @@ async def test_start_chat_reuses_running_task(monkeypatch):
     sess = get_session(3, db=db)
     fake_agent = _SlowFakeAgent(["a", "b", "c"])
 
-    async def fake_build(state):
+    def fake_build(state):
         return fake_agent
 
     monkeypatch.setattr("web.agent._build_chat_agent", fake_build)
@@ -494,7 +522,7 @@ async def test_start_chat_uses_current_agent_after_switch(monkeypatch):
     sess.current_key = "agent:b"
     sess.agents["agent:b"] = switched
 
-    async def fail_build(state):
+    def fail_build(state):
         raise AssertionError("不应重新构建")
 
     monkeypatch.setattr("web.agent._build_chat_agent", fail_build)
@@ -515,7 +543,7 @@ async def test_start_chat_user_row_carries_agent_id(monkeypatch):
     sess.current_key = "agent:abc"
     sess.agents["agent:abc"] = switched
 
-    async def fail_build(state):
+    def fail_build(state):
         raise AssertionError("不应重新构建")
 
     monkeypatch.setattr("web.agent._build_chat_agent", fail_build)
@@ -579,7 +607,7 @@ async def test_switch_agent_freezes_old_activates_new(monkeypatch):
     assert sess.agents["agent:abc-123"] is sess.current_agent
 
     # 再切回默认:build 走 _build_chat_agent
-    async def fake_build(st):
+    def fake_build(st):
         return old
 
     monkeypatch.setattr("web.agent._build_chat_agent", fake_build)
@@ -661,7 +689,7 @@ def _make_app_with_fake_agent(fake_agent, monkeypatch=None):
     }
     app = create_app(_MockDB(), {}, agent_config=config, base_prompt="test")
 
-    async def _fake_build(state):
+    def _fake_build(state):
         return fake_agent
 
     if monkeypatch is not None:
