@@ -226,8 +226,9 @@ class AgentDefinition:
     name: str  # 显示名称
     description: str = ""
     system_prompt: str = ""  # 角色提示词（大字段）
-    tools: list[str] = field(default_factory=list)  # 工具名列表
+    tools: list[str] | None = field(default_factory=list)  # 工具名列表;None=全部
     knowledge_id: str | None = None  # 关联知识库 UUID
+    memory_type: str = "long"  # 记忆类型:long | short
     metadata: dict = field(default_factory=dict)
     created_at: str = ""  # ISO format
     updated_at: str = ""
