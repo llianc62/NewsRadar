@@ -99,14 +99,20 @@ class TestAgentFactoryInit:
 class TestAgentFactoryStart:
     @pytest.mark.asyncio
     async def test_start_registers_mcp_tools(self, monkeypatch):
-        """start():mcp enabled 时注册 MCP 工具;disabled/None 时不注册。"""
+        """start():mcp enabled 时注册 MCP 工具并保留客户端;disabled/None 时不注册。"""
         import agent.factory as factory_mod
 
         calls = []
 
+        class _FakeClient:
+            async def close(self):
+                pass
+
+        fake_client = _FakeClient()
+
         async def fake_register(registry, mcp_cfg):
             calls.append((registry, mcp_cfg))
-            return True
+            return fake_client
 
         monkeypatch.setattr(factory_mod, "_register_mcp_tools", fake_register)
 
@@ -116,6 +122,7 @@ class TestAgentFactoryStart:
         assert len(calls) == 1
         assert calls[0][0] is factory.registry, "必须注册进工厂自己的 registry"
         assert calls[0][1] is mcp_cfg
+        assert factory._mcp_client is fake_client, "工厂必须保留共享连接以便 close()"
 
         await AgentFactory(
             _models_cfg(), MagicMock(), Registry(), mcp_cfg={"enabled": False},
@@ -127,11 +134,11 @@ class TestAgentFactoryStart:
 
     @pytest.mark.asyncio
     async def test_start_raises_when_mcp_registration_fails(self, monkeypatch):
-        """注册失败(3 次耗尽)必须显式抛错,不得静默降级为无 MCP 工具的 daemon。"""
+        """注册失败(3 次尝试仍失败)必须显式抛错,不得静默降级为无 MCP 工具的 daemon。"""
         import agent.factory as factory_mod
 
         async def fake_register(registry, mcp_cfg):
-            return False
+            return None
 
         monkeypatch.setattr(factory_mod, "_register_mcp_tools", fake_register)
 
@@ -140,6 +147,74 @@ class TestAgentFactoryStart:
         )
         with pytest.raises(RuntimeError, match="MCP 工具注册失败"):
             await factory.start()
+
+    @pytest.mark.asyncio
+    async def test_close_releases_mcp_client_and_is_idempotent(self):
+        """close():关闭并释放共享客户端;重复调用/关闭失败都不抛。"""
+        factory = AgentFactory(_models_cfg(), MagicMock(), Registry())
+
+        class _FakeClient:
+            def __init__(self):
+                self.closed = False
+
+            async def close(self):
+                self.closed = True
+
+        client = _FakeClient()
+        factory._mcp_client = client
+        await factory.close()
+        assert client.closed is True
+        assert factory._mcp_client is None
+
+        await factory.close()  # 无客户端 -> no-op
+
+        class _BoomClient:
+            async def close(self):
+                raise RuntimeError("boom")
+
+        factory._mcp_client = _BoomClient()
+        await factory.close()  # 不得抛
+        assert factory._mcp_client is None
+
+
+@pytest.mark.asyncio
+async def test_register_mcp_tools_closes_client_on_post_connect_failure(monkeypatch):
+    """连接建立后 add_mcp 失败 -> 必须先关掉该客户端再重试,不泄漏 owner 任务。"""
+    import agent.factory as factory_mod
+
+    clients = []
+
+    class _FakeClient:
+        def __init__(self):
+            self.closed = False
+
+        def get_tools(self):
+            return [{"name": "search_news"}]
+
+        async def close(self):
+            self.closed = True
+
+    class _FlakyRegistry:
+        def __init__(self):
+            self.calls = 0
+
+        def add_mcp(self, client, level_map=None):
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError("add_mcp boom")
+
+    async def fake_connector(mcp_cfg):
+        client = _FakeClient()
+        clients.append(client)
+        return client
+
+    monkeypatch.setattr(factory_mod, "_create_agent_connector", fake_connector)
+
+    result = await factory_mod._register_mcp_tools(_FlakyRegistry(), {"enabled": True})
+
+    assert result is clients[1], "重试成功后返回新客户端"
+    assert clients[0].closed is True, "失败的客户端必须被关闭"
+    assert clients[1].closed is False
 
 
 def test_full_prompt_base_only_when_role_empty():
@@ -443,8 +518,10 @@ async def test_start_mcp_server_kills_child_when_server_not_ready(monkeypatch):
     import agent.factory as factory_mod
 
     child = _FakeMCPChild()
+    captured = {}
 
     async def fake_exec(*args, **kwargs):
+        captured.update(kwargs)
         return child
 
     async def fake_wait_for_server(port, timeout=10.0):
@@ -461,6 +538,9 @@ async def test_start_mcp_server_kills_child_when_server_not_ready(monkeypatch):
     assert child.terminated is True
     assert child.waited is True
     assert child.killed is False
+    # 子进程管道无人 drain,必须用 DEVNULL 防缓冲区写满死锁
+    assert captured["stdout"] is factory_mod.subprocess.DEVNULL
+    assert captured["stderr"] is factory_mod.subprocess.DEVNULL
 
 
 class TestBackwardCompatibility:

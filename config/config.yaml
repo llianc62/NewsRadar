@@ -372,7 +372,7 @@ agent:
       api_key: ""
 
 # MCP 新闻服务 — 独立 HTTP 服务，提供 search_news/get_hot_topics 等工具。
-# Agent 通过 SSE 长连接调用，每个 agent 独立连接，天然支持并发。
+# Agent 通过工厂共享的一条 SSE 长连接调用，服务端 async 处理并发。
 # 由 daemon 管理生命周期（启动时拉起，关闭时终止）。
 mcp_server:
   enabled: true

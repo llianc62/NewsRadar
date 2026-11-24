@@ -59,6 +59,7 @@ class NewsRadarDaemon:
         self._bg_tasks: list[asyncio.Task] = []
         self._uvicorn_server = None
         self._mcp_server_proc = None
+        self._agent_factory = None
         # Background executor — we control its lifecycle
         self._executor = ThreadPoolExecutor(max_workers=4)
 
@@ -222,6 +223,32 @@ class NewsRadarDaemon:
             "count": total,
         }
 
+    async def _build_agent_factory(self, mcp_cfg: dict, base_prompt: str) -> AgentFactory:
+        """构建 AgentFactory 并注册 MCP 工具。
+
+        MCP 子进程已由 ``_start_mcp_server`` 拉起;工厂启动失败(如工具注册
+        重试耗尽)时先回收子进程再抛出,避免留下占住端口的孤儿。
+        """
+        agent_cfg = self.config["agent"]
+        try:
+            agent_factory = AgentFactory(
+                agent_cfg["models"],
+                self.db,
+                mcp_cfg=mcp_cfg,
+                base_prompt=base_prompt,
+                window_size=agent_cfg["window_size"],
+                max_context_tokens=agent_cfg["max_context_tokens"],
+                compress_threshold=agent_cfg["compress_threshold"],
+                compress_target=agent_cfg["compress_target"],
+                min_window=agent_cfg["min_window"],
+                recall_max_chars=agent_cfg["recall_max_chars"],
+            )
+            await agent_factory.start()
+        except BaseException:
+            await self._stop_mcp_server()
+            raise
+        return agent_factory
+
     # ── Run ──────────────────────────────────────────────────────
 
     async def run(self) -> None:
@@ -253,19 +280,8 @@ class NewsRadarDaemon:
         agent_cfg = self.config["agent"]
         # 工厂自建内置工具 registry；start() 在 MCP Server 就绪后把 MCP 新闻工具
         # 注册进同一 registry（角色 agent 的 tools=None 共享此引用，MCP 工具才可解析）。
-        agent_factory = AgentFactory(
-            agent_cfg["models"],
-            self.db,
-            mcp_cfg=mcp_cfg,
-            base_prompt=base_prompt,
-            window_size=agent_cfg["window_size"],
-            max_context_tokens=agent_cfg["max_context_tokens"],
-            compress_threshold=agent_cfg["compress_threshold"],
-            compress_target=agent_cfg["compress_target"],
-            min_window=agent_cfg["min_window"],
-            recall_max_chars=agent_cfg["recall_max_chars"],
-        )
-        await agent_factory.start()
+        agent_factory = await self._build_agent_factory(mcp_cfg, base_prompt)
+        self._agent_factory = agent_factory
 
         # 3. Start web server first — non-blocking
         queues = {
@@ -357,6 +373,11 @@ class NewsRadarDaemon:
         for task in self._bg_tasks:
             if not task.done():
                 task.cancel()
+
+        # 2b. 关掉工厂的共享 MCP 连接:其 owner 任务是长驻的(不在 _bg_tasks),
+        # 不先关会让下面的 gather 等满超时。
+        if self._agent_factory is not None:
+            await self._agent_factory.close()
 
         # 3. Wait for async tasks (with timeout)
         all_tasks = self._bg_tasks + [

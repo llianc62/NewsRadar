@@ -260,6 +260,29 @@ async def test_reconnect_with_no_stale_session(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_connect_rolls_back_transport_when_session_enter_fails(monkeypatch):
+    """ClientSession.__aenter__ 失败时也必须回滚已进入的传输层上下文。"""
+    transports, _ = _install_fake_transport(monkeypatch)
+
+    class _BoomSession:
+        def __init__(self, read, write):
+            pass
+
+        async def __aenter__(self):
+            raise RuntimeError("session enter boom")
+
+        async def __aexit__(self, *exc_info):
+            return False
+
+    monkeypatch.setattr(client_module, "ClientSession", _BoomSession)
+
+    with pytest.raises(RuntimeError, match="session enter boom"):
+        await MCPClient.connect_sse("http://fake")
+
+    assert transports[0].exited_ok, "session enter 失败仍必须退出传输层上下文"
+
+
+@pytest.mark.asyncio
 async def test_call_tool_after_close_does_not_reconnect(monkeypatch):
     """close() 之后 call_tool 不得重连/新建连接。"""
     transports, sessions = _install_fake_transport(monkeypatch)
