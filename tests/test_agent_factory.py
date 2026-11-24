@@ -135,6 +135,13 @@ class TestAgentFactoryResolveTools:
 
         assert tool_reg.list_tools() == []
 
+    def test_resolve_tools_none_returns_all(self):
+        """tools=None -> 返回全局 registry 同一对象(共享引用,不拷贝)。"""
+        global_reg = make_registry(["a", "b"])
+        factory = AgentFactory(_models_cfg(), MagicMock(), global_reg)
+
+        assert factory._resolve_tools(None) is global_reg
+
 
 class TestAgentFactoryResolveKnowledge:
     def test_returns_none_when_no_knowledge_id(self):
@@ -328,6 +335,31 @@ class TestAgentFactoryBuild:
         assert "tool_c" in tools
         assert "tool_d" in tools
         assert "tool_b" not in tools
+
+    def test_build_short_memory(self):
+        """memory_type='short' -> ShortTermMemory,且 tools=None 复用全局 registry。"""
+        from agent.memory import ShortTermMemory
+
+        db = MagicMock()
+        db.get_agent_knowledge.return_value = None
+        factory = AgentFactory(_models_cfg(), db, make_registry([]))
+        agent = factory.build(AgentDefinition(
+            id="", name="默认助手",
+            system_prompt="", tools=None, memory_type="short",
+        ))
+
+        assert isinstance(agent.memory, ShortTermMemory)
+        assert agent.tools is factory.registry
+
+
+def test_default_assistant_definition():
+    """默认助手定义:无 id / 全量工具 / short 记忆 / 无 prompt / 无知识库。"""
+    from agent.factory import default_assistant_definition
+
+    d = default_assistant_definition()
+
+    assert d.id == "" and d.tools is None and d.memory_type == "short"
+    assert d.system_prompt == "" and d.knowledge_id is None
 
 
 # ── Backward compatibility tests ────────────────────────────────
