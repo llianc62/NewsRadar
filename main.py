@@ -293,6 +293,12 @@ class NewsRadarDaemon:
             worker = asyncio.create_task(coro(), name=coro.__name__)
             self._bg_tasks.append(worker)
 
+        # 4b. MCP 子进程看门狗(崩溃自动重启;未启用时不注册)
+        if mcp_cfg.get("enabled"):
+            self._bg_tasks.append(
+                asyncio.create_task(self._watch_mcp_server(), name="mcp_watch")
+            )
+
         # 5. Launch Timers (put None into queue every N minutes)
         crawl_interval = self.config.get("crawler", {}).get("crawl_circle", 60)
         sync_interval = self.config.get("crawler", {}).get("sync_circle", 60)
@@ -408,6 +414,22 @@ class NewsRadarDaemon:
         self._mcp_server_proc = await start_mcp_server(mcp_cfg)
         print(f"[Daemon] MCP Server started ({mcp_cfg['transport']} mode, "
               f"http://{mcp_cfg['host']}:{mcp_cfg['port']}).")
+
+    async def _watch_mcp_server(self) -> None:
+        """监控 MCP 子进程,退出且未关闭时重启。
+
+        只重启服务进程,不碰 MCPClient —— 服务恢复后下一次工具调用
+        由 client 的 L1 按需重连自愈。
+        """
+        while not self._shutdown_event.is_set():
+            proc = self._mcp_server_proc
+            if proc is None:
+                await self._sleep_or_shutdown(1.0)
+                continue
+            await proc.wait()
+            if self._shutdown_event.is_set():
+                return
+            await self._start_mcp_server(self.config.get("mcp_server", {}))
 
     async def _stop_mcp_server(self) -> None:
         """关闭 MCP Server 子进程：先 terminate，超时或异常则 kill。"""

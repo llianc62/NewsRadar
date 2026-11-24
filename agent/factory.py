@@ -108,9 +108,15 @@ class AgentFactory:
         self._recall_max_chars = recall_max_chars
 
     async def start(self) -> None:
-        """建立工厂共享的运行时资源:按需注册 MCP 工具到全局 registry。"""
+        """建立工厂共享的运行时资源:按需注册 MCP 工具到全局 registry。
+
+        Raises:
+            RuntimeError: MCP 已启用但工具注册重试耗尽 —— 不得静默降级为
+                无 MCP 工具的 daemon(角色 agent 会因此退化成 DSML 纯文本)。
+        """
         if self._mcp_cfg and self._mcp_cfg.get("enabled"):
-            await _register_mcp_tools(self._registry, self._mcp_cfg)
+            if not await _register_mcp_tools(self._registry, self._mcp_cfg):
+                raise RuntimeError("MCP 工具注册失败: 3 次重试耗尽")
 
     @property
     def registry(self) -> Registry:
@@ -281,10 +287,13 @@ async def _create_agent_connector(mcp_cfg: dict):
     return session
 
 
-async def _register_mcp_tools(registry: Registry, mcp_cfg: dict) -> None:
+async def _register_mcp_tools(registry: Registry, mcp_cfg: dict) -> bool:
     """连接到 MCP Server（SSE）并注册其工具到 Registry。
 
     每个 agent 持有独立的 SSE 连接，FastMCP 服务端 async 处理并发请求。
+
+    Returns:
+        True 注册成功;False 3 次尝试全部失败(调用方需显式处理)。
     """
     for attempt in range(1, 4):
         try:
@@ -295,7 +304,7 @@ async def _register_mcp_tools(registry: Registry, mcp_cfg: dict) -> None:
                 "Registered %d MCP tools (attempt %d): %s",
                 len(tool_names), attempt, tool_names,
             )
-            return
+            return True
         except Exception as exc:
             if attempt < 3:
                 wait = 1.0 * (2 ** (attempt - 1))
@@ -308,4 +317,5 @@ async def _register_mcp_tools(registry: Registry, mcp_cfg: dict) -> None:
                 logger.error(
                     "MCP register failed after 3 attempts: %s", exc,
                 )
+    return False
 
