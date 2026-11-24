@@ -418,6 +418,51 @@ def test_default_assistant_definition():
 # ── Backward compatibility tests ────────────────────────────────
 
 
+class _FakeMCPChild:
+    """最小子进程桩:记录 terminate/wait/kill 调用。"""
+
+    def __init__(self):
+        self.terminated = False
+        self.waited = False
+        self.killed = False
+
+    def terminate(self):
+        self.terminated = True
+
+    def kill(self):
+        self.killed = True
+
+    async def wait(self):
+        self.waited = True
+        return 0
+
+
+@pytest.mark.asyncio
+async def test_start_mcp_server_kills_child_when_server_not_ready(monkeypatch):
+    """就绪超时 -> 必须先 terminate 子进程再抛错,不留孤儿进程。"""
+    import agent.factory as factory_mod
+
+    child = _FakeMCPChild()
+
+    async def fake_exec(*args, **kwargs):
+        return child
+
+    async def fake_wait_for_server(port, timeout=10.0):
+        raise RuntimeError("port not ready")
+
+    monkeypatch.setattr(factory_mod.asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setattr(factory_mod, "_wait_for_server", fake_wait_for_server)
+
+    with pytest.raises(RuntimeError, match="port not ready"):
+        await factory_mod.start_mcp_server(
+            {"transport": "sse", "port": 8001, "host": "localhost"}
+        )
+
+    assert child.terminated is True
+    assert child.waited is True
+    assert child.killed is False
+
+
 class TestBackwardCompatibility:
     """Verify factory exports after create_agent removal."""
 
