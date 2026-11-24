@@ -247,7 +247,17 @@ async def start_mcp_server(mcp_cfg: dict) -> subprocess.Popen:
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
-    await _wait_for_server(mcp_cfg["port"], timeout=10)
+    try:
+        await _wait_for_server(mcp_cfg["port"], timeout=10)
+    except BaseException:
+        # 就绪失败/被取消时子进程尚未交给调用方,必须在这里回收,
+        # 否则看门狗的重试会不断泄漏孤儿进程(甚至占住端口阻断恢复)。
+        proc.terminate()
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=5)
+        except BaseException:
+            proc.kill()
+        raise
     logger.info(
         "MCP Server started (%s mode, http://%s:%s).",
         mcp_cfg["transport"], mcp_cfg["host"], mcp_cfg["port"],
