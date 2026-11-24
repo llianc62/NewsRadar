@@ -313,3 +313,24 @@ async def test_close_during_failed_call_does_not_reconnect(monkeypatch):
         await client.call_tool("search_news", {"q": "x"})
 
     assert len(transports) == 1  # close 后不重连
+
+
+@pytest.mark.asyncio
+async def test_close_times_out_and_cancels_stalled_owner(monkeypatch):
+    """owner 卡死(如正在重连)时,close 必须超时取消它,而不是拖住关闭流程。"""
+    import contextlib
+
+    _install_fake_transport(monkeypatch)
+    client = await MCPClient.connect_sse("http://fake")
+
+    client._owner_task.cancel()
+    with contextlib.suppress(BaseException):
+        await client._owner_task
+    stalled = asyncio.create_task(asyncio.sleep(3600))
+    client._owner_task = stalled
+    monkeypatch.setattr(MCPClient, "_CLOSE_TIMEOUT", 0.05)
+
+    await asyncio.wait_for(client.close(), timeout=1)
+
+    assert stalled.cancelled()
+    assert client._closed is True
