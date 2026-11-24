@@ -6,11 +6,14 @@
 from __future__ import annotations
 
 import asyncio
+import importlib
 from types import SimpleNamespace
 
 import pytest
 
 from agent.mcp.client import MCPClient
+
+client_module = importlib.import_module("agent.mcp.client")
 
 
 class FakeResult:
@@ -82,6 +85,7 @@ async def test_call_tool_reconnects_then_retries(monkeypatch):
 
     assert result == "ok"
     assert calls["n"] == 2  # 初次建连 + 一次重连
+    await client.close()
 
 
 @pytest.mark.asyncio
@@ -97,6 +101,7 @@ async def test_call_tool_tool_error_does_not_reconnect(monkeypatch):
         await client.call_tool("search_news", {"q": "x"})
 
     assert calls["n"] == 1  # 工具级错误不重连
+    await client.close()
 
 
 @pytest.mark.asyncio
@@ -115,6 +120,7 @@ async def test_call_tool_retry_failure_propagates(monkeypatch):
         await client.call_tool("search_news", {"q": "x"})
 
     assert calls["n"] == 2  # 只重连/重试一次，不无限重试
+    await client.close()
 
 
 @pytest.mark.asyncio
@@ -137,3 +143,150 @@ async def test_concurrent_disconnect_triggers_single_reconnect(monkeypatch):
 
     assert results == ["ok", "ok"]
     assert calls["n"] == 2  # 初次建连 + 一次重连
+    await client.close()
+
+
+# ── 传输层 owner 任务（跨任务退出会失败的假传输层） ───────────────
+
+
+class FakeTransport:
+    """模拟 ``sse_client``：跨任务退出像 anyio 一样抛错，退出成功才置标志。"""
+
+    def __init__(self, url: str):
+        self.url = url
+        self.enter_task = None
+        self.exit_task = None
+        self.exited_ok = False
+
+    async def __aenter__(self):
+        self.enter_task = asyncio.current_task()
+        return (object(), object())
+
+    async def __aexit__(self, *exc_info):
+        self.exit_task = asyncio.current_task()
+        if self.exit_task is not self.enter_task:
+            raise RuntimeError(
+                "Attempted to exit cancel scope in a different task"
+            )
+        self.exited_ok = True
+        return False
+
+
+class FakeSdkSession:
+    """模拟 ``mcp.ClientSession``：上下文 + initialize/list_tools/call_tool。"""
+
+    def __init__(self, read, write):
+        self.enter_task = None
+        self.exit_task = None
+        self.exited_ok = False
+
+    async def __aenter__(self):
+        self.enter_task = asyncio.current_task()
+        return self
+
+    async def __aexit__(self, *exc_info):
+        self.exit_task = asyncio.current_task()
+        if self.exit_task is not self.enter_task:
+            raise RuntimeError(
+                "Attempted to exit cancel scope in a different task"
+            )
+        self.exited_ok = True
+        return False
+
+    async def initialize(self):
+        pass
+
+    async def list_tools(self):
+        return SimpleNamespace(tools=[])
+
+    async def call_tool(self, name, arguments=None):
+        return FakeResult("ok")
+
+
+def _install_fake_transport(monkeypatch):
+    """把 sse_client / ClientSession 换成会校验任务归属的假实现。"""
+    transports: list[FakeTransport] = []
+    sessions: list[FakeSdkSession] = []
+
+    def fake_sse_client(url):
+        transport = FakeTransport(url)
+        transports.append(transport)
+        return transport
+
+    def fake_client_session(read, write):
+        session = FakeSdkSession(read, write)
+        sessions.append(session)
+        return session
+
+    monkeypatch.setattr(client_module, "sse_client", fake_sse_client)
+    monkeypatch.setattr(client_module, "ClientSession", fake_client_session)
+    return transports, sessions
+
+
+@pytest.mark.asyncio
+async def test_transport_teardown_runs_in_owner_task(monkeypatch):
+    """enter/exit 必须发生在同一个（owner）任务里，不能跨任务退出 cancel scope。"""
+    transports, sessions = _install_fake_transport(monkeypatch)
+    client = await MCPClient.connect_sse("http://fake")
+    first_transport, first_session = transports[0], sessions[0]
+
+    # 从另一个任务触发重连：旧设计会在该任务里 exit，跨任务失败
+    await asyncio.create_task(client._reconnect(client._session))
+
+    assert first_transport.exited_ok, "传输层退出被静默吞掉/跨任务失败"
+    assert first_transport.exit_task is first_transport.enter_task
+    assert first_session.exited_ok
+    assert first_session.exit_task is first_session.enter_task
+    assert len(transports) == 2  # 已重建
+    assert client.is_connected
+
+    await client.close()
+    assert transports[1].exited_ok
+    assert transports[1].exit_task is transports[1].enter_task
+
+
+@pytest.mark.asyncio
+async def test_reconnect_with_no_stale_session(monkeypatch):
+    """``stale is None`` 路径：session 已丢失（非旧对象）时也必须真正重连。"""
+    transports, _ = _install_fake_transport(monkeypatch)
+    client = await MCPClient.connect_sse("http://fake")
+    client._session = None  # 模拟 session 已丢失，且无旧对象可比较
+
+    await asyncio.create_task(client._reconnect())
+
+    assert len(transports) == 2
+    assert client.is_connected
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_call_tool_after_close_does_not_reconnect(monkeypatch):
+    """close() 之后 call_tool 不得重连/新建连接。"""
+    transports, sessions = _install_fake_transport(monkeypatch)
+    client = await MCPClient.connect_sse("http://fake")
+    await client.close()
+
+    with pytest.raises(RuntimeError, match="closed"):
+        await client.call_tool("search_news", {"q": "x"})
+
+    assert len(transports) == 1  # 没有复活新连接
+    assert sessions[0].exited_ok
+    assert client._session is None
+
+
+@pytest.mark.asyncio
+async def test_close_during_failed_call_does_not_reconnect(monkeypatch):
+    """关闭恰好发生在 call_tool 失败处理之前：不得复活连接，原始错误上抛。"""
+    transports, sessions = _install_fake_transport(monkeypatch)
+    client = await MCPClient.connect_sse("http://fake")
+
+    async def call_tool_then_raise(name, arguments=None):
+        await client.close()
+        raise ConnectionError("sse dropped")
+
+    sessions[0].call_tool = call_tool_then_raise
+
+    with pytest.raises(ConnectionError, match="sse dropped"):
+        await client.call_tool("search_news", {"q": "x"})
+
+    assert len(transports) == 1  # close 后不重连
