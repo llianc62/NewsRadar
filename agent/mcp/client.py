@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 from typing import Any
 
@@ -43,6 +44,9 @@ class MCPClient:
         in a different task``。因此 SSE 连接的 enter/exit 全部交给一个长期
         owner 任务（``_owner``）执行；stdio 沿用"同一任务内 connect/close"约束。
     """
+
+    #: 关闭时等待 owner 完成 teardown 的上限;超时即取消 owner。
+    _CLOSE_TIMEOUT = 5.0
 
     def __init__(self) -> None:
         self._session: ClientSession | None = None
@@ -304,17 +308,29 @@ class MCPClient:
         return self._connected
 
     async def close(self) -> None:
-        """关闭连接并进入永久 closed 状态。
+        """关闭连接并进入永久 closed 状态(幂等,失败只记录,不抛)。
 
-        SSE 的传输层由 owner 任务退出（同一任务内 enter/exit）；
-        stdio 连接在调用任务内直接退出（保持原有约束）。
+        SSE 的传输层由 owner 任务退出(同一任务内 enter/exit);stdio 连接在
+        调用任务内直接退出(保持原有约束)。
+
+        owner 可能卡在正在进行的 reconnect(队列里的 close 永远轮不到),
+        因此 close 不参与 ``_reconnect_lock``(否则会连带卡死),而是设超时、
+        超时直接取消 owner——取消发生在 owner 任务内,anyio 上下文仍能正确
+        退出。``_closed`` 已先行置位,故取消后不会再复活连接。
         """
-        async with self._reconnect_lock:
-            self._closed = True
-            if self._owner_task is not None and not self._owner_task.done():
-                try:
-                    await self._submit("close")
-                finally:
-                    self._owner_task = None
-                return
+        self._closed = True
+        task = self._owner_task
+        if task is None or task.done():
             await self._disconnect()
+            return
+        try:
+            await asyncio.wait_for(self._submit("close"), timeout=self._CLOSE_TIMEOUT)
+        except asyncio.TimeoutError:
+            logger.warning("MCPClient close 超时,取消 owner 任务")
+            task.cancel()
+            with contextlib.suppress(BaseException):
+                await task
+        except Exception:
+            logger.exception("MCPClient close 失败")
+        finally:
+            self._owner_task = None
