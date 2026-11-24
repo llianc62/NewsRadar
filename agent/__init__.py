@@ -2,7 +2,6 @@
 
 from .agent import DefaultAgent
 from .executor import DirectExecutor, Executor, ReActExecutor
-from .factory import create_agent
 from .model_hub import ModelHub
 from .llm import AnthropicClient, DeepSeekClient, OpenAIClient
 from .memory import (
@@ -19,7 +18,6 @@ from .tools import BaseTool, FunctionTool, Registry, ToolCallRecord, ToolDef, to
 
 __all__ = [
     "DefaultAgent",
-    "create_agent",
     "OpenAIClient",
     "AnthropicClient",
     "DeepSeekClient",
