@@ -96,6 +96,42 @@ class TestAgentFactoryInit:
         assert factory._registry is reg
 
 
+class TestAgentFactoryStart:
+    @pytest.mark.asyncio
+    async def test_start_registers_mcp_tools(self, monkeypatch):
+        """start():mcp enabled 时注册 MCP 工具;disabled/None 时不注册。"""
+        import agent.factory as factory_mod
+
+        calls = []
+
+        async def fake_register(registry, mcp_cfg):
+            calls.append((registry, mcp_cfg))
+
+        monkeypatch.setattr(factory_mod, "_register_mcp_tools", fake_register)
+
+        mcp_cfg = {"enabled": True}
+        factory = AgentFactory(_models_cfg(), MagicMock(), Registry(), mcp_cfg=mcp_cfg)
+        await factory.start()
+        assert len(calls) == 1
+        assert calls[0][1] is mcp_cfg
+
+        await AgentFactory(
+            _models_cfg(), MagicMock(), Registry(), mcp_cfg={"enabled": False},
+        ).start()
+        await AgentFactory(
+            _models_cfg(), MagicMock(), Registry(), mcp_cfg=None,
+        ).start()
+        assert len(calls) == 1, "disabled/None 不应触发注册"
+
+
+def test_full_prompt_base_only_when_role_empty():
+    """角色 system_prompt 为空时只用基座,无尾随分隔符。"""
+    factory = AgentFactory(_models_cfg(), MagicMock(), Registry(), base_prompt="# base")
+    defn = AgentDefinition(id="a", name="n", system_prompt="")
+
+    assert factory._full_prompt(defn) == "# base"
+
+
 class TestAgentFactoryResolveTools:
     def test_resolves_registered_tools(self):
         """_resolve_tools creates a new Registry with tools found in the global registry."""

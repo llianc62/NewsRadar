@@ -29,8 +29,7 @@ from config import load_config
 from storage.postgres import PostgreSQL
 from web.app import create_app
 from news.crawler import Crawler, OutputStyle
-from agent.factory import AgentFactory, start_mcp_server, _register_mcp_tools
-from agent.tools.tools import setup_builtin_tools
+from agent.factory import AgentFactory, start_mcp_server
 
 
 _SHUTDOWN_TIMEOUT = 10  # seconds to wait for async tasks to finish
@@ -251,18 +250,13 @@ class NewsRadarDaemon:
         await self._start_mcp_server(mcp_cfg)
 
         # 创建 Web 应用（注册 Agent 路由）
-        tool_registry = setup_builtin_tools()
-        # 角色 agent 走 AgentFactory.build -> _resolve_tools 从全局 registry 按名解析工具，
-        # 若 registry 只含内置函数工具则 search_news 等 MCP 工具解析为空 -> 请求不带
-        # tools -> DeepSeek 把工具意图写成 DSML 文本（session 44/67 同因）。故在此
-        # 把 MCP 新闻工具注册进共享 registry（SSE 连接已在上方启动）。
-        if mcp_cfg.get("enabled"):
-            await _register_mcp_tools(tool_registry, mcp_cfg)
         agent_cfg = self.config["agent"]
+        # 工厂自建内置工具 registry；start() 在 MCP Server 就绪后把 MCP 新闻工具
+        # 注册进同一 registry（角色 agent 的 tools=None 共享此引用，MCP 工具才可解析）。
         agent_factory = AgentFactory(
             agent_cfg["models"],
             self.db,
-            tool_registry,
+            mcp_cfg=mcp_cfg,
             base_prompt=base_prompt,
             window_size=agent_cfg["window_size"],
             max_context_tokens=agent_cfg["max_context_tokens"],
@@ -271,6 +265,7 @@ class NewsRadarDaemon:
             min_window=agent_cfg["min_window"],
             recall_max_chars=agent_cfg["recall_max_chars"],
         )
+        await agent_factory.start()
 
         # 3. Start web server first — non-blocking
         queues = {
@@ -283,7 +278,7 @@ class NewsRadarDaemon:
         crawler = Crawler(self.config, pg_db=self.db)
         app = create_app(self.db, s3_config, queues=queues, crawler=crawler,
                           agent_config=self.config,
-                          tool_registry=tool_registry,
+                          tool_registry=agent_factory.registry,
                           agent_factory=agent_factory,
                           base_prompt=base_prompt)
 

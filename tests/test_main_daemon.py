@@ -28,3 +28,12 @@ def test_daemon_registers_memory_extract_timer():
     assert "MemoryExtract" in src, "run() 必须注册 MemoryExtract worker/timer"
     assert "memory_extract_interval_minutes" in src, \
         "run() 定时器必须使用 agent.memory_extract_interval_minutes"
+
+
+def test_run_builds_factory_self_registry():
+    """回归:main.py 不再手工建 registry,registry 由工厂自建并经 start() 注册 MCP 工具。"""
+    from main import NewsRadarDaemon
+    src = inspect.getsource(NewsRadarDaemon.run)
+    assert "setup_builtin_tools" not in src, "registry 应由 AgentFactory 自建,main 不再手工建"
+    assert "await agent_factory.start()" in src, "共享 MCP 注册应由 start() 完成"
+    assert "agent_factory.registry" in src, "registry 应经工厂 property 暴露给 app"
