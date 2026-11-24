@@ -1,5 +1,7 @@
 # MCP 客户端方案评估：FastMCP SDK vs 自实现 MCPClient
 
+> **历史文档，已归档。** 文中 `create_agent` 等旧 API 已被 `AgentFactory` 取代；现状见 `CLAUDE.md` 的 Factory 小节。
+
 ## 背景
 
 当前 `news_server.py` 使用官方 MCP Python SDK 的 `FastMCP` 构建服务器端，但客户端侧是自实现的 `MCPClient`（`agent/mcp/mcp_client.py`），手动处理 JSON-RPC 2.0 握手、stdio 管道、SSE chunked 传输等底层协议细节。

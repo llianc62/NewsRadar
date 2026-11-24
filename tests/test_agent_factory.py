@@ -543,6 +543,38 @@ async def test_start_mcp_server_kills_child_when_server_not_ready(monkeypatch):
     assert captured["stderr"] is factory_mod.subprocess.DEVNULL
 
 
+@pytest.mark.asyncio
+async def test_start_mcp_server_keeps_original_error_when_cleanup_fails(monkeypatch):
+    """清理失败(子进程已退)不得掩盖原始就绪异常,且仍要尝试 kill。"""
+
+    class _DeadChild(_FakeMCPChild):
+        def terminate(self):
+            raise OSError("process gone")
+
+        async def wait(self):
+            raise OSError("process gone")
+
+    import agent.factory as factory_mod
+
+    child = _DeadChild()
+
+    async def fake_exec(*args, **kwargs):
+        return child
+
+    async def fake_wait_for_server(port, timeout=10.0):
+        raise RuntimeError("port not ready")
+
+    monkeypatch.setattr(factory_mod.asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setattr(factory_mod, "_wait_for_server", fake_wait_for_server)
+
+    with pytest.raises(RuntimeError, match="port not ready"):
+        await factory_mod.start_mcp_server(
+            {"transport": "sse", "port": 8001, "host": "localhost"}
+        )
+
+    assert child.killed is True
+
+
 class TestBackwardCompatibility:
     """Verify factory exports after create_agent removal."""
 
