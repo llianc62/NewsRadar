@@ -20,11 +20,14 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import Any
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.sse import sse_client
 from mcp.client.stdio import stdio_client
+
+logger = logging.getLogger(__name__)
 
 
 class MCPClient:
@@ -35,9 +38,10 @@ class MCPClient:
     兼容 ``MCPTool`` 和 ``Registry.add_mcp()`` 的接口约定。
 
     注意:
-        stdio 连接（``stdio_client`` 内部使用 ``anyio`` cancel scopes）的
-        ``close()`` 必须在调用 ``connect_*`` 的同一 asyncio 任务中执行；
-        SSE 连接无此限制（``_reconnect`` 依赖这一点）。
+        ``sse_client`` / ``stdio_client`` 内部都使用 ``anyio`` cancel scopes，
+        跨 asyncio 任务退出会抛 ``RuntimeError: Attempted to exit cancel scope
+        in a different task``。因此 SSE 连接的 enter/exit 全部交给一个长期
+        owner 任务（``_owner``）执行；stdio 沿用"同一任务内 connect/close"约束。
     """
 
     def __init__(self) -> None:
@@ -47,7 +51,10 @@ class MCPClient:
         self._session_ctx = None  # ClientSession 上下文管理器
         self._connected = False
         self._base_url: str | None = None  # 仅 SSE 连接有，用于断线自愈
-        self._reconnect_lock = asyncio.Lock()
+        self._closed = False  # 永久关闭标记：关闭后拒绝重连，防止连接复活
+        self._reconnect_lock = asyncio.Lock()  # 串行化 close / 单飞重连
+        self._owner_task: asyncio.Task | None = None  # 传输层唯一归属任务
+        self._commands: asyncio.Queue = asyncio.Queue()  # 生命周期命令队列
 
     # ── 工厂方法 ────────────────────────────────────────────────
 
@@ -63,12 +70,25 @@ class MCPClient:
         """
         self = cls()
         self._base_url = base_url.rstrip("/") + "/sse"
-        await self._connect()
+        self._owner_task = asyncio.create_task(
+            self._owner(), name="MCPClient-owner"
+        )
+        try:
+            await self._submit("connect")
+        except BaseException:
+            # 初次建连失败：停掉 owner，客户端不可再用
+            self._owner_task.cancel()
+            self._owner_task = None
+            self._closed = True
+            raise
         return self
 
     @classmethod
     async def connect_stdio(cls, command: str, *args: str) -> MCPClient:
         """通过子进程 stdio 连接到 MCP Server。
+
+        注意: stdio 无 URL 可重建，不支持断线自愈；connect/close 必须在
+        同一 asyncio 任务中执行（anyio cancel scope 约束）。
 
         Args:
             command: 可执行文件路径
@@ -79,7 +99,6 @@ class MCPClient:
         stdio_ctx = stdio_client(params)
         streams = await stdio_ctx.__aenter__()
         self._streams_ctx = stdio_ctx
-        self._streams = streams
         read, write = streams
         session_ctx = ClientSession(read, write)
         session = await session_ctx.__aenter__()
@@ -90,47 +109,100 @@ class MCPClient:
         await self._load_tools()
         return self
 
-    # ── 内部方法 ────────────────────────────────────────────────
+    # ── 传输层 owner 任务 ───────────────────────────────────────
+
+    async def _owner(self) -> None:
+        """传输层唯一归属任务：所有 SSE 上下文 enter/exit 都在本任务内执行。
+
+        其他任务通过 ``_commands`` 请求建连/重连/关闭，并等待各自 Future；
+        跨任务的 cancel scope 退出因此不会再发生。
+        """
+        while True:
+            op, fut = await self._commands.get()
+            try:
+                if op == "reconnect":
+                    await self._disconnect()
+                    await self._connect()
+                elif op == "close":
+                    await self._disconnect()
+                else:  # "connect"
+                    await self._connect()
+                if not fut.cancelled():
+                    fut.set_result(None)
+            except Exception as exc:
+                if not fut.cancelled():
+                    fut.set_exception(exc)
+            if op == "close":
+                return
+
+    async def _submit(self, op: str) -> None:
+        """把生命周期操作投递给 owner 任务并等待其完成。"""
+        if self._owner_task is None or self._owner_task.done():
+            raise RuntimeError("MCPClient owner task is not running")
+        fut = asyncio.get_running_loop().create_future()
+        await self._commands.put((op, fut))
+        await fut
 
     async def _connect(self) -> None:
-        """建立 SSE 连接 + 初始化会话 + 加载工具列表。
-
-        从 ``connect_sse`` 抽出，供 ``_reconnect`` 重建连接时复用。
-        """
+        """建立 SSE 连接 + 初始化会话 + 加载工具列表（仅 owner 任务内调用）。"""
         if self._base_url is None:
             raise RuntimeError("MCPClient 无 base_url，无法建立 SSE 连接")
         sse_ctx = sse_client(self._base_url)
         streams = await sse_ctx.__aenter__()
         self._streams_ctx = sse_ctx
-        self._streams = streams
         read, write = streams
         session_ctx = ClientSession(read, write)
         session = await session_ctx.__aenter__()
         self._session_ctx = session_ctx
         self._session = session
-        await session.initialize()
-        self._connected = True
-        await self._load_tools()
+        try:
+            await session.initialize()
+            self._connected = True
+            await self._load_tools()
+        except Exception:
+            # 初始化失败就地回滚，避免上下文泄漏
+            await self._disconnect()
+            raise
+
+    async def _disconnect(self) -> None:
+        """逆序退出会话与传输层上下文（仅 owner 任务内调用）。
+
+        退出失败不静默：记录日志后继续退出其余上下文。
+        """
+        self._connected = False
+        self._session = None
+        self._tools = []
+        for attr in ("_session_ctx", "_streams_ctx"):
+            ctx = getattr(self, attr)
+            setattr(self, attr, None)
+            if ctx is not None:
+                try:
+                    await ctx.__aexit__(None, None, None)
+                except Exception:
+                    logger.exception("MCPClient 退出上下文失败: %s", attr)
 
     async def _reconnect(self, stale_session: ClientSession | None = None) -> None:
-        """关闭旧连接并重建 SSE 连接（单飞：并发时只真正重连一次）。
+        """重建 SSE 连接（单飞：并发时只真正重连一次）。
+
+        退出/进入上下文由 owner 任务执行，本方法只负责请求与等待。
 
         Args:
-            stale_session: 触发本次重连的旧 session。若持锁后发现有别的任务
-                已经把 session 换成了新对象，说明重连已完成，直接返回。
+            stale_session: 触发重连的旧 session。持锁后若发现 session 已被
+                别的任务换成新对象，说明重连已完成，直接返回。
 
-        SSE 传输层的 ``close()`` 跨 asyncio 任务调用是安全的，
-        因此这里可在任意任务里关闭连接（stdio 不走此路径）。
+        Raises:
+            RuntimeError: 客户端已 ``close()``，拒绝重连（防止关闭后复活连接）。
         """
         async with self._reconnect_lock:
+            if self._closed:
+                raise RuntimeError("MCPClient is closed")
             if (
                 self._connected
                 and self._session is not None
                 and self._session is not stale_session
             ):
                 return
-            await self.close()
-            await self._connect()
+            await self._submit("reconnect")
 
     async def _load_tools(self) -> None:
         """从 MCP Server 加载工具列表。"""
@@ -153,6 +225,7 @@ class MCPClient:
 
         连接级失败（session 缺失或 ``call_tool`` 抛异常）时重连并重试一次；
         工具级错误（``result.isError``）直接抛 ``RuntimeError``，不重连。
+        客户端已关闭时拒绝重连，原始错误向上抛。
 
         Args:
             name: 工具名
@@ -165,12 +238,14 @@ class MCPClient:
         if stale is None:
             if self._base_url is None:  # stdio 连接无 URL 无法自愈
                 raise RuntimeError("MCPClient not connected")
+            if self._closed:
+                raise RuntimeError("MCPClient is closed")
             await self._reconnect()
         else:
             try:
                 result = await stale.call_tool(name, arguments=args or {})
             except Exception:
-                if self._base_url is None:  # stdio 连接无 URL 无法自愈
+                if self._base_url is None or self._closed:
                     raise
                 await self._reconnect(stale)
             else:
@@ -229,20 +304,17 @@ class MCPClient:
         return self._connected
 
     async def close(self) -> None:
-        """清理：逆序退出上下文管理器。"""
-        self._connected = False
-        self._session = None
-        self._tools = []
-        # 先退出 session，再退出传输层（逆序）
-        if self._session_ctx is not None:
-            try:
-                await self._session_ctx.__aexit__(None, None, None)
-            except Exception:
-                pass
-            self._session_ctx = None
-        if self._streams_ctx is not None:
-            try:
-                await self._streams_ctx.__aexit__(None, None, None)
-            except Exception:
-                pass
-            self._streams_ctx = None
+        """关闭连接并进入永久 closed 状态。
+
+        SSE 的传输层由 owner 任务退出（同一任务内 enter/exit）；
+        stdio 连接在调用任务内直接退出（保持原有约束）。
+        """
+        async with self._reconnect_lock:
+            self._closed = True
+            if self._owner_task is not None and not self._owner_task.done():
+                try:
+                    await self._submit("close")
+                finally:
+                    self._owner_task = None
+                return
+            await self._disconnect()
