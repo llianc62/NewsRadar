@@ -97,6 +97,44 @@ class TestHttpGetWithRetry:
         assert "timeout" in error
         assert session.get.call_count == 3  # MAX_IMMEDIATE_RETRIES
 
+    def test_stop_event_aborts_before_first_attempt(self):
+        """关闭信号已置位 → 不发起请求。"""
+        import threading
+        from utils import http_get_with_retry
+
+        session = MagicMock()
+        ev = threading.Event()
+        ev.set()
+
+        resp, error = http_get_with_retry(
+            session, "http://example.com", stop_event=ev,
+        )
+
+        assert (resp, error) == (None, "stopped")
+        session.get.assert_not_called()
+
+    def test_stop_event_interrupts_backoff(self):
+        """退避期间置位 → 立即放弃，不等满 2s。"""
+        import threading
+        import time
+        import requests
+        from utils import http_get_with_retry
+
+        session = MagicMock()
+        session.get.side_effect = requests.ConnectionError("timeout")
+        ev = threading.Event()
+        threading.Timer(0.1, ev.set).start()
+
+        started = time.monotonic()
+        resp, error = http_get_with_retry(
+            session, "http://example.com", stop_event=ev,
+        )
+        elapsed = time.monotonic() - started
+
+        assert (resp, error) == (None, "stopped")
+        assert elapsed < 2, "退避应被 stop_event 打断"
+        assert session.get.call_count == 1
+
 
 # ═══════════════════════════════════════════════════════════════════
 # PostgreSQL method tests

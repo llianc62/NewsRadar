@@ -120,6 +120,7 @@ def http_get_with_retry(
     timeout: int = 30,
     label: str = "",
     headers: Optional[Dict[str, str]] = None,
+    stop_event: Optional[object] = None,
 ) -> Tuple[Optional[requests.Response], Optional[str]]:
     """HTTP GET with exponential backoff retry.
 
@@ -129,12 +130,18 @@ def http_get_with_retry(
         timeout: Request timeout in seconds.
         label: Human-readable label for log messages (defaults to url).
         headers: Optional per-request headers (merged with session headers).
+        stop_event: Optional ``threading.Event``; set → abort before the next
+            attempt / during backoff, returning ``(None, "stopped")``. Keeps
+            daemon shutdown bounded to one in-flight request instead of the
+            whole retry budget.
 
     Returns:
         ``(response, None)`` on success, ``(None, error_message)`` on
         final failure after exhausting all retries.
     """
     for attempt in range(1, MAX_IMMEDIATE_RETRIES + 1):
+        if stop_event is not None and stop_event.is_set():
+            return None, "stopped"
         try:
             resp = session.get(url, timeout=timeout, headers=headers)
             resp.raise_for_status()
@@ -142,4 +149,9 @@ def http_get_with_retry(
         except requests.RequestException as e:
             if attempt == MAX_IMMEDIATE_RETRIES:
                 return None, str(e)
-            time.sleep(2 ** attempt)  # 2s, 4s
+            delay = 2 ** attempt  # 2s, 4s
+            if stop_event is not None:
+                if stop_event.wait(delay):
+                    return None, "stopped"
+            else:
+                time.sleep(delay)

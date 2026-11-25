@@ -188,6 +188,30 @@ async def test_extract_no_agents(saves):
 
 
 @pytest.mark.asyncio
+async def test_stop_event_halts_before_next_agent(saves):
+    """关闭信号置位后不再开始下一个 agent（已完成者按水位落库）。"""
+    import threading
+
+    ev = threading.Event()
+    rows = [{"session_id": "s1", "role": "user", "content": "x",
+             "created_at": T1}]
+    db = FakeDB(["a1", "a2"], watermarks={"a1": T1, "a2": T1},
+                messages={"a1": rows, "a2": rows})
+    calls = []
+
+    async def llm_chat(messages):
+        calls.append(messages)
+        ev.set()          # 第一个 agent 处理完即收到关闭信号
+        return "fact"
+
+    n = await extract_new_memories(db, {}, llm_chat=llm_chat, stop_event=ev)
+
+    assert len(calls) == 1
+    assert n == 1
+    assert [s["memory_id"] for s in saves] == ["a1"]
+
+
+@pytest.mark.asyncio
 async def test_watermark_uses_batch_message_time_not_insert_time(saves):
     """轮1 提炼期间到达的新消息不得被 INSERT 时间水位跳过。
 

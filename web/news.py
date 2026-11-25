@@ -158,6 +158,9 @@ def _run_refetch(article_id: int, crawler, notif: dict, db, ns) -> None:
 
         article["content"] = ""
         crawler.enrich_content(article, with_image=True)
+        if not article.get("content"):
+            # 抓取失败/被关闭信号打断:不写回空正文,保留库中原正文
+            raise RuntimeError("正文抓取失败,已保留原正文")
 
         db.update_article_full(
             article_id,

@@ -82,10 +82,13 @@ class ImageProcessor:
     def __init__(
         self,
         max_workers: int = 8,
+        stop_event=None,
     ) -> None:
         self._max_workers = max_workers
         self._session: Optional[requests.Session] = None
         self._executor: Optional[ThreadPoolExecutor] = None
+        # 关闭信号（daemon 注入）：排队下载在入口直接放弃
+        self._stop_event = stop_event
 
     # ── Session ────────────────────────────────────────────────────
 
@@ -180,6 +183,9 @@ class ImageProcessor:
         Returns ``"images/xxx.jpg"`` (relative path for content
         replacement) on success, or ``None`` on failure.
         """
+        if self._stop_event is not None and self._stop_event.is_set():
+            return None  # 关闭信号：排队中的图片不再下载
+
         # Phase 1: HTTP download with retry
         extra_headers: Dict[str, str] = {}
         if referer:
@@ -188,6 +194,7 @@ class ImageProcessor:
         resp, error = http_get_with_retry(
             self.session, url, timeout=30, label=url,
             headers=extra_headers if extra_headers else None,
+            stop_event=self._stop_event,
         )
         if resp is None:
             print(f"[ImageProcessor] HTTP error for {url}: {error}")
@@ -245,6 +252,20 @@ class ImageProcessor:
             ext = default_ext
 
         return f"{root}{ext}"
+
+    def stop(self) -> None:
+        """关闭信号：关 session，不等待在途请求。
+
+        不能用 ``cancel_futures=True``：直接取消排队 future 不会唤醒
+        ``as_completed`` 的 waiter，会让 ``download()`` 永久阻塞。排队任务
+        由 ``_download_and_save`` 入口的 stop_event 检查秒退。
+        """
+        if self._executor is not None:
+            self._executor.shutdown(wait=False)
+            self._executor = None
+        if self._session is not None:
+            self._session.close()
+            self._session = None
 
     def close(self) -> None:
         """Shut down the thread pool and close the HTTP session."""

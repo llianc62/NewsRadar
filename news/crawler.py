@@ -25,7 +25,7 @@ import requests
 from enum import Enum
 from urllib.parse import urlparse
 from typing import Any, Dict, List, Optional
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, wait
 
 from news.fetcher import NewsnowFetcher, RssFetcher
 from news.parser import registry as parser
@@ -74,8 +74,13 @@ class Crawler:
         self,
         config: dict,
         pg_db: Any = None,
+        stop_event: Optional[threading.Event] = None,
     ):
         self._config = config
+
+        # 关闭信号（daemon 注入）：worker 线程在各检查点协作退出。
+        # None = 独立脚本，无关闭语义。
+        self._stop_event = stop_event
 
         cfg = config.get("crawler", {})
         self.max_workers = cfg.get("max_workers", 8)
@@ -142,6 +147,12 @@ class Crawler:
         self._crawl4ai_lock = threading.Lock()
         self._crawl4ai_arun_lock = threading.Lock()
 
+    # ── Shutdown ─────────────────────────────────────────────────────
+
+    def _stopping(self) -> bool:
+        """daemon 关闭信号是否已置位（worker 线程检查点）。"""
+        return self._stop_event is not None and self._stop_event.is_set()
+
     # ── HTTP session ─────────────────────────────────────────────────
 
     @staticmethod
@@ -200,8 +211,9 @@ class Crawler:
     def _get_image_processor(self) -> ImageProcessor:
         if self._image_processor is None:
             self._image_processor = ImageProcessor(
-                max_workers=MAX_IMAGE_PROCESSOR_WORKERS
-                )
+                max_workers=MAX_IMAGE_PROCESSOR_WORKERS,
+                stop_event=self._stop_event,
+            )
         return self._image_processor
 
     def _get_analyzer(self):
@@ -249,6 +261,9 @@ class Crawler:
                 :attr:`StorageTarget.RESOURCE` — S3/MinIO.
                 ``None`` (default) — resource if available, else local.
         """
+        if self._stopping():
+            raise RuntimeError("daemon is shutting down")
+
         item: Dict[str, Any] = {
             "title": "",
             "source_id": "manual",
@@ -331,7 +346,7 @@ class Crawler:
 
         # ── RSS ────────────────────────────────────────────────────
         rss_cfg = self._config["crawler"]["rss"]
-        if rss_cfg["enabled"]:
+        if rss_cfg["enabled"] and not self._stopping():
             print("\n[RSS] Fetching feeds...")
             rss_fetcher = RssFetcher(self._config, timezone)
             rss_results = rss_fetcher.fetch()
@@ -444,13 +459,23 @@ class Crawler:
         }
 
         success = 0
-        for future in as_completed(futures):
-            try:
-                if future.result():
-                    success += 1
-            except Exception as e:
-                item = futures[future]
-                print(f"[Crawler] Worker error for {item.get('url', '?')}: {e}")
+        pending = set(futures)
+        while pending:
+            done, pending = wait(pending, timeout=0.5)
+            for future in done:
+                try:
+                    if future.result():
+                        success += 1
+                except Exception as e:
+                    item = futures[future]
+                    print(f"[Crawler] Worker error for {item.get('url', '?')}: {e}")
+            if pending and self._stopping():
+                # 关闭：不等在途下载（最长 30s/60s），先让本轮已解析条目走完
+                # persist；未完成的下一轮补。在途 worker 还会写 item["content"]，
+                # 但那只是个别条目，不影响已落库数据。
+                print(f"[Crawler] Stop signal — persisting parsed items early, "
+                      f"{len(pending)} download(s) deferred to next round")
+                break
 
         elapsed = time.time() - begin
         print(f"[Crawler] Phase 1 done: {success}/{len(valid)} success "
@@ -581,6 +606,9 @@ class Crawler:
             ``error_message`` is the real reason (the exception text,
             ``result.error_message``, or a WAF-challenge marker).
         """
+        if self._stopping():
+            return None, "stopped"
+
         self._ensure_crawl4ai()
         from crawl4ai import CrawlerRunConfig
 
@@ -593,6 +621,9 @@ class Crawler:
 
         last_error = "crawl4ai fetch failed"
         for attempt in range(self.max_retry):
+            if self._stopping():
+                # 关闭信号:不再开始下一次重试(每次重试含 60s 级导航)
+                return None, "stopped"
             try:
                 # Serialize arun() calls - AsyncWebCrawler is not thread-safe
                 # by default (thread_safe=False), so concurrent arun on a
@@ -652,19 +683,25 @@ class Crawler:
         url = item.get("url", "")
         if not url:
             return False
+        if self._stopping():
+            # 安全边界：不发起下载，条目正文留空，下一轮补全
+            return False
 
         if self._is_waf_domain(url):
             html, error = self._download_with_crawl4ai(url, self.timeout)
             if html is None:
-                self._record_content_fetch_failure(item, error)
+                if not self._stopping():
+                    self._record_content_fetch_failure(item, error)
                 return False
         else:
             resp, error = http_get_with_retry(
-                self.session(), url, self.timeout, label=url
+                self.session(), url, self.timeout, label=url,
+                stop_event=self._stop_event,
             )
             if resp is None:
                 print(f"[Crawler] HTTP error for {url}: {error}")
-                self._record_content_fetch_failure(item, error)
+                if not self._stopping():
+                    self._record_content_fetch_failure(item, error)
                 return False
             html = resp.text
 
@@ -725,6 +762,8 @@ class Crawler:
 
         if not tasks:
             print("[Crawler] Phase 2 — no images found, skipping")
+            return
+        if self._stopping():
             return
 
         print(f"[Crawler] Phase 2 — downloading {len(tasks)} unique images")
@@ -993,6 +1032,8 @@ class Crawler:
         retried: List[Dict[str, Any]] = []
 
         for task in tasks:
+            if self._stopping():
+                break
             try:
                 item = self._retry_one_content_fetch(pg, task)
             except Exception as e:
@@ -1079,6 +1120,8 @@ class Crawler:
         success = 0
 
         for task in tasks:
+            if self._stopping():
+                break
             try:
                 ctx = task["context"]
                 url = ctx.get("url", "")
@@ -1408,6 +1451,9 @@ class Crawler:
         total_skipped = 0
 
         for key in sorted(db_keys):
+            if self._stopping():
+                print("[Sync] Stop signal received, aborting remaining DBs")
+                break
             date_str = key.rsplit("/", 1)[-1].replace(".db", "")
             print(f"\n[Sync] Processing {date_str}...")
 
@@ -1529,6 +1575,23 @@ class Crawler:
             items[source_id].append(item)
 
         return NewsData(date=date_str, items=items)
+
+    def stop(self) -> None:
+        """关闭信号：取消池内排队任务、停浏览器。不等待、不关共享资源。
+
+        与 :meth:`close` 区分：不 ``join`` 在途 worker，也不碰 ``pg_db`` /
+        SQLite —— DB 生命周期归 daemon。
+        """
+        # 不能 cancel_futures=True：直接取消排队 future 不会唤醒
+        # as_completed 的 waiter，会让正在 drain 的批次永久阻塞。
+        # 排队任务由 worker 入口的 _stopping() 检查秒退。
+        if self._executor is not None:
+            self._executor.shutdown(wait=False)
+        if self._image_processor is not None:
+            self._image_processor.stop()
+        # shortcut: _close_crawl4ai 内部最多等 30s close + 10s join，挂在坏浏览器
+        # 上会突破关闭时间上界；真遇到再改为后台线程回收。
+        self._close_crawl4ai()
 
     def close(self) -> None:
         """Close connections, thread pools, and resources."""
