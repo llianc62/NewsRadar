@@ -19,6 +19,7 @@ The daemon runs until interrupted (SIGINT / SIGTERM).
 import sys
 import signal
 import asyncio
+import threading
 import uvicorn
 
 from pathlib import Path
@@ -33,6 +34,7 @@ from agent.factory import AgentFactory, start_mcp_server
 
 
 _SHUTDOWN_TIMEOUT = 10  # seconds to wait for async tasks to finish
+_DRAIN_TIMEOUT = 5      # seconds to wait for the running job to persist
 
 
 class NewsRadarDaemon:
@@ -63,6 +65,16 @@ class NewsRadarDaemon:
         # Background executor — we control its lifecycle
         self._executor = ThreadPoolExecutor(max_workers=4)
 
+        # ── 关闭协作 ──────────────────────────────────────────────
+        # worker 线程检查 _stop_event 在安全边界退出；_job_done 表示
+        # 没有 job 体在跑（persist 已落完），初始空闲。
+        self._stop_event = threading.Event()
+        self._job_done = threading.Event()
+        self._job_done.set()
+        self._jobs_running = 0
+        self._jobs_lock = threading.Lock()
+        self._active_crawlers: set[Crawler] = set()
+
         # ── Channels (asyncio.Queue — Go-style signal + data carrier) ──
         self._crawl_queue: asyncio.Queue = asyncio.Queue()
         self._sync_queue: asyncio.Queue = asyncio.Queue()
@@ -75,10 +87,37 @@ class NewsRadarDaemon:
 
     # ── Helpers ──────────────────────────────────────────────────
 
-    async def _run_in_thread(self, func, *args):
-        """Run a blocking *func* in our managed thread pool."""
+    def _job_begin(self) -> None:
+        with self._jobs_lock:
+            self._jobs_running += 1
+            self._job_done.clear()
+
+    def _job_end(self) -> None:
+        with self._jobs_lock:
+            self._jobs_running -= 1
+            if self._jobs_running == 0:
+                self._job_done.set()
+
+    def _job_thread(self, crawler: Crawler, work) -> Any:
+        """worker 线程体：跑完整 job（含 persist）后置位收尾信号。
+
+        收尾必须在**线程侧**：asyncio 任务被 cancel 时协程立即退出，
+        但本线程仍在跑，协程侧 finally 会让 ``job_done`` 提前置位。
+        """
+        self._active_crawlers.add(crawler)
+        self._job_begin()
+        try:
+            return work(crawler)
+        finally:
+            self._active_crawlers.discard(crawler)
+            self._job_end()
+
+    async def _run_job(self, crawler: Crawler, work) -> Any:
+        """在管线程池里跑一个完整 job 体（登记活动 crawler + 收尾信号）。"""
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(self._executor, func, *args)
+        return await loop.run_in_executor(
+            self._executor, self._job_thread, crawler, work
+        )
 
     # ── Database init (fast, synchronous) ────────────────────────
 
@@ -175,18 +214,18 @@ class NewsRadarDaemon:
 
     async def _crawl_job(self) -> dict:
         """Fetch news (with content) → save to PostgreSQL → retry failures."""
-        crawler = Crawler(self.config, pg_db=self.db)
+        crawler = Crawler(self.config, pg_db=self.db,
+                          stop_event=self._stop_event)
+        return await self._run_job(crawler, self._crawl_work)
 
+    def _crawl_work(self, crawler: Crawler) -> dict:
+        """``_crawl_job`` 的阻塞体，整段在 worker 线程里跑完再收尾。"""
         # 1. Normal fetch
-        result = await self._run_in_thread(
-            crawler.fetch_all, OutputStyle.POSTGRESQL, True, True
-        )
+        result = crawler.fetch_all(OutputStyle.POSTGRESQL, True, True)
         total = result.get("total", 0) if result else 0
 
         # 2. Retry previously failed tasks (separate from fetch_all)
-        retry_result = await self._run_in_thread(
-            crawler.retry_failed_tasks
-        )
+        retry_result = crawler.retry_failed_tasks()
 
         # Merge summaries
         parts = []
@@ -206,7 +245,14 @@ class NewsRadarDaemon:
     async def _mem_extract_job(self) -> dict:
         """Extract new long-term memories from recent role-agent messages."""
         from agent.memory_extract import extract_new_memories
-        n = await extract_new_memories(self.db, self.config["agent"]["models"])
+        self._job_begin()
+        try:
+            n = await extract_new_memories(
+                self.db, self.config["agent"]["models"],
+                stop_event=self._stop_event,
+            )
+        finally:
+            self._job_end()
         return {"success": True, "summary": f"记忆提炼完成，新增 {n} 条", "count": n}
 
     async def _sync_job(self) -> dict:
@@ -214,8 +260,12 @@ class NewsRadarDaemon:
         cloud_config = self.config["storage"]["cloud"]
         if not (cloud_config.get("bucket_name") and cloud_config.get("endpoint_url")):
             return {"success": True, "summary": "云端未配置 — 已跳过同步", "count": 0}
-        crawler = Crawler(self.config, pg_db=self.db)
-        result = await self._run_in_thread(crawler.sync_from_cloud)
+        crawler = Crawler(self.config, pg_db=self.db,
+                          stop_event=self._stop_event)
+        return await self._run_job(crawler, self._sync_work)
+
+    def _sync_work(self, crawler: Crawler) -> dict:
+        result = crawler.sync_from_cloud()
         total = result.get("upserted", 0) if result else 0
         return {
             "success": True,
@@ -291,7 +341,9 @@ class NewsRadarDaemon:
             "sync_lock": self._sync_lock,
         }
         s3_config = self.config.get("storage", {}).get("resource", {})
-        crawler = Crawler(self.config, pg_db=self.db)
+        # web refetch 共享该 crawler:同样注入停止信号,关闭时批次不再开始
+        crawler = Crawler(self.config, pg_db=self.db,
+                          stop_event=self._stop_event)
         app = create_app(self.db, s3_config, queues=queues, crawler=crawler,
                           agent_config=self.config,
                           tool_registry=agent_factory.registry,
@@ -369,6 +421,9 @@ class NewsRadarDaemon:
         if self._uvicorn_server is not None:
             self._uvicorn_server.should_exit = True
 
+        # 1b. 置位协作停止信号:worker 线程在安全边界退出,排队任务不再开始
+        self._stop_event.set()
+
         # 2. 关掉工厂的共享 MCP 连接:其 owner 任务是长驻的,
         # 不先关会让下面的 gather 等满超时。
         if self._agent_factory is not None:
@@ -394,14 +449,32 @@ class NewsRadarDaemon:
             stuck = [t.get_name() for t in all_tasks if not t.done()]
             print(f"[Daemon] Some async tasks did not stop in time: {stuck}")
 
-        # 4. Shut down the thread pool — cancel pending, don't wait for running
+        # 4. 停掉运行中的 crawler 的线程池/浏览器（不碰 DB — 归 daemon）
+        for crawler in list(self._active_crawlers):
+            try:
+                crawler.stop()
+            except Exception as e:
+                print(f"[Daemon] Crawler stop error (non-fatal): {e}")
+
+        # 5. 等本轮 job 收尾(persist 落完)再关 DB,超时告警继续。
+        # 轮询而非 to_thread(Event.wait)：后者超时后线程仍阻塞，
+        # asyncio.run 收尾时会 join 它，进程反而不退出。
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _DRAIN_TIMEOUT
+        while not self._job_done.is_set() and loop.time() < deadline:
+            await asyncio.sleep(0.05)
+        if not self._job_done.is_set():
+            print(f"[Daemon] Job still running after {_DRAIN_TIMEOUT}s "
+                  f"— closing DB anyway (persist may race).")
+
+        # 6. Shut down the thread pool — cancel pending, don't wait for running
         self._executor.shutdown(wait=False, cancel_futures=True)
         print("[Daemon] Thread pool stopped.")
 
-        # 5. Close MCP Server subprocess
+        # 7. Close MCP Server subprocess
         await self._stop_mcp_server()
 
-        # 6. Close database
+        # 8. Close database
         self.db.close()
         print("[Daemon] Shutdown complete.")
 
@@ -419,6 +492,11 @@ class NewsRadarDaemon:
             # 浏览器/SSE 长连接会让 uvicorn 无限期等下去,卡住整个关闭序列;
             # 3s 后强制断开,残留连接由下面的 _SHUTDOWN_TIMEOUT 兜底。
             timeout_graceful_shutdown=3,
+            # DB 生命周期归 daemon(见 _init_database / _shutdown),不靠 web
+            # lifespan。关闭时 _shutdown 会统一 cancel 所有任务,若 uvicorn 的
+            # lifespan 任务被取消,Starlette 会上报 lifespan.shutdown.failed,
+            # uvicorn 以 ERROR 打出一整段 CancelledError traceback。
+            lifespan="off",
         )
         server = uvicorn.Server(config)
         self._uvicorn_server = server

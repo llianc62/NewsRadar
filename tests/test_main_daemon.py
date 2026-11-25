@@ -5,6 +5,7 @@
 """
 import asyncio
 import inspect
+import threading
 from unittest.mock import MagicMock
 
 import pytest
@@ -131,6 +132,15 @@ async def test_watch_survives_restart_failure(monkeypatch, capsys):
     await asyncio.gather(task, return_exceptions=True)
 
 
+def test_uvicorn_lifespan_disabled():
+    """回归:daemon 关闭时统一 cancel 任务,若 uvicorn 的 lifespan 任务被
+    cancel,Starlette 会报 lifespan.shutdown.failed,uvicorn 打 ERROR traceback。
+    DB 生命周期归 daemon,web lifespan 不需要。"""
+    from main import NewsRadarDaemon
+    src = inspect.getsource(NewsRadarDaemon._serve_web)
+    assert 'lifespan="off"' in src, "uvicorn lifespan 必须关闭,否则关闭时报 CancelledError"
+
+
 def test_daemon_registers_memory_extract_timer():
     """回归: run() 必须注册 MemoryExtract Timer/Worker。
 
@@ -198,9 +208,8 @@ async def test_factory_start_failure_stops_mcp_child(monkeypatch):
     assert stopped == [True], "start 失败必须回收已拉起的 MCP 子进程,不留孤儿"
 
 
-@pytest.mark.asyncio
-async def test_shutdown_closes_agent_factory(monkeypatch):
-    """关闭时必须先关工厂的共享 MCP 连接,否则 owner 任务拖满 shutdown 超时。"""
+def _bare_daemon():
+    """object.__new__ 构造的 daemon:只填充 _shutdown 依赖的属性。"""
     from main import NewsRadarDaemon
 
     daemon = object.__new__(NewsRadarDaemon)
@@ -208,7 +217,21 @@ async def test_shutdown_closes_agent_factory(monkeypatch):
     daemon._bg_tasks = []
     daemon._mcp_server_proc = None
     daemon._executor = MagicMock()
+    daemon._agent_factory = None
     daemon.db = MagicMock()
+    daemon._stop_event = threading.Event()
+    daemon._job_done = threading.Event()
+    daemon._job_done.set()          # 空闲 → 关闭时不等待
+    daemon._jobs_lock = threading.Lock()
+    daemon._jobs_running = 0
+    daemon._active_crawlers = set()
+    return daemon
+
+
+@pytest.mark.asyncio
+async def test_shutdown_closes_agent_factory(monkeypatch):
+    """关闭时必须先关工厂的共享 MCP 连接,否则 owner 任务拖满 shutdown 超时。"""
+    daemon = _bare_daemon()
     closed = []
 
     class _FakeFactory:
@@ -225,3 +248,87 @@ async def test_shutdown_closes_agent_factory(monkeypatch):
     await daemon._shutdown()
 
     assert closed == [True], "shutdown 必须先 close() 工厂共享 MCP 连接"
+
+
+@pytest.mark.asyncio
+async def test_shutdown_order_stop_signal_then_crawler_then_db(monkeypatch):
+    """关闭顺序:stop_event.set → crawler.stop → db.close（且 crawler.stop 前已置位）。"""
+    daemon = _bare_daemon()
+    order = []
+
+    class _FakeCrawler:
+        def stop(self):
+            assert daemon._stop_event.is_set(), "crawler.stop 前必须已置位停止信号"
+            order.append("crawler.stop")
+
+    daemon._active_crawlers = {_FakeCrawler()}
+    daemon._executor = MagicMock()
+    daemon._executor.shutdown.side_effect = lambda **kw: order.append("executor.shutdown")
+
+    class _FakeDB:
+        def close(self):
+            order.append("db.close")
+
+    daemon.db = _FakeDB()
+
+    async def fake_stop_mcp():
+        order.append("mcp.stop")
+
+    monkeypatch.setattr(daemon, "_stop_mcp_server", fake_stop_mcp)
+
+    await daemon._shutdown()
+
+    assert daemon._stop_event.is_set()
+    assert order == ["crawler.stop", "executor.shutdown", "mcp.stop", "db.close"]
+
+
+@pytest.mark.asyncio
+async def test_shutdown_waits_for_running_job_before_db_close(monkeypatch):
+    """job 在跑 → 关闭先等它收尾(persist 落完)再关 DB。"""
+    daemon = _bare_daemon()
+    daemon._job_done.clear()          # 有 job 在跑
+    order = []
+
+    def finish():
+        order.append("job_done")
+        daemon._job_done.set()
+
+    threading.Timer(0.15, finish).start()
+
+    class _DB:
+        def close(self):
+            order.append("db.close")
+
+    daemon.db = _DB()
+
+    async def fake_stop():
+        pass
+
+    monkeypatch.setattr(daemon, "_stop_mcp_server", fake_stop)
+
+    await daemon._shutdown()
+
+    assert order == ["job_done", "db.close"]
+
+
+@pytest.mark.asyncio
+async def test_shutdown_drain_is_bounded(monkeypatch, capsys):
+    """job 永不收尾 → 等满 _DRAIN_TIMEOUT 后告警继续，不能无限阻塞。"""
+    import main
+    import time
+
+    monkeypatch.setattr(main, "_DRAIN_TIMEOUT", 0.2)
+    daemon = _bare_daemon()
+    daemon._job_done.clear()
+
+    async def fake_stop():
+        pass
+
+    monkeypatch.setattr(daemon, "_stop_mcp_server", fake_stop)
+
+    started = time.monotonic()
+    await daemon._shutdown()
+    elapsed = time.monotonic() - started
+
+    assert elapsed < 2, "drain 必须有上界"
+    assert "Job still running" in capsys.readouterr().out

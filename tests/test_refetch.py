@@ -159,3 +159,24 @@ class TestNotificationsEndpoint:
         client.post("/api/notifications/1/read")
         resp = client.get("/api/notifications/unread-count")
         assert resp.json()["count"] == 0
+
+
+class TestRefetchInterrupted:
+    """抓取失败/被关闭信号打断时，不得把空正文写回库。"""
+
+    def test_empty_content_keeps_original_article(self):
+        from web.news import _run_refetch
+
+        db = MagicMock()
+        db.get_news_by_id.return_value = {
+            "id": 1, "title": "t", "url": "https://x.com/1",
+            "source_name": "s", "content": "原正文",
+        }
+        crawler = MagicMock()          # enrich_content 不写 content
+        notif = {}
+        ns = MagicMock()
+
+        _run_refetch(1, crawler, notif, db, ns)
+
+        db.update_article_full.assert_not_called()
+        assert notif["status"] == "failed"

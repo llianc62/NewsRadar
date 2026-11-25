@@ -47,7 +47,9 @@ def _parse_ts(value):
     return value if isinstance(value, datetime) else datetime.fromisoformat(value)
 
 
-async def extract_new_memories(db, models_config: dict, llm_chat=None) -> int:
+async def extract_new_memories(
+    db, models_config: dict, llm_chat=None, stop_event=None,
+) -> int:
     """扫描各角色的新消息,提炼为 ``agent_memories`` fact。返回写入行数。
 
     Args:
@@ -56,6 +58,8 @@ async def extract_new_memories(db, models_config: dict, llm_chat=None) -> int:
         models_config: ``config["agent"]["models"]``,``llm_chat`` 为 None 时用于构建 ModelHub。
         llm_chat: ``async (messages: list[dict]) -> str`` 测试注入口;
             None 时内部用 ModelHub default。
+        stop_event: daemon 关闭信号(``threading.Event``);置位后不再开始
+            下一个 agent。已完成的 agent 按水位落库,下次续跑。
     """
     agent_ids = await asyncio.to_thread(db.get_distinct_agent_ids)
     if not agent_ids:
@@ -66,6 +70,9 @@ async def extract_new_memories(db, models_config: dict, llm_chat=None) -> int:
 
     total = 0
     for agent_id in agent_ids:
+        if stop_event is not None and stop_event.is_set():
+            logger.info("memory extract stopped by shutdown signal")
+            break
         try:
             # shortcut: 空提炼不推进水位，无新 fact 的会话每轮重发 LLM，
             # 升级=引入独立 extract 水位/时间戳表
