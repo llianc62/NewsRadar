@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 from abc import ABC, abstractmethod
 from typing import Any
@@ -12,8 +13,90 @@ import psycopg2.extras
 
 from .data import Context, MemoryBlock, Message
 
+logger = logging.getLogger("agent.memory")
+
+# 全局用户画像的 memory_id（所有角色共享；角色记忆用角色定义 id）
+USER_MEMORY_ID = "__user__"
+
 # CJK 字符检测（与 storage/postgres.py 保持一致）
 _CJK_RE = re.compile(r"[一-鿿㐀-䶿豈-﫿]")
+
+
+# ── 加载侧共享 helper（ShortTerm / LongTerm 复用） ─────────────
+
+
+def _user_profile_block(db, k: int = 3) -> MemoryBlock | None:
+    """全局用户画像块（最近 ``k`` 条，旧→新）；无记忆或查询失败返回 None。"""
+    if db is None:
+        return None
+    try:
+        mems = db.get_recent_memories(USER_MEMORY_ID, k)
+    except Exception as e:
+        logger.warning("user profile load failed: %s", e)
+        return None
+    if not mems:
+        return None
+    lines = [f"- {m['content']}" for m in reversed(mems)]  # DB 新→旧
+    return MemoryBlock(title="用户画像", content="\n".join(lines),
+                       source="memory", order=8)
+
+
+def _keyword_query(user_input: str) -> str:
+    """词面检索关键词：中文走 jieba TF-IDF，英文交给 PG FTS。"""
+    cleaned = re.sub(r'[^\w\s一-鿿]', ' ', user_input)
+    stripped = cleaned.strip()
+    if not stripped:
+        return ""
+    if _CJK_RE.search(cleaned):
+        keywords = jieba.analyse.tfidf(cleaned, topK=10, withWeight=False)
+        return ' '.join(keywords) if keywords else stripped
+    return stripped
+
+
+async def _semantic_recall(mem_storage, embedding, user_input: str,
+                           top_k: int = 5) -> list[dict]:
+    """语义检索优先；embedding 不可用/失败/空结果 → 词面检索兜底。"""
+    if mem_storage is None:
+        return []
+    if embedding is not None and user_input:
+        try:
+            vectors = await asyncio.to_thread(embedding.embed, [user_input])
+            if vectors:
+                mems = await mem_storage.semantic_search(vectors[0], top_k=top_k)
+                if mems:
+                    return mems
+        except Exception as e:
+            logger.warning("semantic memory recall failed, falling back: %s", e)
+    query = _keyword_query(user_input)
+    if not query:
+        return []
+    try:
+        return await mem_storage.search(query, top_k=top_k, session_id="")
+    except Exception as e:
+        logger.warning("lexical memory recall failed: %s", e)
+        return []
+
+
+def _format_memories(memories: list[dict]) -> str:
+    """将记忆列表格式化为 bullet 文本（标题由 prompt builder 统一添加）。"""
+    return "\n".join(
+        f"- [{m.get('memory_type', 'note')}] {m['content']}" for m in memories
+    )
+
+
+def _apply_related_block(ctx, mems: list[dict]) -> None:
+    """「相关记忆」块：同题就地替换；本轮为空则撤掉上轮遗留块。"""
+    title = "相关记忆"
+    if not mems:
+        ctx.memories = [b for b in ctx.memories if b.title != title]
+        return
+    block = MemoryBlock(title=title, source="memory",
+                        content=_format_memories(mems), order=10)
+    for i, b in enumerate(ctx.memories):
+        if b.title == title:
+            ctx.memories[i] = block
+            return
+    ctx.memories.append(block)
 
 
 # ── Module 层 ──────────────────────────────────────────────────
@@ -52,12 +135,15 @@ class ShortTermMemory(Memory):
     任意并存不重复 INSERT;单条失败时水位停在失败处,重试只补剩余。
     """
 
-    def __init__(self, db, window_size: int = 20, agent_id: str = "0"):
+    def __init__(self, db, window_size: int = 20, agent_id: str = "0",
+                 mem_storage=None, embedding=None):
         if window_size < 1:
             raise ValueError("window_size must be >= 1")
         self._db = db
         self._window_size = window_size
         self._agent_id = agent_id
+        self._mem_storage = mem_storage  # 默认助手:绑 USER_MEMORY_ID 的存储
+        self._embedding = embedding      # 语义检索查询侧 embedding（可选）
         self._saved_up_to = 0
 
     @staticmethod
@@ -80,6 +166,10 @@ class ShortTermMemory(Memory):
 
     async def load(self, ctx):
         self._saved_up_to = 0  # 入口复位:ctx 即将整体重建,旧水位作废
+        # 全局用户画像（默认助手也读；无角色记忆/回顾块）
+        block = await asyncio.to_thread(_user_profile_block, self._db)
+        if block is not None:
+            ctx.memories.append(block)
         if not ctx.session_id or not self._db:
             return
         sid = self._parse_session_id(ctx.session_id)
@@ -92,6 +182,15 @@ class ShortTermMemory(Memory):
             Message(role=m["role"], content=m["content"]) for m in msgs
         ]
         self._saved_up_to = len(ctx.messages)  # 已加载 = 已在库,建立基线
+
+    async def load_turn(self, ctx) -> None:
+        """每轮补充「相关记忆」（范围仅全局画像，词面兜底）。"""
+        if not ctx.user_input or self._mem_storage is None:
+            return
+        mems = await _semantic_recall(
+            self._mem_storage, self._embedding, ctx.user_input
+        )
+        _apply_related_block(ctx, mems)
 
     async def save(self, ctx) -> int:
         """增量落库:持久化 ``messages[_saved_up_to:]`` 中的新 assistant 回复。
@@ -166,6 +265,12 @@ class PgMemoryStorage(MemoryStorage):
         self._db = db
         self._memory_id = memory_id
 
+    def _memory_scope(self) -> list[str]:
+        """检索范围：全局画像 ∪ 当前角色（默认助手仅全局画像）。"""
+        if self._memory_id == USER_MEMORY_ID:
+            return [USER_MEMORY_ID]
+        return [USER_MEMORY_ID, self._memory_id]
+
     async def search(self, query: str, top_k: int = 5, session_id: str = "") -> list[dict]:
         """使用 PostgreSQL 全文搜索检索相关记忆。
 
@@ -175,6 +280,13 @@ class PgMemoryStorage(MemoryStorage):
             session_id: 可选，指定后仅搜索该会话内的记忆。
         """
         return await asyncio.to_thread(self._search_sync, query, top_k, session_id)
+
+    async def semantic_search(self, query_embedding: list[float],
+                              top_k: int = 5) -> list[dict]:
+        """pgvector 余弦近邻检索（NULL embedding 行不参与）。"""
+        return await asyncio.to_thread(
+            self._db.search_memories_semantic,
+            query_embedding, self._memory_scope(), top_k=top_k)
 
     async def save(self, session_id: str, content: str,
                    memory_type: str = "summary", created_at=None,
@@ -203,13 +315,13 @@ class PgMemoryStorage(MemoryStorage):
                         """
                         SELECT id, session_id, memory_type, content, created_at
                         FROM agent_memories
-                        WHERE memory_id = %s
+                        WHERE memory_id = ANY(%s)
                           AND content ILIKE ANY(%s)
                           AND (%s = '' OR session_id = %s)
                         ORDER BY created_at DESC
                         LIMIT %s
                         """,
-                        (self._memory_id, patterns, session_id, session_id, top_k),
+                        (self._memory_scope(), patterns, session_id, session_id, top_k),
                     )
                 else:
                     # ASCII 搜索：拆成 OR 连接，PG 的 english 配置处理停用词
@@ -221,13 +333,13 @@ class PgMemoryStorage(MemoryStorage):
                         """
                         SELECT id, session_id, memory_type, content, created_at
                         FROM agent_memories
-                        WHERE memory_id = %s
+                        WHERE memory_id = ANY(%s)
                           AND to_tsvector('english', content) @@ to_tsquery('english', %s)
                           AND (%s = '' OR session_id = %s)
                         ORDER BY ts_rank(to_tsvector('english', content), to_tsquery('english', %s)) DESC
                         LIMIT %s
                         """,
-                        (self._memory_id, tsq_parts, session_id, session_id, tsq_parts, top_k),
+                        (self._memory_scope(), tsq_parts, session_id, session_id, tsq_parts, top_k),
                     )
                 return [dict(r) for r in cur.fetchall()]
 
@@ -305,9 +417,10 @@ class LongTermMemory(ShortTermMemory):
     """
 
     def __init__(self, db, mem_storage, memory_id: str, window_size: int = 20,
-                 agent_id: str = "0", recall_max_chars: int = 6000):
-        super().__init__(db, window_size, agent_id)
-        self._mem_storage = mem_storage
+                 agent_id: str = "0", recall_max_chars: int = 6000,
+                 embedding=None):
+        super().__init__(db, window_size, agent_id,
+                         mem_storage=mem_storage, embedding=embedding)
         self._memory_id = memory_id
         self._recall_max_chars = recall_max_chars
 
@@ -317,13 +430,11 @@ class LongTermMemory(ShortTermMemory):
         if sid is None:
             return
 
-        # 1) 上一会话回顾
-        top1_session_id = None
+        # 1) 上一会话回顾（用户画像块由 ShortTermMemory.load 注入 order=8）
         rows = await asyncio.to_thread(
             self._db.get_latest_agent_messages, self._agent_id, sid
         )
         if rows:
-            top1_session_id = rows[0]["session_id"]
             text = "\n".join(
                 f"用户: {r['content']}" if r["role"] == "user"
                 else f"助手: {r['content']}"
@@ -335,70 +446,17 @@ class LongTermMemory(ShortTermMemory):
                 title="上一会话回顾", content=text, source="memory", order=7,
             ))
 
-        # 2) 历史记忆（排除 top-1 会话,其内容已在回顾块）
-        exclude = str(top1_session_id) if top1_session_id is not None else None
-        mems = await asyncio.to_thread(
-            self._db.get_recent_memories, self._memory_id, 5, exclude
-        )
-        if mems:
-            lines = [
-                f"- [{m.get('memory_type', 'note')}] {m['content']}"
-                for m in reversed(mems)  # DB 新->旧,反转为旧->新便于阅读
-            ]
-            ctx.memories.append(MemoryBlock(
-                title="历史记忆", content="\n".join(lines), source="memory", order=8,
-            ))
-
     async def load_turn(self, ctx) -> None:
-        """每轮相关记忆检索（去掉 session 过滤,跨会话 facts 才可达）。
+        """每轮相关记忆检索（全局画像 + 当前角色，语义优先/词面兜底）。
 
         同题块就地替换:同步对话不重复累积;前几轮的检索结果被本轮覆盖。
         """
-        if not ctx.user_input:
+        if not ctx.user_input or self._mem_storage is None:
             return
-        query = self._build_search_query(ctx.user_input)
-        if not query:
-            return
-        mems = await self._mem_storage.search(query, top_k=5, session_id="")
-        if not mems:
-            # 本轮无检索结果:撤掉上轮遗留的「相关记忆」块,避免答非所问时仍注入
-            ctx.memories = [b for b in ctx.memories if b.title != "相关记忆"]
-            return
-        block = MemoryBlock(
-            title="相关记忆", source="memory",
-            content=self._format_memories(mems), order=10,
+        mems = await _semantic_recall(
+            self._mem_storage, self._embedding, ctx.user_input
         )
-        for i, b in enumerate(ctx.memories):
-            if b.title == "相关记忆":
-                ctx.memories[i] = block
-                return
-        ctx.memories.append(block)
+        _apply_related_block(ctx, mems)
 
     async def save(self, ctx) -> int:
         return await super().save(ctx)
-
-    def _build_search_query(self, user_input: str) -> str:
-        """提取检索关键词。
-
-        中文：用 jieba TF-IDF 提取关键词，自动压低通用词权重（的、是等）。
-        英文：跳过 jieba（其 IDF 模型没有英文词权重），由 PG FTS 处理停用词 + stemming。
-        """
-        cleaned = re.sub(r'[^\w\s一-鿿]', ' ', user_input)
-        stripped = cleaned.strip()
-        if not stripped:
-            return ""
-
-        if _CJK_RE.search(cleaned):
-            # 中文 -> jieba TF-IDF 提取关键词
-            keywords = jieba.analyse.tfidf(cleaned, topK=10, withWeight=False)
-            return ' '.join(keywords) if keywords else stripped
-        else:
-            # 英文 -> 跳过 jieba，PG FTS 自己处理
-            return stripped
-
-    @staticmethod
-    def _format_memories(memories: list[dict]) -> str:
-        """将记忆列表格式化为 bullet 文本(标题由 prompt builder 统一添加)。"""
-        return "\n".join(
-            f"- [{m.get('memory_type', 'note')}] {m['content']}" for m in memories
-        )

@@ -8,6 +8,7 @@ import pytest
 
 from agent.data import Context, Message
 from agent.memory import (
+    USER_MEMORY_ID,
     LongTermMemory,
     Memory,
     NullMemory,
@@ -35,8 +36,24 @@ def mock_mem_storage():
     """Mock MemoryStorage with async search/save."""
     storage = MagicMock()
     storage.search = AsyncMock(return_value=[])
+    storage.semantic_search = AsyncMock(return_value=[])
     storage.save = AsyncMock(return_value=None)
     return storage
+
+
+class FakeEmbedding:
+    """同步 embed 的可控 fake（真实 EmbeddingClient.embed 也是同步实现）。"""
+
+    def __init__(self, vectors=None, error=None):
+        self._vectors = vectors if vectors is not None else [[0.1, 0.2]]
+        self._error = error
+        self.calls: list[list[str]] = []
+
+    def embed(self, texts):
+        self.calls.append(list(texts))
+        if self._error is not None:
+            raise self._error
+        return self._vectors
 
 
 # ── Tests ─────────────────────────────────────────────────────
@@ -379,30 +396,30 @@ async def test_long_load_recall_zero_limit_keeps_full_text(mock_db, mock_mem_sto
 
 
 @pytest.mark.asyncio
-async def test_long_load_injects_history_memories_excluding_top1(mock_db, mock_mem_storage):
-    """历史记忆块(order=8)排除 top-1 会话,按旧到新渲染。"""
+async def test_long_load_injects_user_profile_block(mock_db, mock_mem_storage):
+    """全局用户画像块(order=8):最近 3 条,旧→新;角色历史 top5 块已移除。"""
     mock_db.get_agent_messages.return_value = []
-    mock_db.get_latest_agent_messages.return_value = [
-        {"session_id": 7, "role": "user", "content": "q"},
-    ]
     mock_db.get_recent_memories.return_value = [
-        {"memory_type": "fact", "content": "fact newer"},
-        {"memory_type": "fact", "content": "fact older"},
+        {"memory_type": "fact", "content": "画像 newer"},
+        {"memory_type": "fact", "content": "画像 older"},
     ]
     m = LongTermMemory(mock_db, mock_mem_storage, memory_id="m1", agent_id="a")
     ctx = Context(session_id="1", user_input="")
     await m.load(ctx)
 
-    mock_db.get_recent_memories.assert_called_once_with("m1", 5, "7")
-    block = next(b for b in ctx.memories if b.title == "历史记忆")
+    mock_db.get_recent_memories.assert_called_once_with(USER_MEMORY_ID, 3)
+    titles = [b.title for b in ctx.memories]
+    assert titles.count("用户画像") == 1
+    block = next(b for b in ctx.memories if b.title == "用户画像")
     assert block.order == 8
-    assert "- [fact] fact newer" in block.content
-    assert block.content.index("fact older") < block.content.index("fact newer")
+    assert block.source == "memory"
+    assert block.content.index("画像 older") < block.content.index("画像 newer")
+    assert "历史记忆" not in titles
 
 
 @pytest.mark.asyncio
 async def test_long_load_no_prior_session_no_blocks(mock_db, mock_mem_storage):
-    """无上一会话:回顾/历史块都不追加,exclude_session_id 传 None。"""
+    """无上一会话且无画像:回顾/画像块都不追加。"""
     mock_db.get_agent_messages.return_value = []
     m = LongTermMemory(mock_db, mock_mem_storage, memory_id="m1")
     ctx = Context(session_id="1", user_input="")
@@ -410,8 +427,8 @@ async def test_long_load_no_prior_session_no_blocks(mock_db, mock_mem_storage):
 
     titles = {b.title for b in ctx.memories}
     assert "上一会话回顾" not in titles
-    assert "历史记忆" not in titles
-    mock_db.get_recent_memories.assert_called_once_with("m1", 5, None)
+    assert "用户画像" not in titles
+    mock_db.get_recent_memories.assert_called_once_with(USER_MEMORY_ID, 3)
 
 
 @pytest.mark.asyncio
@@ -447,8 +464,113 @@ async def test_long_memory_id_isolation():
 
     await store.search("x")
     _, params = capture_sql(cur)
-    assert params[0] == "m1"
+    # 词面检索同时覆盖全局画像与角色记忆
+    assert params[0] == [USER_MEMORY_ID, "m1"]
 
     await store.save(session_id="1", content="f")
     _, params = capture_sql(cur)
     assert params[1] == "m1"
+
+
+@pytest.mark.asyncio
+async def test_pg_storage_semantic_search_scopes_user_and_role():
+    """语义检索范围 = 全局画像 ∪ 当前角色。"""
+    db, _ = _mock_pg_db()
+    db.search_memories_semantic = MagicMock(return_value=[])
+    store = PgMemoryStorage(db, memory_id="m1")
+
+    await store.semantic_search([0.1, 0.2], top_k=3)
+
+    db.search_memories_semantic.assert_called_once_with(
+        [0.1, 0.2], [USER_MEMORY_ID, "m1"], top_k=3)
+
+
+# ── Semantic recall + user profile ────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_long_load_turn_prefers_semantic_search(mock_db, mock_mem_storage):
+    """有 embedding 时走向量检索,不再走词面检索。"""
+    emb = FakeEmbedding([[0.1, 0.2]])
+    mock_mem_storage.semantic_search.return_value = [
+        {"memory_type": "fact", "content": "semantic hit"}]
+    m = LongTermMemory(mock_db, mock_mem_storage, memory_id="m1", embedding=emb)
+    ctx = Context(session_id="1", user_input="我喜欢什么投资")
+    await m.load_turn(ctx)
+
+    assert emb.calls == [["我喜欢什么投资"]]
+    mock_mem_storage.semantic_search.assert_awaited_once_with([0.1, 0.2], top_k=5)
+    mock_mem_storage.search.assert_not_called()
+    block = next(b for b in ctx.memories if b.title == "相关记忆")
+    assert "semantic hit" in block.content
+
+
+@pytest.mark.asyncio
+async def test_long_load_turn_falls_back_when_embedding_fails(mock_db, mock_mem_storage):
+    """embedding 服务不可用 → 词面检索兜底。"""
+    emb = FakeEmbedding(error=RuntimeError("ollama down"))
+    mock_mem_storage.search.return_value = [
+        {"memory_type": "fact", "content": "lexical hit"}]
+    m = LongTermMemory(mock_db, mock_mem_storage, memory_id="m1", embedding=emb)
+    ctx = Context(session_id="1", user_input="hi")
+    await m.load_turn(ctx)
+
+    mock_mem_storage.semantic_search.assert_not_called()
+    mock_mem_storage.search.assert_awaited_once()
+    assert "lexical hit" in ctx.memories[0].content
+
+
+@pytest.mark.asyncio
+async def test_long_load_turn_falls_back_when_semantic_empty(mock_db, mock_mem_storage):
+    """向量检索空结果（如回填未完成）→ 词面兜底。"""
+    emb = FakeEmbedding()
+    mock_mem_storage.semantic_search.return_value = []
+    mock_mem_storage.search.return_value = [
+        {"memory_type": "fact", "content": "lexical"}]
+    m = LongTermMemory(mock_db, mock_mem_storage, memory_id="m1", embedding=emb)
+    ctx = Context(session_id="1", user_input="hi")
+    await m.load_turn(ctx)
+
+    mock_mem_storage.semantic_search.assert_awaited_once()
+    assert "lexical" in ctx.memories[0].content
+
+
+@pytest.mark.asyncio
+async def test_short_load_injects_user_profile(mock_db):
+    """默认助手也读全局画像(order=8),但不加回顾/角色记忆。"""
+    mock_db.get_agent_messages.return_value = []
+    mock_db.get_recent_memories.return_value = [
+        {"memory_type": "fact", "content": "用户偏好价投"}]
+    m = ShortTermMemory(mock_db)
+    ctx = Context(session_id="1")
+    await m.load(ctx)
+
+    block = next(b for b in ctx.memories if b.title == "用户画像")
+    assert block.order == 8
+    assert "用户偏好价投" in block.content
+    mock_db.get_recent_memories.assert_called_once_with(USER_MEMORY_ID, 3)
+    mock_db.get_latest_agent_messages.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_short_load_turn_without_mem_storage_noop():
+    """未注入记忆存储时 load_turn 不抛、不注入。"""
+    m = ShortTermMemory(db=None)
+    ctx = Context(session_id="1", user_input="hi")
+    await m.load_turn(ctx)
+    assert ctx.memories == []
+
+
+@pytest.mark.asyncio
+async def test_short_load_turn_semantic_recall(mock_db, mock_mem_storage):
+    """默认助手参与语义相关记忆检索。"""
+    emb = FakeEmbedding([[0.3, 0.4]])
+    mock_mem_storage.semantic_search.return_value = [
+        {"memory_type": "fact", "content": "画像命中"}]
+    m = ShortTermMemory(mock_db, mem_storage=mock_mem_storage, embedding=emb)
+    ctx = Context(session_id="1", user_input="hi")
+    await m.load_turn(ctx)
+
+    block = next(b for b in ctx.memories if b.title == "相关记忆")
+    assert "画像命中" in block.content
+    mock_mem_storage.semantic_search.assert_awaited_once_with([0.3, 0.4], top_k=5)

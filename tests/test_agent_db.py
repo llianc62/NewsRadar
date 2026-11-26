@@ -200,33 +200,132 @@ class TestMemoryLayering:
         assert "session_id = %s AND agent_id = %s" in sql
         assert params == (7, "agent-1")
 
-    def test_recent_memories_filters_and_excludes(self, pg_agent):
+    def test_recent_memories_filters_and_orders(self, pg_agent):
         mock_cursor = pg_agent._pool.getconn.return_value.cursor.return_value.__enter__.return_value
-        pg_agent.get_recent_memories("agent-1", limit=5, exclude_session_id="9")
+        pg_agent.get_recent_memories("__user__", limit=3)
         sql, params = capture_sql(mock_cursor)
         assert "memory_id = %s" in sql
-        assert "session_id != %s" in sql
         assert "ORDER BY created_at DESC" in sql
         assert "LIMIT %s" in sql
+        assert params == ("__user__", 3)
 
-    def test_memory_watermark_max_created_at(self, pg_agent):
-        mock_cursor = pg_agent._pool.getconn.return_value.cursor.return_value.__enter__.return_value
-        pg_agent.get_memory_watermark("agent-1")
-        sql, params = capture_sql(mock_cursor)
-        assert "MAX(created_at)" in sql
-        assert "memory_id = %s" in sql
+    def test_recent_memories_rejects_removed_exclude_param(self, pg_agent):
+        """「历史记忆 top5」块删除后 exclude_session_id 已无调用方,参数已移除。"""
+        with pytest.raises(TypeError):
+            pg_agent.get_recent_memories("agent-1", limit=5,
+                                         exclude_session_id="9")
 
-    def test_messages_since_filters_agent_and_time(self, pg_agent):
-        mock_cursor = pg_agent._pool.getconn.return_value.cursor.return_value.__enter__.return_value
-        pg_agent.get_messages_since("agent-1", since="2026-11-24T00:00:00")
-        sql, params = capture_sql(mock_cursor)
-        assert "agent_id = %s" in sql
-        assert "created_at > %s" in sql
-        assert "ORDER BY created_at ASC" in sql
+class TestMemoryExtractionCursor:
+    """按 session 的提炼游标查询（替代旧的 agent 级时间水位）。"""
 
-    def test_distinct_agent_ids_excludes_default(self, pg_agent):
+    def test_sessions_with_new_messages_compares_cursor(self, pg_agent):
         mock_cursor = pg_agent._pool.getconn.return_value.cursor.return_value.__enter__.return_value
-        pg_agent.get_distinct_agent_ids()
+        mock_cursor.fetchall.return_value = [(1, 10, 4), (2, 20, 20)]
+        rows = pg_agent.get_sessions_with_new_messages()
         sql, _ = capture_sql(mock_cursor)
-        assert "DISTINCT agent_id" in sql
-        assert "agent_id != '0'" in sql
+        assert "MAX(id)" in sql
+        assert "LEFT JOIN memory_extract_cursor" in sql
+        assert "COALESCE(c.last_message_id, 0) <" in sql
+        assert rows == [
+            {"session_id": 1, "max_id": 10, "last_message_id": 4},
+            {"session_id": 2, "max_id": 20, "last_message_id": 20},
+        ]
+
+    def test_session_messages_since_filters_by_id_not_agent(self, pg_agent):
+        mock_cursor = pg_agent._pool.getconn.return_value.cursor.return_value.__enter__.return_value
+        pg_agent.get_session_messages_since(7, 100, limit=200)
+        sql, params = capture_sql(mock_cursor)
+        # 关键:WHERE 不过滤 agent_id,混会话的全部轮次都进提炼上下文
+        assert "agent_id = %s" not in sql
+        assert "session_id = %s" in sql
+        assert "id > %s" in sql
+        assert "ORDER BY id ASC" in sql
+        assert "LIMIT %s" in sql
+        assert params == (7, 100, 200)
+
+    def test_commit_writes_facts_and_advances_cursor(self, pg_agent, monkeypatch):
+        import psycopg2.extras
+        from storage.postgres import _vec_to_str
+
+        captured = {}
+        def fake_execute_values(cur, sql, values, template=None):
+            captured["sql"] = sql
+            captured["values"] = list(values)
+            captured["template"] = template
+        monkeypatch.setattr(psycopg2.extras, "execute_values", fake_execute_values)
+
+        mock_cursor = pg_agent._pool.getconn.return_value.cursor.return_value.__enter__.return_value
+        records = [{
+            "session_id": "7", "memory_id": "__user__", "memory_type": "fact",
+            "content": "用户偏好价值投资", "created_at": None,
+            "embedding": [0.1, 0.2],
+        }]
+        pg_agent.commit_memory_extraction(7, 100, records)
+
+        assert "INSERT INTO agent_memories" in captured["sql"]
+        assert "ON CONFLICT (memory_id, content) DO NOTHING" in captured["sql"]
+        assert _vec_to_str([0.1, 0.2]) in captured["values"][0]
+
+        sql, params = capture_sql(mock_cursor)  # 最后一次 execute = 游标 upsert
+        assert "INSERT INTO memory_extract_cursor" in sql
+        assert "GREATEST(" in sql
+        assert "memory_extract_cursor.last_message_id" in sql
+        assert "EXCLUDED.last_message_id" in sql
+        assert params == (7, 100)
+
+    def test_commit_zero_facts_still_advances_cursor(self, pg_agent, monkeypatch):
+        import psycopg2.extras
+        calls = []
+        monkeypatch.setattr(
+            psycopg2.extras, "execute_values",
+            lambda *a, **k: calls.append(a),
+        )
+        mock_cursor = pg_agent._pool.getconn.return_value.cursor.return_value.__enter__.return_value
+        pg_agent.commit_memory_extraction(7, 100, [])
+        assert calls == []  # 无 fact 不写记忆表
+        sql, params = capture_sql(mock_cursor)
+        assert "INSERT INTO memory_extract_cursor" in sql
+        assert params == (7, 100)  # 但游标照推
+
+    def test_commit_null_embedding(self, pg_agent, monkeypatch):
+        import psycopg2.extras
+        captured = {}
+        monkeypatch.setattr(
+            psycopg2.extras, "execute_values",
+            lambda cur, sql, values, template=None: captured.setdefault("values", list(values)),
+        )
+        records = [{
+            "session_id": "7", "memory_id": "a1", "memory_type": "fact",
+            "content": "事实", "created_at": None, "embedding": None,
+        }]
+        pg_agent.commit_memory_extraction(7, 100, records)
+        assert captured["values"][0][-1] is None
+
+
+class TestSemanticMemorySearch:
+    def test_semantic_search_filters_null_and_orders_by_distance(self, pg_agent):
+        from storage.postgres import _vec_to_str
+        mock_cursor = pg_agent._pool.getconn.return_value.cursor.return_value.__enter__.return_value
+        pg_agent.search_memories_semantic([0.1, 0.2], ["__user__", "a1"], top_k=5)
+        sql, params = capture_sql(mock_cursor)
+        assert "memory_id = ANY(%s)" in sql
+        assert "embedding IS NOT NULL" in sql
+        assert "ORDER BY embedding <=>" in sql
+        q = _vec_to_str([0.1, 0.2])
+        assert params == (["__user__", "a1"], q, 5)
+
+    def test_get_memories_without_embedding(self, pg_agent):
+        pg_agent.get_memories_without_embedding(limit=50)
+        mock_cursor = pg_agent._pool.getconn.return_value.cursor.return_value.__enter__.return_value
+        sql, params = capture_sql(mock_cursor)
+        assert "embedding IS NULL" in sql
+        assert "LIMIT %s" in sql
+        assert params == (50,)
+
+    def test_update_memory_embeddings_writes_vector_literal(self, pg_agent):
+        from storage.postgres import _vec_to_str
+        mock_cursor = pg_agent._pool.getconn.return_value.cursor.return_value.__enter__.return_value
+        pg_agent.update_memory_embeddings([("11111111-1111-1111-1111-111111111111", [0.1, 0.2])])
+        sql, params = capture_sql(mock_cursor)
+        assert "UPDATE agent_memories SET embedding = %s::vector WHERE id = %s" in sql
+        assert params == (_vec_to_str([0.1, 0.2]), "11111111-1111-1111-1111-111111111111")

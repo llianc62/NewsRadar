@@ -32,9 +32,11 @@ def _contains_cjk(text: str) -> bool:
     return bool(_CJK_RE.search(text))
 
 
-# 知识库 embedding 维度（pgvector vector 列长度，建表时固化）。
+# 知识库/记忆 embedding 维度（pgvector vector 列长度，建表时固化）。
 # 从 env KNOWLEDGE_EMBEDDING_DIM 读（与 config 同源），默认对齐
 # OpenAI text-embedding-3-small（1536）。切换维度需 DROP 重建表。
+# 注意：在 import 时读取——所有入口须先 import config（load_dotenv）再
+# import 本模块，否则 .env 里的维度不会生效。
 KNOWLEDGE_EMBEDDING_DIM = int(os.environ.get("KNOWLEDGE_EMBEDDING_DIM", "1536"))
 
 
@@ -403,6 +405,71 @@ class PostgreSQL:
                     conn.commit()
                     print("[DB] Migration complete: agent_memories.memory_id renamed.")
 
+                # Migration 011: agent_memories 语义检索 + session 提炼游标。
+                # embedding 维度取自 KNOWLEDGE_EMBEDDING_DIM（与 knowledge_chunks
+                # 同源）；换 embedding 模型需同时 DROP 重建两表。
+                # 索引必须在 Migration 010 改名之后建（老库列名还是 agent_name）。
+                cur.execute(
+                    """CREATE INDEX IF NOT EXISTS idx_memories_memory_id
+                       ON agent_memories (memory_id, created_at DESC)"""
+                )
+                cur.execute(
+                    """SELECT EXISTS (
+                        SELECT 1 FROM information_schema.columns
+                        WHERE table_name = 'agent_memories'
+                          AND column_name = 'embedding'
+                    )"""
+                )
+                if not cur.fetchone()[0]:
+                    print("[DB] Migrating: adding agent_memories.embedding...")
+                    cur.execute(
+                        f"""ALTER TABLE agent_memories
+                            ADD COLUMN embedding vector({KNOWLEDGE_EMBEDDING_DIM})"""
+                    )
+                    conn.commit()
+                    print("[DB] Migration complete: agent_memories.embedding added.")
+                # 索引无条件补建：列已存在但索引缺失（手工加列/半途状态）也要覆盖
+                cur.execute(
+                    """CREATE INDEX IF NOT EXISTS idx_memories_embedding
+                       ON agent_memories USING hnsw (embedding vector_cosine_ops)"""
+                )
+
+                cur.execute(
+                    """SELECT EXISTS (
+                        SELECT 1 FROM pg_constraint
+                        WHERE conname = 'uniq_memories_content'
+                    )"""
+                )
+                if not cur.fetchone()[0]:
+                    print("[DB] Migrating: deduping agent_memories + unique constraint...")
+                    cur.execute(
+                        """DELETE FROM agent_memories a USING agent_memories b
+                           WHERE a.memory_id = b.memory_id
+                             AND a.content = b.content
+                             AND (COALESCE(a.created_at, 'epoch'), a.id)
+                               < (COALESCE(b.created_at, 'epoch'), b.id)"""
+                    )
+                    removed = cur.rowcount
+                    cur.execute(
+                        """ALTER TABLE agent_memories
+                           ADD CONSTRAINT uniq_memories_content
+                           UNIQUE (memory_id, content)"""
+                    )
+                    conn.commit()
+                    print(f"[DB] Migration complete: removed {removed} duplicate memories, "
+                          "unique constraint added.")
+
+                # 游标一次性初始化为各 session 当前最大消息 id：存量消息不重提炼。
+                cur.execute("SELECT EXISTS (SELECT 1 FROM memory_extract_cursor)")
+                if not cur.fetchone()[0]:
+                    cur.execute(
+                        """INSERT INTO memory_extract_cursor (session_id, last_message_id)
+                           SELECT session_id, MAX(id) FROM agent_messages
+                           GROUP BY session_id"""
+                    )
+                    conn.commit()
+                    print("[DB] Migration complete: memory_extract_cursor seeded.")
+
         finally:
             self._pool.putconn(conn)
 
@@ -457,6 +524,13 @@ class PostgreSQL:
                 cur.execute("""
                     CREATE INDEX IF NOT EXISTS idx_memories_search_trgm
                         ON agent_memories USING GIN (content gin_trgm_ops);
+                """)
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS memory_extract_cursor (
+                        session_id      INTEGER PRIMARY KEY
+                                        REFERENCES agent_sessions(id) ON DELETE CASCADE,
+                        last_message_id BIGINT NOT NULL
+                    );
                 """)
                 # ── 知识库（Phase 3，pgvector 语义检索） ────────────────
                 # pgvector 扩展（pgvector/pgvector:pg16 镜像预装，trusted，
@@ -709,8 +783,7 @@ class PostgreSQL:
         finally:
             self._pool.putconn(conn)
 
-    def get_recent_memories(self, memory_id: str, limit: int = 5,
-                            exclude_session_id: str | None = None) -> list[dict]:
+    def get_recent_memories(self, memory_id: str, limit: int = 5) -> list[dict]:
         """返回该 ``memory_id`` 最近 ``limit`` 条记忆（新到旧序）。
 
         行形状 ``{id, session_id, memory_type, content, created_at}``。
@@ -718,24 +791,14 @@ class PostgreSQL:
         conn = self._pool.getconn()
         try:
             with conn.cursor() as cur:
-                if exclude_session_id is None:
-                    cur.execute(
-                        """SELECT id, session_id, memory_type, content, created_at
-                           FROM agent_memories
-                           WHERE memory_id = %s
-                           ORDER BY created_at DESC
-                           LIMIT %s""",
-                        (memory_id, limit),
-                    )
-                else:
-                    cur.execute(
-                        """SELECT id, session_id, memory_type, content, created_at
-                           FROM agent_memories
-                           WHERE memory_id = %s AND session_id != %s
-                           ORDER BY created_at DESC
-                           LIMIT %s""",
-                        (memory_id, exclude_session_id, limit),
-                    )
+                cur.execute(
+                    """SELECT id, session_id, memory_type, content, created_at
+                       FROM agent_memories
+                       WHERE memory_id = %s
+                       ORDER BY created_at DESC
+                       LIMIT %s""",
+                    (memory_id, limit),
+                )
                 rows = cur.fetchall()
                 return [
                     {
@@ -748,34 +811,54 @@ class PostgreSQL:
         finally:
             self._pool.putconn(conn)
 
-    def get_distinct_agent_ids(self) -> list[str]:
-        """返回 ``agent_messages`` 中所有非默认(≠'0')的 agent_id。"""
+    # ── Memory extraction (session cursor) ──────────────────────────
+
+    def get_sessions_with_new_messages(self) -> list[dict]:
+        """返回有新消息待提炼的 session（含当前游标）。
+
+        行形状 ``{session_id, max_id, last_message_id}``；无游标行按 0 计。
+        """
         conn = self._pool.getconn()
         try:
             with conn.cursor() as cur:
                 cur.execute(
-                    """SELECT DISTINCT agent_id
-                       FROM agent_messages
-                       WHERE agent_id != '0'"""
+                    """WITH latest AS (
+                           SELECT session_id, MAX(id) AS max_id
+                           FROM agent_messages
+                           GROUP BY session_id
+                       )
+                       SELECT l.session_id, l.max_id,
+                              COALESCE(c.last_message_id, 0)
+                       FROM latest l
+                       LEFT JOIN memory_extract_cursor c
+                              ON c.session_id = l.session_id
+                       WHERE COALESCE(c.last_message_id, 0) < l.max_id
+                       ORDER BY l.session_id"""
                 )
-                rows = cur.fetchall()
-                return [r[0] for r in rows]
+                return [
+                    {"session_id": r[0], "max_id": r[1], "last_message_id": r[2]}
+                    for r in cur.fetchall()
+                ]
         finally:
             self._pool.putconn(conn)
 
-    def get_messages_since(self, agent_id: str, since: datetime) -> list[dict]:
-        """返回该 agent 全部会话中 ``created_at > since`` 的消息（ASC，行含 ``session_id``）。"""
+    def get_session_messages_since(self, session_id: int, after_id: int,
+                                   limit: int = 200) -> list[dict]:
+        """取 session 内 ``id > after_id`` 的消息（ASC）。
+
+        **不过滤 agent_id**：混会话的完整上下文都进提炼输入。
+        """
         conn = self._pool.getconn()
         try:
             with conn.cursor() as cur:
                 cur.execute(
                     """SELECT id, session_id, role, agent_id, model_version, content, created_at
                        FROM agent_messages
-                       WHERE agent_id = %s AND created_at > %s
-                       ORDER BY created_at ASC""",
-                    (agent_id, since),
+                       WHERE session_id = %s AND id > %s
+                       ORDER BY id ASC
+                       LIMIT %s""",
+                    (session_id, after_id, limit),
                 )
-                rows = cur.fetchall()
                 return [
                     {
                         "id": r[0], "session_id": r[1], "role": r[2],
@@ -783,26 +866,108 @@ class PostgreSQL:
                         "content": r[5],
                         "created_at": r[6].isoformat() if r[6] else None,
                     }
-                    for r in rows
+                    for r in cur.fetchall()
                 ]
         finally:
             self._pool.putconn(conn)
 
-    def get_memory_watermark(self, memory_id: str) -> datetime | None:
-        """返回该 ``memory_id`` 记忆的最新 ``created_at``；无行返回 None。"""
+    def commit_memory_extraction(self, session_id: int, last_message_id: int,
+                                 records: list[dict]) -> None:
+        """单事务提交 fact 批次 + 游标推进。
+
+        零 fact 也必须调用（只推游标），否则同一批消息会被永久重提炼。
+        ON CONFLICT 忽略逐字重复；GREATEST 防游标倒退。
+        """
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                if records:
+                    psycopg2.extras.execute_values(
+                        cur,
+                        """
+                        INSERT INTO agent_memories
+                            (session_id, memory_id, memory_type, content,
+                             created_at, embedding)
+                        VALUES %s
+                        ON CONFLICT (memory_id, content) DO NOTHING
+                        """,
+                        [
+                            (
+                                r["session_id"], r["memory_id"],
+                                r.get("memory_type", "fact"), r["content"],
+                                r.get("created_at"),
+                                _vec_to_str(r["embedding"])
+                                if r.get("embedding") else None,
+                            )
+                            for r in records
+                        ],
+                        template="(%s, %s, %s, %s, %s, %s::vector)",
+                    )
+                cur.execute(
+                    """INSERT INTO memory_extract_cursor (session_id, last_message_id)
+                       VALUES (%s, %s)
+                       ON CONFLICT (session_id) DO UPDATE
+                       SET last_message_id = GREATEST(
+                           memory_extract_cursor.last_message_id,
+                           EXCLUDED.last_message_id)""",
+                    (session_id, last_message_id),
+                )
+
+    # ── Memory semantic search ──────────────────────────────────────
+
+    def search_memories_semantic(self, query_embedding: list[float],
+                                 memory_ids: list[str],
+                                 top_k: int = 5) -> list[dict]:
+        """向量近邻检索（余弦距离），范围 = 给定 memory_id 集合。
+
+        embedding 为 NULL 的行不参与（回填完成前按词面检索兜底）。
+        """
+        q = _vec_to_str(query_embedding)
+        conn = self._pool.getconn()
+        try:
+            with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                cur.execute(
+                    """SELECT id, session_id, memory_type, content, created_at
+                       FROM agent_memories
+                       WHERE memory_id = ANY(%s) AND embedding IS NOT NULL
+                       ORDER BY embedding <=> %s::vector
+                       LIMIT %s""",
+                    (memory_ids, q, top_k),
+                )
+                return [dict(r) for r in cur.fetchall()]
+        finally:
+            self._pool.putconn(conn)
+
+    def get_memories_without_embedding(self, limit: int = 50) -> list[dict]:
+        """返回尚未计算 embedding 的记忆（回填用）。"""
         conn = self._pool.getconn()
         try:
             with conn.cursor() as cur:
                 cur.execute(
-                    """SELECT MAX(created_at)
+                    """SELECT id, content
                        FROM agent_memories
-                       WHERE memory_id = %s""",
-                    (memory_id,),
+                       WHERE embedding IS NULL
+                       ORDER BY created_at ASC
+                       LIMIT %s""",
+                    (limit,),
                 )
-                row = cur.fetchone()
-                return row[0] if row and row[0] else None
+                return [{"id": r[0], "content": r[1]} for r in cur.fetchall()]
         finally:
             self._pool.putconn(conn)
+
+    def update_memory_embeddings(self, rows: list[tuple]) -> None:
+        """回填 embedding；``rows`` 为 ``[(row_id, embedding), ...]``。
+
+        注意 ``row_id`` 是 ``agent_memories.id``（行 UUID），不是 ``memory_id``。
+        """
+        if not rows:
+            return
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                for mid, embedding in rows:
+                    cur.execute(
+                        "UPDATE agent_memories SET embedding = %s::vector WHERE id = %s",
+                        (_vec_to_str(embedding), mid),
+                    )
 
     # ── Knowledge base (Phase 3, pgvector) ───────────────────────────
 
