@@ -376,6 +376,50 @@ class TestAgentFactoryBuild:
         assert ctx.compress_target == 0.4
         assert ctx.min_window == 1
 
+    def test_short_memory_reads_user_profile_with_embedding(self, monkeypatch):
+        """默认助手装配全局画像存储 + 语义检索 embedding。"""
+        from agent.memory import USER_MEMORY_ID, ShortTermMemory
+
+        monkeypatch.setenv("KNOWLEDGE_EMBEDDING_API_KEY", "sk-embed-test")
+        models = {"default": {"protocol": "openai", "model": "gpt-4o-mini", "api_key": "sk-test"}}
+        db = MagicMock()
+        db.get_agent_knowledge.return_value = None
+        factory = AgentFactory(models, db, make_registry([]))
+
+        agent = factory.build(AgentDefinition(
+            id="", name="默认助手", system_prompt="", memory_type="short",
+        ))
+
+        assert isinstance(agent.memory, ShortTermMemory)
+        assert agent.memory._mem_storage._memory_id == USER_MEMORY_ID
+        assert agent.memory._embedding is factory.embedding
+        assert factory.embedding is not None
+
+    def test_long_memory_gets_embedding_client(self, monkeypatch):
+        monkeypatch.setenv("KNOWLEDGE_EMBEDDING_API_KEY", "sk-embed-test")
+        models = {"default": {"protocol": "openai", "model": "gpt-4o-mini", "api_key": "sk-test"}}
+        db = MagicMock()
+        db.get_agent_knowledge.return_value = None
+        factory = AgentFactory(models, db, make_registry([]))
+
+        agent = factory.build(AgentDefinition(
+            id="a1", name="角色", system_prompt="x",
+        ))
+
+        assert agent.memory._embedding is factory.embedding
+
+    def test_embedding_none_without_api_key(self, monkeypatch):
+        monkeypatch.delenv("KNOWLEDGE_EMBEDDING_API_KEY", raising=False)
+        models = {"default": {"protocol": "openai", "model": "gpt-4o-mini", "api_key": "sk-test"}}
+        db = MagicMock()
+        db.get_agent_knowledge.return_value = None
+        factory = AgentFactory(models, db, make_registry([]))
+
+        agent = factory.build(AgentDefinition(id="a1", name="角色", system_prompt="x"))
+
+        assert factory.embedding is None
+        assert agent.memory._embedding is None
+
     def test_build_creates_default_agent(self):
         """build() creates a DefaultAgent from an AgentDefinition."""
         models = {"default": {"protocol": "openai", "model": "gpt-4o-mini", "api_key": "sk-test"}}
@@ -666,6 +710,8 @@ def _e2e_db(this_rows=None, prior_rows=None, facts=None) -> MagicMock:
     db.get_agent_messages.return_value = this_rows or []
     db.get_latest_agent_messages.return_value = prior_rows or []
     db.get_recent_memories.return_value = facts or []
+    # 向量库为空（回填未完成）→ 加载侧应落词面检索兜底
+    db.search_memories_semantic.return_value = []
     db.get_agent_knowledge.return_value = None
     return db
 
@@ -704,6 +750,7 @@ async def test_role_agent_full_chain():
     )
 
     agent = factory.build(defn)
+    agent.memory._embedding = None  # 本测试不依赖真实 embedding 服务,走词面兜底
 
     # 角色记忆 + 压缩能力 + prompt 拼接
     assert isinstance(agent.memory, LongTermMemory)

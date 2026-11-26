@@ -347,7 +347,7 @@ WebSocket 端点瘦身为纯传输层，对话任务由 `ChatSession` 托管，�
 - `create_agent_session()` / `get_agent_sessions()` / `delete_agent_session()`
 - `save_agent_message()` / `get_agent_messages()`
 
-表：`agent_sessions` / `agent_messages` / `agent_memories`（`agent_memories` 由 `LongTermMemory` 读（load 时注入）、cron `extract_new_memories` 写）
+表：`agent_sessions` / `agent_messages` / `agent_memories` / `memory_extract_cursor`（提炼游标，FK 级联删）。`agent_memories` 由两类记忆读（load/load_turn 注入）、cron `extract_new_memories` 写；`embedding vector(N)` 供语义检索，`UNIQUE(memory_id, content)` 防逐字重复。提炼查询：`get_sessions_with_new_messages` / `get_session_messages_since` / `commit_memory_extraction`；检索：`search_memories_semantic`。
 
 ### Memory system
 
@@ -356,10 +356,10 @@ WebSocket 端点瘦身为纯传输层，对话任务由 `ChatSession` 托管，�
 | 记忆类型 | 存储 | load 行为 | save 行为 |
 |---------|------|---------|---------|
 | NullMemory | 无 | no-op | no-op |
-| ShortTermMemory | PG (`agent_messages`) | 本会话转写 -> `ctx.messages` | 增量存 assistant(`messages[_saved_up_to:]`,水位为 memory 私有状态:load 建基线、save 逐条推进;user 由接口层落库;带构造注入的 `agent_id`) |
-| LongTermMemory | `agent_messages` + `agent_memories` | 继承 ShortTerm(本会话转写) + 角色记忆块 -> `ctx.memories`：「上一会话回顾」(order=7,跨会话转写,字符封顶保尾截断)、「历史记忆」(order=8,`memory_id` 最近 5 条,排除 top-1 会话去重)；`load_turn` 每轮按输入检索「相关记忆」(order=10,同题替换) | 同 ShortTerm；fact 提炼**不在 save 路径**,由 daemon 定时任务 `extract_new_memories`(默认 10 分钟,增量水位) 写 `agent_memories` |
+| ShortTermMemory | PG (`agent_messages`) | 全局「用户画像」块(order=8,最近 3 条) + 本会话转写 -> `ctx.messages`；`load_turn` 语义检索「相关记忆」(范围仅全局画像) | 增量存 assistant(`messages[_saved_up_to:]`,水位为 memory 私有状态:load 建基线、save 逐条推进;user 由接口层落库;带构造注入的 `agent_id`) |
+| LongTermMemory | `agent_messages` + `agent_memories` | 继承 ShortTerm(画像块 + 本会话转写) + 「上一会话回顾」(order=7,跨会话转写,字符封顶保尾截断)；`load_turn` 语义检索「相关记忆」(order=10,同题替换,范围=全局画像+当前角色) | 同 ShortTerm；fact 提炼**不在 save 路径**,由 daemon 定时任务 `extract_new_memories`(默认 10 分钟,session 游标) 写 `agent_memories` |
 
-`LongTermMemory` 以 `memory_id`(= `AgentDefinition.id`) 隔离角色记忆；跨会话内容只进 `ctx.memories`,不进 `ctx.messages`(显示 `get_conversation()` 与 save 水位零污染)。`ShortTermMemory` 持 db(构造注入),`web/agent.py` 不再自己加载 history,统一靠 `memory.load`。`PgMemoryStorage` 通过 `asyncio.to_thread` 桥接同步 psycopg2 到异步接口。CJK 搜索拆单字 ILIKE，ASCII 搜索用 PG `to_tsvector`。
+`LongTermMemory` 以 `memory_id`(= `AgentDefinition.id`) 隔离角色记忆；全局用户画像 `memory_id=__user__`（`USER_MEMORY_ID`），所有角色（含默认助手）共享。跨会话内容只进 `ctx.memories`,不进 `ctx.messages`(显示 `get_conversation()` 与 save 水位零污染)。`PgMemoryStorage` 通过 `asyncio.to_thread` 桥接同步 psycopg2 到异步接口；`_search_sync` 按 `memory_id = ANY([__user__, 角色id])` 词面兜底，`semantic_search` 走 pgvector 余弦（embedding 不可用/空结果自动降级词面）。
 
 ### Knowledge Base (`agent/knowledge/`) — Phase A
 
@@ -384,7 +384,7 @@ pgvector 语义检索知识库，作为角色扮演 agent 的专业知识来源�
 
 - `AgentFactory(models_config, db, registry=None, *, mcp_cfg=..., base_prompt=...)` — 工厂构造。`registry=None` 时自建内置工具表；MCP 工具在 `start()` 时注册进同一 registry。
 - `await AgentFactory.start()` — MCP 启用时连接 MCP Server（SSE）并注册其工具；3 次尝试仍失败则抛 `RuntimeError`（显式失败，不静默降级为无 MCP 工具的 daemon）。建立并保留共享连接，由 `await AgentFactory.close()` 释放。
-- `AgentFactory.build(defn)` — 从 `AgentDefinition` 构建 `DefaultAgent`：`tools=None` 用全量共享 registry，否则按名解析；`knowledge_id` 构建 `KnowledgeEngine(namespace=kb.namespace)`；`memory_type="short"` 装配 `ShortTermMemory`，否则 `LongTermMemory(db, PgMemoryStorage(db, defn.id), memory_id=defn.id, ...)`；压缩参数与 `summarize` 注入 `DefaultAgent`，system_prompt = `base_prompt + "\n\n" + defn.system_prompt`。
+- `AgentFactory.build(defn)` — 从 `AgentDefinition` 构建 `DefaultAgent`：`tools=None` 用全量共享 registry，否则按名解析；`knowledge_id` 构建 `KnowledgeEngine(namespace=kb.namespace)`；`memory_type="short"` 装配 `ShortTermMemory`（注入 `PgMemoryStorage(db, USER_MEMORY_ID)` 读全局画像），否则 `LongTermMemory(db, PgMemoryStorage(db, defn.id), memory_id=defn.id, ...)`；两类记忆都注入共享 embedding 客户端（`factory.embedding`，env 无 key 时为 None）；压缩参数与 `summarize` 注入 `DefaultAgent`，system_prompt = `base_prompt + "\n\n" + defn.system_prompt`。
 - `default_assistant_definition()` — 内置默认助手定义（无角色个性、`tools=None`、`short` 记忆）。
 
 ```python

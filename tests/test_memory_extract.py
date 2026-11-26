@@ -1,265 +1,363 @@
-"""Tests for agent.memory_extract — 增量记忆提炼定时任务。"""
+"""Tests for agent.memory_extract — session 级增量记忆提炼。"""
 
 from __future__ import annotations
 
+import json
+import threading
 from datetime import datetime
 
 import pytest
 
+from agent.memory import USER_MEMORY_ID
 from agent.memory_extract import extract_new_memories
 
 T1 = datetime(2026, 11, 24, 10, 0, 0)
+T2 = datetime(2026, 11, 24, 10, 5, 0)
 
 
 # ── fakes ────────────────────────────────────────────────────────
 
 
+class FakeDefn:
+    def __init__(self, id, name):
+        self.id = id
+        self.name = name
+
+
 class FakeDB:
-    """Minimal db exposing the three cron-支撑 queries."""
+    """Exposes the session-cursor queries the extractor consumes."""
 
-    def __init__(self, agent_ids, watermarks=None, messages=None):
-        self.agent_ids = agent_ids
-        self.watermarks = watermarks or {}
+    def __init__(self, sessions=None, messages=None, definitions=None,
+                 pending_backfill=None):
+        self.sessions = sessions or []
         self.messages = messages or {}
-        self.since_calls = {}
+        self.definitions = definitions or []
+        self.pending_backfill = pending_backfill or []
+        self.commits = []            # (session_id, last_message_id, records)
+        self.since_calls = []        # (session_id, after_id, limit)
+        self.backfill_calls = []     # limit
+        self.updated_embeddings = []
 
-    def get_distinct_agent_ids(self):
-        return self.agent_ids
+    def get_sessions_with_new_messages(self):
+        return self.sessions
 
-    def get_memory_watermark(self, memory_id):
-        return self.watermarks.get(memory_id)
+    def get_session_messages_since(self, session_id, after_id, limit):
+        self.since_calls.append((session_id, after_id, limit))
+        rows = [r for r in self.messages.get(session_id, []) if r["id"] > after_id]
+        return rows[:limit]
 
-    def get_messages_since(self, agent_id, since):
-        self.since_calls[agent_id] = since
-        return self.messages.get(agent_id, [])
+    def list_agent_definitions(self):
+        return self.definitions
+
+    def commit_memory_extraction(self, session_id, last_message_id, records):
+        self.commits.append((session_id, last_message_id, records))
+
+    def get_memories_without_embedding(self, limit):
+        self.backfill_calls.append(limit)
+        return self.pending_backfill
+
+    def update_memory_embeddings(self, rows):
+        self.updated_embeddings.extend(rows)
+
+
+class FakeEmbedding:
+    def __init__(self, dim=2, error=None):
+        self._dim = dim
+        self._error = error
+        self.calls = []
+
+    def embed(self, texts):
+        self.calls.append(list(texts))
+        if self._error is not None:
+            raise self._error
+        return [[0.1 * (i + 1), 0.2] for i, _ in enumerate(texts)]
 
 
 def make_llm(reply, calls=None):
     async def llm_chat(messages):
         if calls is not None:
             calls.append(messages)
+        if callable(reply):
+            return reply(messages)
         return reply
-
     return llm_chat
 
 
-@pytest.fixture
-def saves(monkeypatch):
-    """Replace PgMemoryStorage with a recorder; returns the captured list."""
-    captured: list[dict] = []
+def json_reply(*facts):
+    return json.dumps({"memories": [
+        {"scope": scope, "content": content} for scope, content in facts
+    ]})
 
-    class FakeStorage:
-        def __init__(self, db, memory_id):
-            self._db = db
-            self._memory_id = memory_id
 
-        async def batch_save(self, records):
-            for r in records:
-                captured.append({
-                    "memory_id": self._memory_id,
-                    "session_id": r["session_id"],
-                    "content": r["content"],
-                    "memory_type": r.get("memory_type", "summary"),
-                    "created_at": r.get("created_at"),
-                })
+def rows_mixed_session():
+    return [
+        {"id": 1, "session_id": 5, "role": "user", "agent_id": "0",
+         "content": "我长期做价投", "created_at": T1},
+        {"id": 2, "session_id": 5, "role": "assistant", "agent_id": "0",
+         "content": "好的", "created_at": T1},
+        {"id": 3, "session_id": 5, "role": "user", "agent_id": "a1",
+         "content": "盯白酒", "created_at": T2},
+        {"id": 4, "session_id": 5, "role": "assistant", "agent_id": "a1",
+         "content": "记下了", "created_at": T2},
+    ]
 
-    monkeypatch.setattr("agent.memory_extract.PgMemoryStorage", FakeStorage)
-    return captured
+
+def one_session(sid=5, rows=None):
+    return [{"session_id": sid, "max_id": 99, "last_message_id": 0}], \
+        {sid: rows if rows is not None else rows_mixed_session()}
 
 
 # ── tests ────────────────────────────────────────────────────────
 
 
 @pytest.mark.asyncio
-async def test_extract_only_new_messages(saves):
-    rows = [
-        {"session_id": "s1", "role": "user", "content": "我喜欢价值投资",
-         "created_at": T1},
-        {"session_id": "s1", "role": "assistant", "content": "好的",
-         "created_at": T1},
-    ]
-    db = FakeDB(["a1"], watermarks={"a1": T1}, messages={"a1": rows})
-    llm = make_llm("喜欢价值投资\n关注巴菲特")
-
-    n = await extract_new_memories(db, {}, llm_chat=llm)
-
-    assert n == 2
-    assert db.since_calls["a1"] == T1  # 只取新于水位的消息
-    assert [s["content"] for s in saves] == ["喜欢价值投资", "关注巴菲特"]
-    assert all(s["memory_id"] == "a1" for s in saves)
-    assert all(s["session_id"] == "s1" for s in saves)
-    assert all(s["memory_type"] == "fact" for s in saves)
-
-
-@pytest.mark.asyncio
-async def test_extract_groups_by_session(saves):
-    rows = [
-        {"session_id": "s1", "role": "user", "content": "A", "created_at": T1},
-        {"session_id": "s2", "role": "user", "content": "B", "created_at": T1},
-    ]
-    db = FakeDB(["a1"], watermarks={}, messages={"a1": rows})
-
-    replies = iter(["fact-s1", "fact-s2"])
-
-    async def llm_chat(messages):
-        return next(replies)
-
-    n = await extract_new_memories(db, {}, llm_chat=llm_chat)
-
-    assert n == 2
-    assert {(s["session_id"], s["content"]) for s in saves} == {
-        ("s1", "fact-s1"), ("s2", "fact-s2"),
-    }
-
-
-@pytest.mark.asyncio
-async def test_extract_empty_output_writes_nothing(saves):
-    rows = [{"session_id": "s1", "role": "user", "content": "hi",
-             "created_at": T1}]
-    db = FakeDB(["a1"], watermarks={"a1": T1}, messages={"a1": rows})
-    llm = make_llm("  \n\t  ")
-
-    n = await extract_new_memories(db, {}, llm_chat=llm)
-
-    assert n == 0
-    assert saves == []
-
-
-@pytest.mark.asyncio
-async def test_extract_skips_agent_without_new_messages(saves):
-    db = FakeDB(["a1"], watermarks={"a1": T1}, messages={"a1": []})
+async def test_no_sessions_skips_llm():
     calls = []
-    llm = make_llm("x", calls=calls)
-
-    n = await extract_new_memories(db, {}, llm_chat=llm)
-
-    assert n == 0
-    assert calls == []  # 无增量 → 不调 LLM
-    assert saves == []
-
-
-@pytest.mark.asyncio
-async def test_extract_agent_failure_isolated(saves):
-    # a1 has two sessions; s1's LLM call succeeds, s2's raises. Because facts
-    # are buffered until all sessions of an agent finish, s1's fact must NOT be
-    # written (otherwise the watermark advances and s2 is lost forever).
-    rows_a1 = [
-        {"session_id": "s1", "role": "user", "content": "a1-s1",
-         "created_at": T1},
-        {"session_id": "s2", "role": "user", "content": "a1-s2",
-         "created_at": T1},
-    ]
-    rows_a2 = [{"session_id": "s3", "role": "user", "content": "ok",
-                "created_at": T1}]
-    db = FakeDB(
-        ["a1", "a2"],
-        watermarks={"a1": T1, "a2": T1},
-        messages={"a1": rows_a1, "a2": rows_a2},
-    )
-
-    async def llm_chat(messages):
-        if "a1-s2" in messages[1]["content"]:
-            raise RuntimeError("llm boom")
-        return "记住这个"
-
-    n = await extract_new_memories(db, {}, llm_chat=llm_chat)  # 不抛
-
-    assert n == 1
-    assert saves == [{
-        "memory_id": "a2",
-        "session_id": "s3",
-        "content": "记住这个",
-        "memory_type": "fact",
-        "created_at": T1,
-    }]
-
-
-@pytest.mark.asyncio
-async def test_extract_no_agents(saves):
-    db = FakeDB([])
-    calls = []
-    llm = make_llm("x", calls=calls)
-
-    n = await extract_new_memories(db, {}, llm_chat=llm)
-
+    db = FakeDB(sessions=[])
+    n = await extract_new_memories(db, {}, llm_chat=make_llm("{}", calls))
     assert n == 0
     assert calls == []
-    assert saves == []
+    assert db.commits == []
 
 
 @pytest.mark.asyncio
-async def test_stop_event_halts_before_next_agent(saves):
-    """关闭信号置位后不再开始下一个 agent（已完成者按水位落库）。"""
-    import threading
+async def test_empty_batch_still_advances_cursor():
+    """零 fact 也必须提交游标，否则同批消息会被永久重提炼。"""
+    sessions, messages = one_session()
+    db = FakeDB(sessions=sessions, messages=messages)
+    n = await extract_new_memories(db, {}, llm_chat=make_llm(json_reply()))
 
-    ev = threading.Event()
-    rows = [{"session_id": "s1", "role": "user", "content": "x",
-             "created_at": T1}]
-    db = FakeDB(["a1", "a2"], watermarks={"a1": T1, "a2": T1},
-                messages={"a1": rows, "a2": rows})
+    assert n == 0
+    assert len(db.commits) == 1
+    sid, last_id, records = db.commits[0]
+    assert (sid, last_id, records) == (5, 4, [])
+    assert db.since_calls == [(5, 0, 200)]  # 从游标处、上限 200 续读
+
+
+@pytest.mark.asyncio
+async def test_mixed_session_labels_speakers_and_routes_scope():
+    """混会话整段转写带主体标记；scope 分别路由画像与角色记忆。"""
+    sessions, messages = one_session()
+    db = FakeDB(sessions=sessions, messages=messages,
+                definitions=[FakeDefn("a1", "巴菲特")])
     calls = []
 
-    async def llm_chat(messages):
-        calls.append(messages)
-        ev.set()          # 第一个 agent 处理完即收到关闭信号
-        return "fact"
+    n = await extract_new_memories(
+        db, {}, llm_chat=make_llm(
+            json_reply(("user", "用户长期做价值投资"), ("巴菲特", "用户请巴菲特盯白酒")),
+            calls,
+        )
+    )
 
-    n = await extract_new_memories(db, {}, llm_chat=llm_chat, stop_event=ev)
+    transcript = calls[0][1]["content"]
+    assert "用户: 我长期做价投" in transcript
+    assert "[助手]: 好的" in transcript
+    assert "[巴菲特]: 记下了" in transcript
 
-    assert len(calls) == 1
-    assert n == 1
-    assert [s["memory_id"] for s in saves] == ["a1"]
+    assert n == 2
+    _, last_id, records = db.commits[0]
+    assert last_id == 4
+    assert [(r["memory_id"], r["content"]) for r in records] == [
+        (USER_MEMORY_ID, "用户长期做价值投资"),
+        ("a1", "用户请巴菲特盯白酒"),
+    ]
+    assert all(r["memory_type"] == "fact" for r in records)
+    assert all(r["created_at"] == T2 for r in records)  # 批次内最新源消息时间
 
 
 @pytest.mark.asyncio
-async def test_watermark_uses_batch_message_time_not_insert_time(saves):
-    """轮1 提炼期间到达的新消息不得被 INSERT 时间水位跳过。
+async def test_unknown_scope_dropped_but_cursor_advances():
+    sessions, messages = one_session()
+    db = FakeDB(sessions=sessions, messages=messages,
+                definitions=[FakeDefn("a1", "巴菲特")])
+    n = await extract_new_memories(
+        db, {}, llm_chat=make_llm(json_reply(("不存在", "丢弃"))))
+    assert n == 0
+    assert db.commits[0][2] == []
 
-    水位必须等于批次内最新源消息时间 T_batch,这样 created_at=T_batch+1
-    的消息在轮2 以 since=T_batch 查询时仍可见(否则永久漏提炼)。
-    """
-    t_batch = datetime(2026, 11, 24, 10, 0, 0)
-    t_new = datetime(2026, 11, 24, 10, 0, 1)
-    old_row = {"session_id": "s1", "role": "user",
-               "content": "旧消息", "created_at": t_batch.isoformat()}
-    new_row = {"session_id": "s1", "role": "user",
-               "content": "新消息", "created_at": t_new}
 
-    class RoundDB:
-        def __init__(self):
-            self.rows = [old_row]      # 轮1 fetch 时新消息尚未落库
-            self.since_calls = []
+@pytest.mark.asyncio
+async def test_non_json_output_advances_cursor_without_facts():
+    sessions, messages = one_session()
+    db = FakeDB(sessions=sessions, messages=messages)
+    n = await extract_new_memories(db, {}, llm_chat=make_llm("没有值得记的东西"))
+    assert n == 0
+    assert db.commits[0][2] == []
 
-        def get_distinct_agent_ids(self):
-            return ["a1"]
 
-        def get_memory_watermark(self, memory_id):
-            return max((s["created_at"] for s in saves), default=None)
+@pytest.mark.asyncio
+async def test_json_inside_code_fence_is_parsed():
+    sessions, messages = one_session()
+    db = FakeDB(sessions=sessions, messages=messages)
+    raw = "```json\n" + json_reply(("user", "用户偏好价投")) + "\n```"
+    n = await extract_new_memories(db, {}, llm_chat=make_llm(raw))
+    assert n == 1
 
-        def get_messages_since(self, agent_id, since):
-            self.since_calls.append(since)
-            return [r for r in self.rows if self._ts(r) > since]
 
-        @staticmethod
-        def _ts(r):
-            v = r["created_at"]
-            return v if isinstance(v, datetime) else datetime.fromisoformat(v)
+@pytest.mark.asyncio
+async def test_llm_failure_keeps_those_cursors_and_others_continue():
+    sessions = [
+        {"session_id": 1, "max_id": 2, "last_message_id": 0},
+        {"session_id": 2, "max_id": 2, "last_message_id": 0},
+    ]
+    messages = {
+        1: [{"id": 2, "session_id": 1, "role": "user", "agent_id": "0",
+             "content": "boom", "created_at": T1}],
+        2: [{"id": 2, "session_id": 2, "role": "user", "agent_id": "0",
+             "content": "ok", "created_at": T1}],
+    }
+    db = FakeDB(sessions=sessions, messages=messages)
 
-    replies = iter(["fact1", "fact2"])
-    prompts = []
+    async def llm_chat(messages_):
+        if "boom" in messages_[1]["content"]:
+            raise RuntimeError("llm down")
+        return json_reply(("user", "事实"))
 
-    async def llm_chat(messages):
-        prompts.append(messages[1]["content"])
-        return next(replies)
+    n = await extract_new_memories(db, {}, llm_chat=llm_chat)
+    assert n == 1
+    assert [c[0] for c in db.commits] == [2]  # 失败会话游标不动
 
-    db = RoundDB()
-    n1 = await extract_new_memories(db, {}, llm_chat=llm_chat)
-    db.rows.append(new_row)                  # 轮1 提炼期间到达
-    n2 = await extract_new_memories(db, {}, llm_chat=llm_chat)
 
-    assert (n1, n2) == (1, 1)
-    assert saves[0]["created_at"] == t_batch       # 水位=源消息时间
-    assert db.since_calls[-1] == t_batch           # 轮2 用 T_batch 查
-    assert "新消息" in prompts[-1]
-    assert "旧消息" not in prompts[-1]
-    assert [s["content"] for s in saves] == ["fact1", "fact2"]
+@pytest.mark.asyncio
+async def test_stop_event_halts_between_sessions():
+    sessions = [
+        {"session_id": 1, "max_id": 2, "last_message_id": 0},
+        {"session_id": 2, "max_id": 2, "last_message_id": 0},
+    ]
+    row = {"id": 2, "session_id": 1, "role": "user", "agent_id": "0",
+           "content": "x", "created_at": T1}
+    db = FakeDB(sessions=sessions, messages={1: [row], 2: [row]})
+    ev = threading.Event()
+
+    async def llm_chat(messages_):
+        ev.set()
+        return json_reply(("user", "事实"))
+
+    n = await extract_new_memories(db, {}, llm_chat=llm_chat, stop_event=ev)
+    assert n == 1
+    assert len(db.commits) == 1
+
+
+@pytest.mark.asyncio
+async def test_embedding_written_when_available():
+    sessions, messages = one_session()
+    db = FakeDB(sessions=sessions, messages=messages)
+    emb = FakeEmbedding()
+
+    await extract_new_memories(
+        db, {}, llm_chat=make_llm(json_reply(("user", "事实一"), ("user", "事实二"))),
+        embedding=emb,
+    )
+
+    records = db.commits[0][2]
+    assert emb.calls[0] == ["事实一", "事实二"]
+    assert records[0]["embedding"] == [0.1, 0.2]
+    assert records[1]["embedding"] == [0.2, 0.2]
+
+
+@pytest.mark.asyncio
+async def test_embedding_failure_still_commits_null():
+    sessions, messages = one_session()
+    db = FakeDB(sessions=sessions, messages=messages)
+    emb = FakeEmbedding(error=RuntimeError("ollama down"))
+
+    n = await extract_new_memories(
+        db, {}, llm_chat=make_llm(json_reply(("user", "事实"))), embedding=emb,
+    )
+    assert n == 1
+    assert db.commits[0][2][0]["embedding"] is None
+
+
+@pytest.mark.asyncio
+async def test_backfill_runs_after_extraction():
+    sessions, messages = one_session()
+    db = FakeDB(sessions=sessions, messages=messages,
+                pending_backfill=[{"id": "m-1", "content": "旧事实"}])
+    emb = FakeEmbedding()
+
+    await extract_new_memories(db, {}, llm_chat=make_llm(json_reply()), embedding=emb)
+
+    assert db.backfill_calls == [50]
+    assert db.updated_embeddings == [("m-1", [0.1, 0.2])]
+
+
+@pytest.mark.asyncio
+async def test_backfill_skipped_without_embedding_client():
+    sessions, messages = one_session()
+    db = FakeDB(sessions=sessions, messages=messages)
+    await extract_new_memories(db, {}, llm_chat=make_llm(json_reply()))
+    assert db.backfill_calls == []
+    assert db.updated_embeddings == []
+
+
+@pytest.mark.asyncio
+async def test_unparseable_output_logs_warning(caplog):
+    """非空但解析不了的输出要留日志，否则丢批与"确实没内容"无法区分。"""
+    import logging
+
+    sessions, messages = one_session()
+    db = FakeDB(sessions=sessions, messages=messages)
+
+    with caplog.at_level(logging.WARNING, logger="agent.memory_extract"):
+        n = await extract_new_memories(db, {}, llm_chat=make_llm("这不是 JSON"))
+
+    assert n == 0
+    assert any("unparseable" in r.message for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_commit_failure_advances_cursor_after_retries(caplog):
+    """commit 持续失败 → 第 3 轮降级只推游标，避免同批消息无限重提 LLM。"""
+    import logging
+    from agent.memory_extract import _commit_failures
+
+    _commit_failures.clear()
+
+    class BrokenCommitDB(FakeDB):
+        def commit_memory_extraction(self, session_id, last_message_id, records):
+            if records:
+                raise RuntimeError("vector dimension mismatch")
+            super().commit_memory_extraction(
+                session_id, last_message_id, records)
+
+    sessions, messages = one_session(sid=77)
+    db = BrokenCommitDB(sessions=sessions, messages=messages)
+    llm = make_llm(json_reply(("user", "事实")))
+
+    with caplog.at_level(logging.ERROR, logger="agent.memory_extract"):
+        for _ in range(3):
+            await extract_new_memories(db, {}, llm_chat=llm)
+
+    assert [c[2] for c in db.commits] == [[]]  # 只有第 3 轮的降级提交落地
+    assert db.commits[0][:2] == (77, 4)        # 游标推进到本批最后一条
+    assert any("advancing cursor" in r.message for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_batch_limit_truncates_and_cursor_resumes():
+    """超过 200 条时游标停在截断处，下一轮从游标续跑剩余消息。"""
+    rows = [
+        {"id": i, "session_id": 88, "role": "user", "agent_id": "0",
+         "content": f"m{i}", "created_at": T1}
+        for i in range(1, 251)
+    ]
+    db = FakeDB(
+        sessions=[{"session_id": 88, "max_id": 250, "last_message_id": 0}],
+        messages={88: rows},
+    )
+    calls = []
+    llm = make_llm(json_reply(("user", "事实")), calls)
+
+    n1 = await extract_new_memories(db, {}, llm_chat=llm)
+    assert n1 == 1
+    assert db.commits[-1][1] == 200  # 游标停在截断处
+
+    # 模拟数据库发现查询返回推进后的游标
+    db.sessions = [{"session_id": 88, "max_id": 250,
+                    "last_message_id": db.commits[-1][1]}]
+    n2 = await extract_new_memories(db, {}, llm_chat=llm)
+    assert n2 == 1
+    assert db.commits[-1][1] == 250  # 剩余消息续跑完
+    assert "m201" in calls[1][1]["content"]
+    assert "m250" in calls[1][1]["content"]
+    assert "m200" not in calls[1][1]["content"]

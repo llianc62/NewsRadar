@@ -67,6 +67,7 @@ class NewsRadarDaemon:
         from agent.memory_extract import extract_new_memories
         n = await extract_new_memories(
             self.db, self.config["agent"]["models"],
+            embedding=self._agent_factory.embedding if self._agent_factory else None,
             stop_event=self._scheduler.stop_event,
         )
         return {"success": True, "summary": f"记忆提炼完成，新增 {n} 条", "count": n}

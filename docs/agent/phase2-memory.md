@@ -15,38 +15,54 @@
 会话间：MemoryManager（提取 + 合并 + 检索） ← 长期
 ```
 
-## 2. 记忆生命周期
+## 2. 记忆生命周期（实现现状：session 游标 + 两层归属）
+
+> 早期草案（每条消息后异步 ADD/UPDATE/DELETE 合并）未采纳。当前实现见
+> `agent/memory_extract.py`：daemon cron 每 `memory_extract_interval_minutes`
+> （默认 10 分钟）跑一轮，按 session 增量提炼。
 
 ```
-每条消息回复后（异步触发，不阻塞用户）
+cron 每 10 分钟
   │
   ▼
-1. 提取（Extract）
-   LLM 分析最近一轮对话，输出"值得记的事实"列表
-   每条事实 = 自然语言短句（如"用户偏好价值投资，关注巴菲特"）
+1. 发现（Discover）
+   agent_messages 按 session 聚合 MAX(id)，与 memory_extract_cursor 比较
+   → 有新消息的 session 列表（含当前游标）
   │
   ▼
-2. 合并（Merge，批量）
-   将所有新事实与已有记忆一起发送给 LLM
-   一次 prompt 完成所有 ADD / UPDATE / DELETE / NOOP 决策
+2. 提取（Extract，session 粒度）
+   读该 session 游标之后的全部消息（不过滤 agent_id，上限 200 条）
+   整段转写带说话人标记：用户: / [助手]: / [角色名]:
+   一次 LLM（temperature=0，固定 few-shot 模板）输出严格 JSON：
+   {"memories": [{"scope": "user" | "角色名", "content": "..."}]}
   │
   ▼
-3. 存储（Store）
-   合并后的结果写入持久化存储
+3. 归属（Scope）
+   scope=user      → memory_id=__user__（全局用户画像，所有角色共享）
+   scope=角色名    → memory_id=角色定义 id（角色独立记忆）
+   → embedding 同批计算（服务不可用则 NULL，cron 每轮回填 50 行）
   │
   ▼
-下一次消息发送时（检索注入）
+4. 存储（Store，单事务）
+   INSERT agent_memories ... ON CONFLICT (memory_id, content) DO NOTHING
+   + UPSERT memory_extract_cursor（GREATEST 防倒退）
+   零 fact / 解析失败也推进游标——宁可丢一批，不能永久重跑
   │
   ▼
-4. 检索（Retrieve）
-   用户当前消息 → 语义检索 Top-3 相关记忆
-   注入到 system prompt 作为"已知信息"
+下一次消息发送时（加载注入）
+  │
+  ▼
+5. 检索（Retrieve）
+   load() 注入「用户画像」(最近 3 条) + 「上一会话回顾」
+   load_turn() 每轮按用户输入做 pgvector 余弦检索 top-5
+   （范围 = __user__ ∪ 当前角色；embedding 不可用/空结果 → 词面兜底）
 ```
 
 **设计要点**：
-- 记忆提取**每条消息后异步执行**，不阻塞用户等待回复
-- 如果前一条消息的记忆提取尚未完成，跳过本轮（不堆积）
-- `Agent.close()` 仍作为保底触发（会话关闭时强制提取剩余记忆）
+- 提炼上下文是**整段会话**而非单个 agent 的轮次——同一 session 可混多个角色，
+  只按 agent_id 切片会丢指代上下文
+- 记忆两层：用户本人的稳定事实全局共享；离开该角色无意义的互动事实归角色
+- 提炼与游标同事务；LLM 抛异常的 session 游标不动，下轮重试，其余 session 不受影响
 
 ---
 
@@ -66,6 +82,11 @@ psql -U newsradar -d newsradar -c "CREATE EXTENSION IF NOT EXISTS vector;"
 ---
 
 ## 4. 存储设计
+
+> **实现现状**：未单独建 `agent/memory/store.py`；存储落在 `agent/memory.py`
+> 的 `PgMemoryStorage` + `storage/postgres.py` 的 `agent_memories` 表
+> （含 `embedding vector(N)` 与 `UNIQUE(memory_id, content)`），全局画像用
+> `memory_id='__user__'`，不单列 `key` 列。
 
 **文件**: `agent/memory/store.py`
 

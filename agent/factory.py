@@ -16,7 +16,13 @@ from typing import TYPE_CHECKING
 
 from .agent import DefaultAgent
 from .executor import ReActExecutor, _chunk_text
-from .memory import LongTermMemory, Memory, PgMemoryStorage, ShortTermMemory
+from .memory import (
+    USER_MEMORY_ID,
+    LongTermMemory,
+    Memory,
+    PgMemoryStorage,
+    ShortTermMemory,
+)
 from .model_hub import ModelHub
 from .data import AgentDefinition
 from .tools import Registry
@@ -109,6 +115,26 @@ class AgentFactory:
         self._compress_target = compress_target
         self._min_window = min_window
         self._recall_max_chars = recall_max_chars
+        # 记忆/知识库共用的 embedding 客户端（无 key 时为 None → 词面兜底）
+        self._embedding_client = self._build_embedding_client()
+
+    def _build_embedding_client(self):
+        """按 ``KNOWLEDGE_EMBEDDING_*`` 构造 embedding 客户端；未配置返回 None。"""
+        api_key = os.environ.get("KNOWLEDGE_EMBEDDING_API_KEY", "")
+        if not api_key:
+            return None
+        from agent.knowledge import EmbeddingClient
+
+        return EmbeddingClient(
+            api_key=api_key,
+            base_url=os.environ.get("KNOWLEDGE_EMBEDDING_BASE_URL", ""),
+            model=os.environ.get("KNOWLEDGE_EMBEDDING_MODEL", "text-embedding-3-small"),
+        )
+
+    @property
+    def embedding(self):
+        """共享 embedding 客户端（daemon 提炼任务复用；未配置为 None）。"""
+        return self._embedding_client
 
     async def start(self) -> None:
         """建立工厂共享的运行时资源:按需注册 MCP 工具到全局 registry。
@@ -184,19 +210,23 @@ class AgentFactory:
     def _build_memory(self, defn: AgentDefinition) -> Memory:
         """按 ``memory_type`` 装配记忆模块。
 
-        ``"short"`` -> 会话级 ``ShortTermMemory``（默认助手）；否则角色级
-        ``LongTermMemory``（含跨会话回顾与角色记忆）。两者都持 ``db``。
+        ``"short"`` -> 会话级 ``ShortTermMemory``（默认助手，也读全局画像）；
+        否则角色级 ``LongTermMemory``（含跨会话回顾与角色记忆）。
+        两者都持 ``db``，并注入语义检索用的 embedding 客户端。
         """
         if defn.memory_type == "short":
             # 默认助手无角色 id，用 "0" 占位(与 web 层会话级消息约定一致)
             return ShortTermMemory(
                 self._db, window_size=self._window_size,
                 agent_id=defn.id or "0",
+                mem_storage=PgMemoryStorage(self._db, USER_MEMORY_ID),
+                embedding=self._embedding_client,
             )
         return LongTermMemory(
             self._db, PgMemoryStorage(self._db, defn.id),
             memory_id=defn.id, window_size=self._window_size,
             agent_id=defn.id, recall_max_chars=self._recall_max_chars,
+            embedding=self._embedding_client,
         )
 
     def _full_prompt(self, defn: AgentDefinition) -> str:
@@ -238,15 +268,14 @@ class AgentFactory:
         kb = self._db.get_agent_knowledge(knowledge_id)
         if not kb:
             return None, None
-        from agent.knowledge import EmbeddingClient, KnowledgeEngine, PgVectorKnowledgeStore
+        from agent.knowledge import KnowledgeEngine, PgVectorKnowledgeStore
+
+        if self._embedding_client is None:
+            raise ValueError("EmbeddingClient 需要 api_key")
 
         engine = KnowledgeEngine(
             store=PgVectorKnowledgeStore(self._db),
-            embedding=EmbeddingClient(
-                api_key=os.environ.get("KNOWLEDGE_EMBEDDING_API_KEY", ""),
-                base_url=os.environ.get("KNOWLEDGE_EMBEDDING_BASE_URL", ""),
-                model=os.environ.get("KNOWLEDGE_EMBEDDING_MODEL", "text-embedding-3-small"),
-            ),
+            embedding=self._embedding_client,
             top_k=self._top_k,
             namespace=kb.namespace or "",
         )

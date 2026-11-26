@@ -85,6 +85,9 @@ class TestInitSchema:
             [False],   # migration 006: idx_dedup_hotlist already on (url) only
             [False],   # migration 007: crawled_at column not yet added
             [False],   # migration 009: agent_id column not yet added
+            [False],   # migration 011: embedding column not yet added
+            [False],   # migration 011: unique constraint not yet added
+            [False],   # migration 011: extract cursor not yet seeded
         ]
 
         pg_unconnected.init_schema()
@@ -109,6 +112,9 @@ class TestInitSchema:
             [False],   # migration 006: idx_dedup_hotlist already on (url)
             [False],   # migration 007: crawled_at column not yet added
             [True],   # migration 009: agent_id column already exists
+            [True],   # migration 011: embedding column already exists
+            [True],   # migration 011: unique constraint already exists
+            [True],   # migration 011: extract cursor already seeded
         ]
 
         pg_unconnected.init_schema()
@@ -117,7 +123,9 @@ class TestInitSchema:
         # Schema DDL is skipped, but _init_agent_schema() creates agent_sessions
         # + agent_messages + agent_memories + knowledge_chunks (Phase 3 pgvector)
         # + agent_definitions + agent_knowledge (Role System)
-        assert len(ddl_calls) == 6
+        # + memory_extract_cursor（记忆提炼游标）
+        assert len(ddl_calls) == 7
+        assert any("memory_extract_cursor" in s for s in ddl_calls)
         assert any("agent_sessions" in s for s in ddl_calls)
         assert any("agent_messages" in s for s in ddl_calls)
         assert any("agent_memories" in s for s in ddl_calls)
@@ -144,6 +152,9 @@ class TestRunMigrations:
             [False],   # migration 006: idx_dedup_hotlist already on (url)
             [False],   # migration 007: crawled_at column not yet added
             [True],   # migration 009: agent_id column already exists
+            [True],   # migration 011: embedding column already exists
+            [True],   # migration 011: unique constraint already exists
+            [True],   # migration 011: extract cursor already seeded
         ]
         return mock_cursor
 
@@ -178,6 +189,13 @@ class TestRunMigrations:
         create_trgm_calls = [s for s in executes if "CREATE INDEX idx_fulltext_trgm" in s]
         assert len(create_trgm_calls) == 0
 
+    def test_migration_011_creates_embedding_index_when_column_exists(self, pg_unconnected):
+        """embedding 列已存在（如手工加列/半途状态）时也必须补 HNSW 索引。"""
+        mock_cur = self._setup_pg_for_migration(pg_unconnected, True, True)
+        pg_unconnected._run_migrations()
+        executes = [str(c[0][0]) for c in mock_cur.execute.call_args_list]
+        assert any("idx_memories_embedding" in s for s in executes)
+
     def test_migrations_idempotent(self, pg_unconnected):
         """两次调用 _run_migrations 第二次无变化。"""
         mock_cur = self._setup_pg_for_migration(pg_unconnected, True, True)
@@ -186,15 +204,20 @@ class TestRunMigrations:
 
         # Reset mock for second call
         mock_cur2 = MagicMock()
-        mock_cur2.fetchone.side_effect = [[True], [True], [True], ["jsonb"], [False], [True], [True]]
+        mock_cur2.fetchone.side_effect = [
+            [True], [True], [True], ["jsonb"], [False], [True], [True],
+            [True], [True], [True],
+        ]
         pg_unconnected._pool.getconn.return_value.cursor.return_value.__enter__.return_value = mock_cur2
 
         pg_unconnected._run_migrations()
         # 第二次调用只有 2 个 SELECT EXISTS（检查索引状态）
         # fetchone 被调用 2 次（每个 migration 检查一次），不应该有 DDL
+        # CREATE INDEX IF NOT EXISTS 本身幂等，只禁止非幂等 DDL
         ddl_calls = [
             str(c[0][0]) for c in mock_cur2.execute.call_args_list
-            if "CREATE INDEX" in str(c[0][0]) or "DROP INDEX" in str(c[0][0])
+            if ("CREATE INDEX" in str(c[0][0]) and "IF NOT EXISTS" not in str(c[0][0]))
+            or "DROP INDEX" in str(c[0][0])
         ]
         assert len(ddl_calls) == 0
 
