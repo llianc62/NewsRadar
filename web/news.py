@@ -410,12 +410,11 @@ async def media_proxy(path: str, request: Request):
 @router.post("/api/trigger/crawl")
 async def trigger_crawl(request: Request):
     """Manually trigger a crawl job. Returns 409 if a crawl is already running."""
-    queue = request.app.state.queues.get("crawl")
-    if queue is None:
+    scheduler = request.app.state.scheduler
+    if scheduler is None or not scheduler.has("Crawl"):
         return JSONResponse({"ok": False, "error": "not available"}, status_code=404)
 
-    lock = request.app.state.queues.get("crawl_lock")
-    if lock and lock.locked():
+    if scheduler.is_running("Crawl"):
         return JSONResponse({"ok": False, "error": "已有抓取任务正在执行"}, status_code=409)
 
     ns = request.app.state.notification_state
@@ -427,19 +426,18 @@ async def trigger_crawl(request: Request):
         notif["summary"] = summary
         ns.push_sse_event({"type": "update", "notification": dict(notif)})
 
-    await queue.put(on_complete)
+    await scheduler.trigger("Crawl", on_complete)
     return {"ok": True, "task": "crawl", "notif_id": notif["id"]}
 
 
 @router.post("/api/trigger/sync")
 async def trigger_sync(request: Request):
     """Manually trigger a cloud sync job. Returns 409 if a sync is already running."""
-    queue = request.app.state.queues.get("sync")
-    if queue is None:
+    scheduler = request.app.state.scheduler
+    if scheduler is None or not scheduler.has("Sync"):
         return JSONResponse({"ok": False, "error": "not available"}, status_code=404)
 
-    lock = request.app.state.queues.get("sync_lock")
-    if lock and lock.locked():
+    if scheduler.is_running("Sync"):
         return JSONResponse({"ok": False, "error": "已有同步任务正在执行"}, status_code=409)
 
     ns = request.app.state.notification_state
@@ -451,7 +449,7 @@ async def trigger_sync(request: Request):
         notif["summary"] = summary
         ns.push_sse_event({"type": "update", "notification": dict(notif)})
 
-    await queue.put(on_complete)
+    await scheduler.trigger("Sync", on_complete)
     return {"ok": True, "task": "sync", "notif_id": notif["id"]}
 
 

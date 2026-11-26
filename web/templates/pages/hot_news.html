@@ -58,14 +58,14 @@
               <span class="date-popover-section-label">快捷筛选</span>
               <div class="date-preset-grid">
                 {% set presets = [
-                  ('today',   '今日'),
-                  ('3days',   '近3天'),
-                  ('week',    '近一周'),
-                  ('month',   '近一月'),
-                  ('3months', '近三月'),
-                  ('year',    '近一年'),
-                  ('thisYear','今年'),
-                  ('all',     '全部'),
+                  ('today',     '今日'),
+                  ('yesterday', '昨日'),
+                  ('3days',     '近3天'),
+                  ('week',      '近一周'),
+                  ('month',     '近一个月'),
+                  ('3months',   '近三个月'),
+                  ('halfYear',  '近半年'),
+                  ('year',      '近一年'),
                 ] %}
                 {% for pid, plabel in presets %}
                 <button class="date-preset-btn{% if pid == 'today' %} today-btn{% endif %}" data-preset="{{ pid }}"
@@ -303,14 +303,14 @@ function initPresets() {
   var t = getToday();
   var todayStr = TODAY;
   PRESETS = {
-    today:    { from: todayStr,               to: todayStr },
-    '3days':  { from: dateToStr(addDays(t, -2)),  to: todayStr },
-    week:     { from: dateToStr(addDays(t, -6)),  to: todayStr },
-    month:    { from: dateToStr(addDays(t, -29)), to: todayStr },
-    '3months':{ from: dateToStr(addDays(t, -89)), to: todayStr },
-    year:     { from: dateToStr(addDays(t, -364)), to: todayStr },
-    thisYear: { from: todayStr.slice(0, 4) + '-01-01', to: todayStr },
-    all:      { from: '',                      to: '' },
+    today:     { from: todayStr,                     to: todayStr },
+    yesterday: { from: dateToStr(addDays(t, -1)),    to: dateToStr(addDays(t, -1)) },
+    '3days':   { from: dateToStr(addDays(t, -2)),    to: todayStr },
+    week:      { from: dateToStr(addDays(t, -6)),    to: todayStr },
+    month:     { from: dateToStr(addDays(t, -29)),   to: todayStr },
+    '3months': { from: dateToStr(addDays(t, -89)),   to: todayStr },
+    halfYear:  { from: dateToStr(addDays(t, -182)),  to: todayStr },
+    year:      { from: dateToStr(addDays(t, -364)),  to: todayStr },
   };
 
   // Show preset ranges in the popover
@@ -318,9 +318,7 @@ function initPresets() {
     var el = document.getElementById('preset-range-' + pid);
     if (!el) return;
     var p = PRESETS[pid];
-    if (pid === 'all') {
-      el.textContent = '不限';
-    } else if (p.from === p.to) {
+    if (p.from === p.to) {
       el.textContent = p.from;
     } else {
       el.textContent = p.from + ' → ' + p.to;
@@ -331,6 +329,7 @@ function initPresets() {
 // ── Navigation ──
 function navigateDate(from, to) {
   var params = new URLSearchParams(window.location.search);
+  params.delete('all');  // 退出「全部」模式（旧书签 ?all=1），否则后端会忽略日期参数
   if (from) params.set('date_from', from); else params.delete('date_from');
   if (to) params.set('date_to', to);       else params.delete('date_to');
   params.set('page', '1');
@@ -338,19 +337,8 @@ function navigateDate(from, to) {
 }
 
 function selectPreset(preset) {
-  if (preset === 'all') {
-    var params = new URLSearchParams(window.location.search);
-    params.delete('date_from');
-    params.delete('date_to');
-    params.set('all', '1');
-    params.set('page', '1');
-    window.location.search = params.toString();
-  } else {
-    var params = new URLSearchParams(window.location.search);
-    params.delete('all');
-    var p = PRESETS[preset];
-    if (p) navigateDate(p.from, p.to);
-  }
+  var p = PRESETS[preset];
+  if (p) navigateDate(p.from, p.to);
 }
 
 function applyCustomDate() {
@@ -603,6 +591,33 @@ function triggerSync() {
       showAppToast('同步触发失败', '网络错误，请检查连接后重试', 'fail');
     });
 }
+
+// ── Auto refresh：每 5 分钟重载，保留滚动位置（URL query 原样保留，筛选不丢） ──
+(function() {
+  var INTERVAL_MS = 5 * 60 * 1000;
+  var SCROLL_KEY = 'hot-news-scroll';
+  var cards = document.querySelector('.content-cards');
+
+  // 只消费上一轮自动刷新前存下的位置；正常进入/返回不还原
+  if (cards) {
+    cards.scrollTop = parseInt(sessionStorage.getItem(SCROLL_KEY), 10) || 0;
+    sessionStorage.removeItem(SCROLL_KEY);
+  }
+
+  var lastRefresh = Date.now();
+  function maybeReload() {
+    if (document.hidden || Date.now() - lastRefresh < INTERVAL_MS) return;
+    // 正在输入或开着日期面板时不打断，留到下一次
+    if (document.activeElement.matches('input, textarea') ||
+        document.getElementById('date-popover').classList.contains('is-visible')) return;
+    lastRefresh = Date.now();
+    if (cards) sessionStorage.setItem(SCROLL_KEY, cards.scrollTop);
+    location.reload();
+  }
+
+  setInterval(maybeReload, INTERVAL_MS);
+  document.addEventListener('visibilitychange', maybeReload);  // 后台标签页不刷，切回补刷
+})();
 
 // ── Init ──
 initPresets();

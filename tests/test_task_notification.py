@@ -33,16 +33,28 @@ def s3_config():
     }
 
 
+class _FakeScheduler:
+    """镜像 daemon.TaskScheduler 的触发接口，捕获 callback 供断言。"""
+
+    def __init__(self):
+        self.callbacks = {"Crawl": [], "Sync": []}
+
+    def has(self, name):
+        return name in self.callbacks
+
+    def is_running(self, name):
+        return False
+
+    async def trigger(self, name, callback=None):
+        self.callbacks[name].append(callback)
+
+
 @pytest.fixture
-def app_with_queues(db_mock, s3_config):
-    """Create app with mock queues for testing."""
-    import asyncio
-    queues = {
-        "crawl": asyncio.Queue(),
-        "sync": asyncio.Queue(),
-    }
-    app = create_app(db_mock, s3_config, queues=queues, crawler=None)
-    return app, queues
+def app_with_scheduler(db_mock, s3_config):
+    """Create app with a fake scheduler for testing."""
+    scheduler = _FakeScheduler()
+    app = create_app(db_mock, s3_config, scheduler=scheduler, crawler=None)
+    return app, scheduler
 
 
 class TestAddNotification:
@@ -85,8 +97,8 @@ class TestAddNotification:
 class TestMarkAllRead:
     """Tests for POST /api/notifications/mark-all-read."""
 
-    def test_mark_all_read(self, app_with_queues):
-        app, _ = app_with_queues
+    def test_mark_all_read(self, app_with_scheduler):
+        app, _ = app_with_scheduler
         client = _make_test_client(app)
         ns = app.state.notification_state
 
@@ -103,10 +115,10 @@ class TestMarkAllRead:
 
 
 class TestTriggerEndpoints:
-    """Tests for POST /api/trigger/{crawl,sync} with queue channels."""
+    """Tests for POST /api/trigger/{crawl,sync} with scheduler."""
 
-    def test_trigger_crawl_puts_callback_on_queue(self, app_with_queues):
-        app, queues = app_with_queues
+    def test_trigger_crawl_puts_callback_on_scheduler(self, app_with_scheduler):
+        app, scheduler = app_with_scheduler
         client = _make_test_client(app)
         ns = app.state.notification_state
 
@@ -117,21 +129,18 @@ class TestTriggerEndpoints:
         assert body["task"] == "crawl"
         assert "notif_id" in body
 
-        # Queue should have exactly 1 item (the callback closure)
-        assert not queues["crawl"].empty()
+        # Scheduler should have captured exactly 1 callback
+        cbs = scheduler.callbacks["Crawl"]
+        assert len(cbs) == 1
+        assert callable(cbs[0])
 
-        # Consume the callback and verify it's callable
-        cb = queues["crawl"].get_nowait()
-        assert callable(cb)
-
-        # Call it with success and verify notification updates
-        cb(True, "抓取完成，共 23 条新闻")
+        cbs[0](True, "抓取完成，共 23 条新闻")
         notif = ns._notifications[0]
         assert notif["status"] == "completed"
         assert notif["summary"] == "抓取完成，共 23 条新闻"
 
-    def test_trigger_sync_puts_callback_on_queue(self, app_with_queues):
-        app, queues = app_with_queues
+    def test_trigger_sync_puts_callback_on_scheduler(self, app_with_scheduler):
+        app, scheduler = app_with_scheduler
         client = _make_test_client(app)
         ns = app.state.notification_state
 
@@ -141,24 +150,24 @@ class TestTriggerEndpoints:
         assert body["ok"] is True
         assert body["task"] == "sync"
 
-        assert not queues["sync"].empty()
-        cb = queues["sync"].get_nowait()
-        assert callable(cb)
+        cbs = scheduler.callbacks["Sync"]
+        assert len(cbs) == 1
+        assert callable(cbs[0])
 
-        cb(False, "Connection refused")
+        cbs[0](False, "Connection refused")
         notif = ns._notifications[0]
         assert notif["status"] == "failed"
         assert notif["summary"] == "Connection refused"
 
-    def test_trigger_without_queue_returns_404(self, db_mock, s3_config):
-        app = create_app(db_mock, s3_config, queues=None, crawler=None)
+    def test_trigger_without_scheduler_returns_404(self, db_mock, s3_config):
+        app = create_app(db_mock, s3_config, scheduler=None, crawler=None)
         client = _make_test_client(app)
 
         resp = client.post("/api/trigger/crawl")
         assert resp.status_code == 404
 
-    def test_trigger_crawl_creates_notification_with_correct_structure(self, app_with_queues):
-        app, _ = app_with_queues
+    def test_trigger_crawl_creates_notification_with_correct_structure(self, app_with_scheduler):
+        app, _ = app_with_scheduler
         client = _make_test_client(app)
         ns = app.state.notification_state
 
@@ -182,20 +191,20 @@ class TestSSE:
     route level rather than through live HTTP streaming.
     """
 
-    def test_sse_endpoint_routes_correctly(self, app_with_queues):
+    def test_sse_endpoint_routes_correctly(self, app_with_scheduler):
         """SSE route is registered with the app."""
-        app, _ = app_with_queues
+        app, _ = app_with_scheduler
         routes = [
             r for r in app.routes
             if hasattr(r, "path") and r.path == "/api/notifications/stream"
         ]
         assert len(routes) == 1
 
-    def test_sse_endpoint_has_correct_streaming_response_type(self, app_with_queues):
+    def test_sse_endpoint_has_correct_streaming_response_type(self, app_with_scheduler):
         """The SSE route uses StreamingResponse with correct media type."""
         from starlette.responses import StreamingResponse
 
-        app, _ = app_with_queues
+        app, _ = app_with_scheduler
         route = next(
             r for r in app.routes
             if hasattr(r, "path") and r.path == "/api/notifications/stream"
