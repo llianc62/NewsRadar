@@ -5,7 +5,7 @@ Factory function ``create_app()`` assembles the application:
 1. Lifespan (DB connect/close)
 2. FastAPI app creation
 3. Static file mount + Cache-Control middleware
-4. ``app.state`` initialization (db, queues, media_storage, crawler, agent_config)
+4. ``app.state`` initialization (db, scheduler, media_storage, crawler, agent_config)
 5. ``include_router(news_router)`` — always registered
 6. ``include_router(agent_router)`` — always registered
 7. Return app
@@ -27,7 +27,7 @@ WEB_DIR = Path(__file__).parent
 STATIC_DIR = WEB_DIR / "static"
 
 
-def create_app(db, s3_config: dict, queues=None, crawler=None,
+def create_app(db, s3_config: dict, scheduler=None, crawler=None,
                agent_config=None,
                tool_registry=None, agent_factory=None,
                base_prompt: str = ""):
@@ -36,8 +36,8 @@ def create_app(db, s3_config: dict, queues=None, crawler=None,
     Args:
         db: A connected :class:`storage.postgres.PostgreSQL` instance.
         s3_config: S3 config dict for the ``/media/`` image proxy.
-        queues: Optional dict of ``asyncio.Queue`` for manual trigger +
-                notification callback. Keys: ``"crawl"``, ``"sync"``.
+        scheduler: Optional :class:`daemon.TaskScheduler` for manual trigger
+                + notification callback.
         crawler: Optional :class:`news.crawler.Crawler` instance for
                 refetch API.
         agent_config: Optional full config dict. When present and contains
@@ -76,7 +76,7 @@ def create_app(db, s3_config: dict, queues=None, crawler=None,
                 response.headers["Cache-Control"] = "public, max-age=86400"
         return response
 
-    app.state.queues = queues or {}
+    app.state.scheduler = scheduler
 
     # Media storage — S3 when configured, local filesystem otherwise
     if any(s3_config.get(k) for k in (

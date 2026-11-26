@@ -1908,6 +1908,50 @@ class PostgreSQL:
                 row = cur.fetchone()
                 return row[0] if row else None
 
+    def get_missing_content_articles(self, days: int, limit: int) -> List[Dict[str, Any]]:
+        """Return recent content-less articles that have NO pending/failed
+        content_fetch task — the backfill candidates.
+
+        排除 pending(已排队)与 failed(重试打满)两类记录:pending 不需要
+        重复排队,failed 若每轮重新记录会让退避失效。**completed 记录不
+        作为跳过依据** —— 旧版"先标完成、后落库"在 persist 被中断时会留下
+        "任务 completed 但正文为空"的孤儿,必须能被补录自愈。按天窗口与
+        :meth:`cleanup_expired_failures` 的保留期对齐,任务清理后文章
+        也同步出窗,不会反复补录。
+        """
+        sql = """SELECT url, source_id, source_type, source_name, title,
+                        guid, mobile_url, published_at, rank
+                 FROM news_articles
+                 WHERE (content IS NULL OR content = '')
+                   AND COALESCE(url, '') != ''
+                   AND created_at >= NOW() - make_interval(days => %s)
+                   AND NOT EXISTS (
+                       SELECT 1 FROM failed_tasks ft
+                       WHERE ft.task_type = 'content_fetch'
+                         AND ft.context->>'url' = news_articles.url
+                         AND ft.status IN ('pending', 'failed')
+                   )
+                 ORDER BY created_at DESC
+                 LIMIT %s"""
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, (days, limit))
+                rows = cur.fetchall()
+                return [
+                    {
+                        "url": r[0],
+                        "source_id": r[1],
+                        "source_type": r[2],
+                        "source_name": r[3],
+                        "title": r[4],
+                        "guid": r[5],
+                        "mobile_url": r[6],
+                        "published_at": str(r[7]) if r[7] else "",
+                        "rank": r[8] or 0,
+                    }
+                    for r in rows
+                ]
+
     def get_pending_failures(
         self,
         task_type: Optional[str] = None,

@@ -11,6 +11,7 @@ import logging
 import os
 import subprocess
 import time
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from .agent import DefaultAgent
@@ -250,6 +251,16 @@ class AgentFactory:
             namespace=kb.namespace or "",
         )
         return engine, kb.namespace or None
+
+
+def load_base_prompt() -> str:
+    """读取系统级基座提示词 ``agent/Agent.md``（缺失返回空串）。"""
+    path = Path(__file__).parent / "Agent.md"
+    if not path.exists():
+        return ""
+    text = path.read_text(encoding="utf-8").strip()
+    print("[Agent] Base prompt loaded from agent/Agent.md.")
+    return text
 
 
 async def start_mcp_server(mcp_cfg: dict) -> subprocess.Popen:

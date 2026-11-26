@@ -160,6 +160,8 @@ All fetchers return `list[dict]` — flat list of standardised item dicts. Failu
 
 - `failed_tasks` 表记录失败的 content_fetch 和 image_download，带 `max_retry` 和 `retry_times`，context 含 `error` 失败原因
 - `retry_failed_tasks()` 每轮开始先清理超过 `failure_retention_days`（默认 7 天）的过期任务（全状态），再重试 pending 任务，成功标记 completed，失败递增 retry_times（打满转 `failed` 永久排除）
+- **无正文补录（backfill）**：`_backfill_missing_content_failures()` 在重试 pending 之后跑，用 `get_missing_content_articles()`（反连接 `NOT EXISTS`）找出「近 7 天无正文 **且** failed_tasks 无 pending/failed content_fetch 记录」的孤儿 URL（覆盖 daemon 关停期间不记表的失败 + 解析失败 + 「completed 但正文从未落库」的历史孤儿），逐条 `record_failure` 后立即 `_retry_one_content_fetch` 补抓。只排除 pending（已排队）与 failed（重试打满，避免每轮重锤、退避失效），**completed 不作为跳过依据**——旧版「先标完成、后落库」在 persist 被中断时会留下永久空正文
+- **重试标记时机**：`_retry_one_content_fetch` 下载成功**不立即** `mark_failure_completed`，而是返回 `(item, task_id)`；`retry_failed_tasks` 在 `enrich_content` + `persist` 成功之后才批量标 completed。persist 抛异常时任务保持 pending 下轮重试，避免「任务 completed、正文丢失」的静默孤儿
 - 重试批量上限 `retry_batch_size`（默认 200），`ORDER BY created_at DESC` 新任务优先；重试循环 per-task 异常隔离，单条坏任务只跳过不炸整轮
 - `mark_failure_retried` 撞唯一键冲突（同 URL 已有另一条 pending）自动降级标 completed 让位
 - image 重试必须在 content 重试 + persist 之后执行（需要文章已在 DB 中才能 UPDATE 图片路径）
