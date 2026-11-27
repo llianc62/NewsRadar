@@ -314,6 +314,41 @@ class TestToolRoutes:
         assert resp.json()["tools"] == []
 
 
+class TestMemoryTriggerWiring:
+    """create_session → memory_trigger.open（mock db，非 integration）。"""
+
+    def test_create_session_opens_trigger(self, db, mock_cursor):
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+
+        from agent.memory_extract import MemoryExtractTrigger
+        from web.app import create_app
+
+        mock_cursor.fetchone.return_value = [42]
+        app = create_app(db, {}, agent_config={})
+        trigger = MagicMock(spec=MemoryExtractTrigger)
+        app.state.agent_factory = SimpleNamespace(memory_trigger=trigger)
+
+        resp = TestClient(app).post("/api/agent/sessions")
+
+        assert resp.status_code == 200
+        assert resp.json()["id"] == 42
+        trigger.open.assert_called_once_with(42)
+
+    def test_create_session_skips_without_factory(self, db, mock_cursor):
+        """app.state 无 agent_factory → 静默跳过，不抛错。"""
+        from web.app import create_app
+
+        mock_cursor.fetchone.return_value = [7]
+        app = create_app(db, {}, agent_config={})
+        assert not hasattr(app.state, "agent_factory")
+
+        resp = TestClient(app).post("/api/agent/sessions")
+
+        assert resp.status_code == 200
+        assert resp.json()["id"] == 7
+
+
 @pytest.mark.integration
 class TestAgentWebSocket:
     """Integration tests for /api/agent/ws WebSocket endpoint."""
