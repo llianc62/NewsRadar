@@ -190,16 +190,6 @@ class TestSaveAgentMessage:
 
 
 class TestMemoryLayering:
-    def test_latest_agent_messages_picks_latest_other_session(self, pg_agent):
-        mock_cursor = pg_agent._pool.getconn.return_value.cursor.return_value.__enter__.return_value
-        # fetchone 有值才会执行第二条(取该会话全部行)语句
-        mock_cursor.fetchone.return_value = (7,)
-        pg_agent.get_latest_agent_messages("agent-1", exclude_session_id=9)
-        sql, params = capture_sql(mock_cursor)
-        # 第二条语句必须带 per-agent 隔离过滤,防止串入其他 agent 的消息
-        assert "session_id = %s AND agent_id = %s" in sql
-        assert params == (7, "agent-1")
-
     def test_recent_memories_filters_and_orders(self, pg_agent):
         mock_cursor = pg_agent._pool.getconn.return_value.cursor.return_value.__enter__.return_value
         pg_agent.get_recent_memories("__user__", limit=3)
@@ -207,7 +197,14 @@ class TestMemoryLayering:
         assert "memory_id = %s" in sql
         assert "ORDER BY created_at DESC" in sql
         assert "LIMIT %s" in sql
-        assert params == ("__user__", 3)
+        assert params == ("__user__", None, None, 3)
+
+    def test_recent_memories_filters_memory_type(self, pg_agent):
+        mock_cursor = pg_agent._pool.getconn.return_value.cursor.return_value.__enter__.return_value
+        pg_agent.get_recent_memories("m1", limit=1, memory_type="summary")
+        sql, params = capture_sql(mock_cursor)
+        assert "memory_type = %s" in sql
+        assert params == ("m1", "summary", "summary", 1)
 
     def test_recent_memories_rejects_removed_exclude_param(self, pg_agent):
         """「历史记忆 top5」块删除后 exclude_session_id 已无调用方,参数已移除。"""

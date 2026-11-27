@@ -215,7 +215,7 @@ class AgentFactory:
         """按 ``memory_type`` 装配记忆模块。
 
         ``"short"`` -> 会话级 ``ShortTermMemory``（默认助手，也读全局画像）；
-        否则角色级 ``LongTermMemory``（含跨会话回顾与角色记忆）。
+        否则角色级 ``LongTermMemory``（含上一会话小结与角色记忆）。
         两者都持 ``db``，并注入语义检索用的 embedding 客户端。
         """
         if defn.memory_type == "short":
@@ -229,8 +229,7 @@ class AgentFactory:
         return LongTermMemory(
             self._db, PgMemoryStorage(self._db, defn.id),
             memory_id=defn.id, window_size=self._window_size,
-            agent_id=defn.id, recall_max_chars=self._recall_max_chars,
-            embedding=self._embedding_client,
+            agent_id=defn.id, embedding=self._embedding_client,
         )
 
     def _full_prompt(self, defn: AgentDefinition) -> str:

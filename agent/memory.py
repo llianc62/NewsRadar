@@ -403,48 +403,47 @@ class PgMemoryStorage(MemoryStorage):
 
 # ── LongTermMemory ─────────────────────────────────────────────
 
+# 小结注入侧保险:摘要存库不截断,仅注入时保尾截断兜底
+_SUMMARY_INJECT_CAP = 2000
+
 
 class LongTermMemory(ShortTermMemory):
     """长期记忆（角色记忆）-- 继承 ShortTerm,叠加跨会话注入块。
 
     加载（build/activate 时总是执行）:
-    - 「上一会话回顾」(order=7): 该角色最近其他会话的完整转写,按字符封顶保尾截断。
-    - 「历史记忆」(order=8): 该 memory_id 最近 5 条记忆,排除 top-1 会话去重。
+    - 「上一会话小结」(order=7): 该角色最近一条 ``memory_type='summary'`` 记忆,
+      超长时按 ``_SUMMARY_INJECT_CAP`` 保尾截断。
+    - 「用户画像」(order=8): 全局画像最近 3 条(由 ShortTermMemory.load 注入)。
     跨会话内容只进 ``ctx.memories``,``ctx.messages`` 保持本会话纯净(显示/水位零改动)。
     每轮 ``load_turn`` 按输入检索「相关记忆」(order=10),范围覆盖该 memory_id 全部会话。
 
-    提炼不在 save 路径(移至 daemon 定时任务)。
+    提炼不在 save 路径(由 daemon 定时任务 / MemoryExtractTrigger 写入)。
     """
 
     def __init__(self, db, mem_storage, memory_id: str, window_size: int = 20,
-                 agent_id: str = "0", recall_max_chars: int = 6000,
-                 embedding=None):
+                 agent_id: str = "0", embedding=None):
         super().__init__(db, window_size, agent_id,
                          mem_storage=mem_storage, embedding=embedding)
         self._memory_id = memory_id
-        self._recall_max_chars = recall_max_chars
 
     async def load(self, ctx):
         await super().load(ctx)  # ctx.messages 只装本会话
-        sid = self._parse_session_id(ctx.session_id)
-        if sid is None:
-            return
-
-        # 1) 上一会话回顾（用户画像块由 ShortTermMemory.load 注入 order=8）
-        rows = await asyncio.to_thread(
-            self._db.get_latest_agent_messages, self._agent_id, sid
-        )
-        if rows:
-            text = "\n".join(
-                f"用户: {r['content']}" if r["role"] == "user"
-                else f"助手: {r['content']}"
-                for r in rows
+        # 上一会话小结（用户画像块由 ShortTermMemory.load 注入 order=8）
+        try:
+            rows = await asyncio.to_thread(
+                self._db.get_recent_memories, self._memory_id, 1, "summary"
             )
-            if len(text) > self._recall_max_chars > 0:
-                text = "…[较早部分已省略]\n" + text[-self._recall_max_chars:]
-            ctx.memories.append(MemoryBlock(
-                title="上一会话回顾", content=text, source="memory", order=7,
-            ))
+        except Exception as e:
+            logger.warning("session summary load failed: %s", e)
+            return
+        if not rows:
+            return
+        text = rows[0]["content"]
+        if len(text) > _SUMMARY_INJECT_CAP:
+            text = "…[前段省略]\n" + text[-_SUMMARY_INJECT_CAP:]
+        ctx.memories.append(MemoryBlock(
+            title="上一会话小结", content=text, source="memory", order=7,
+        ))
 
     async def load_turn(self, ctx) -> None:
         """每轮相关记忆检索（全局画像 + 当前角色，语义优先/词面兜底）。

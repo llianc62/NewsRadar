@@ -371,7 +371,7 @@ class TestAgentFactoryBuild:
         assert isinstance(agent.memory, LongTermMemory)
         assert agent.memory._memory_id == defn.id
         assert agent.memory._agent_id == defn.id
-        assert agent.memory._recall_max_chars == 1234
+        assert not hasattr(agent.memory, "_recall_max_chars")
         assert agent.memory._window_size == 7
         assert agent.memory._mem_storage._memory_id == defn.id
         # 压缩参数落在 Agent(→ Context)
@@ -714,12 +714,14 @@ class _StubLLM:
             yield AIMessageChunk(content=self.reply[i:i + 4])
 
 
-def _e2e_db(this_rows=None, prior_rows=None, facts=None) -> MagicMock:
+def _e2e_db(this_rows=None, summary=None, facts=None) -> MagicMock:
     """Fake db:只提供 LongTermMemory.load/save 触及的方法。"""
     db = MagicMock()
     db.get_agent_messages.return_value = this_rows or []
-    db.get_latest_agent_messages.return_value = prior_rows or []
-    db.get_recent_memories.return_value = facts or []
+    # 画像查询 (USER_MEMORY_ID, 3) 与小结查询 (memory_id, 1, "summary") 分派
+    db.get_recent_memories.side_effect = lambda memory_id, limit=5, memory_type=None: (
+        (summary or []) if memory_type == "summary" else (facts or [])
+    )
     # 向量库为空（回填未完成）→ 加载侧应落词面检索兜底
     db.search_memories_semantic.return_value = []
     db.get_agent_knowledge.return_value = None
@@ -746,10 +748,10 @@ async def test_role_agent_full_chain():
             {"role": "user", "content": "本会话问题"},
             {"role": "assistant", "content": "本会话回答"},
         ],
-        prior_rows=[
-            {"session_id": 7, "role": "user", "content": "旧会话问题"},
-            {"session_id": 7, "role": "assistant", "content": "旧会话回答"},
-        ],
+        summary=[{
+            "memory_type": "summary",
+            "content": "旧会话小结：用户在问白酒。",
+        }],
     )
     factory = AgentFactory(
         _models_cfg(), db, Registry(), base_prompt="# 基座提示",
@@ -814,15 +816,14 @@ async def test_role_agent_full_chain():
 
 
 @pytest.mark.asyncio
-async def test_role_agent_prior_session_recall_e2e():
-    """上一会话内容只经 ctx.memories 注入 LLM,ctx.messages 保持纯净。"""
+async def test_role_agent_prior_session_summary_e2e():
+    """上一会话小结只经 ctx.memories 注入 LLM,ctx.messages 保持纯净。"""
     db = _e2e_db(
         this_rows=[],
-        prior_rows=[
-            {"session_id": 7, "role": "user", "content": "上一会话问题一"},
-            {"session_id": 7, "role": "assistant", "content": "上一会话回答一"},
-            {"session_id": 7, "role": "user", "content": "上一会话问题二"},
-        ],
+        summary=[{
+            "memory_type": "summary",
+            "content": "上一会话询问白酒板块，计划持续跟踪龙头。",
+        }],
     )
     factory = AgentFactory(_models_cfg(), db, Registry(), base_prompt="# 基座提示")
     defn = AgentDefinition(id="agent-9", name="巴菲特", system_prompt="你是巴菲特")
@@ -830,17 +831,16 @@ async def test_role_agent_prior_session_recall_e2e():
 
     await agent.activate("5")
 
-    # 跨会话轮次不得进入 ctx.messages
+    # 跨会话内容不得进入 ctx.messages
     assert agent._ctx.messages == []
 
     msgs = agent.executor._build_llm_messages(agent._ctx)
     recall = [
         m for m in msgs
-        if m["role"] == "system" and "上一会话回顾" in m["content"]
+        if m["role"] == "system" and "上一会话小结" in m["content"]
     ]
     assert len(recall) == 1
-    assert "上一会话问题二" in recall[0]["content"]
-    assert "上一会话回答一" in recall[0]["content"]
+    assert "计划持续跟踪龙头" in recall[0]["content"]
 
     # LLM 收到的 user/assistant 消息里没有上一会话原文
     for m in msgs:
