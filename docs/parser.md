@@ -9,18 +9,17 @@ news/parser/
 ├── __init__.py          # 导出 registry 单例
 ├── parser.py            # HtmlParser 基类（~347 行）
 ├── registry.py          # Registry — source_id/hostname 路由
-└── sites/               # 12 个站点特定解析器
+└── sites/               # 站点特定解析器
     ├── __init__.py      # 注册所有站点解析器
     ├── wallstreetcn.py  # 华尔街见闻（~261 行）
     ├── thepaper.py      # 澎湃新闻（~257 行）
-    ├── zaobao.py        # 早报（~234 行）
+    ├── zaobao.py        # 早报（~192 行）
     ├── cls.py           # 财联社（~206 行）
     ├── ithome.py        # IT之家（~118 行）
     ├── cankaoxiaoxi.py  # 参考消息（~88 行）
     ├── ifeng.py         # 凤凰网（~79 行）
     ├── fastbull.py      # Fastbull（~32 行）
     ├── sspai.py         # 少数派（~9 行）
-    ├── kaopu.py         # 靠谱新闻（~9 行）
     └── juejin.py        # 掘金（~9 行）
 ```
 
