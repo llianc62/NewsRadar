@@ -360,7 +360,6 @@ class TestAgentFactoryBuild:
             models, db, make_registry([]),
             window_size=7, compress_threshold=0.6,
             compress_target=0.4, min_window=1,
-            recall_max_chars=1234,
         )
         defn = AgentDefinition(
             id="agent-comp", name="Comp Agent", system_prompt="x",
@@ -371,7 +370,6 @@ class TestAgentFactoryBuild:
         assert isinstance(agent.memory, LongTermMemory)
         assert agent.memory._memory_id == defn.id
         assert agent.memory._agent_id == defn.id
-        assert not hasattr(agent.memory, "_recall_max_chars")
         assert agent.memory._window_size == 7
         assert agent.memory._mem_storage._memory_id == defn.id
         # 压缩参数落在 Agent(→ Context)
