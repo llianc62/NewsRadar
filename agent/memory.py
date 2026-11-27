@@ -30,7 +30,7 @@ def _user_profile_block(db, k: int = 3) -> MemoryBlock | None:
     if db is None:
         return None
     try:
-        mems = db.get_recent_memories(USER_MEMORY_ID, k)
+        mems = db.get_recent_memories(USER_MEMORY_ID, k, "fact")
     except Exception as e:
         logger.warning("user profile load failed: %s", e)
         return None
@@ -166,7 +166,7 @@ class ShortTermMemory(Memory):
 
     async def load(self, ctx):
         self._saved_up_to = 0  # 入口复位:ctx 即将整体重建,旧水位作废
-        # 全局用户画像（默认助手也读；无角色记忆/回顾块）
+        # 全局用户画像（默认助手也读；无角色记忆/上一会话小结块）
         block = await asyncio.to_thread(_user_profile_block, self._db)
         if block is not None:
             ctx.memories.append(block)
@@ -439,6 +439,7 @@ class LongTermMemory(ShortTermMemory):
         if not rows:
             return
         text = rows[0]["content"]
+        # shortcut: 多子批会话各产一条 summary，load 只注入最新一条，早批上下文不跨会话
         if len(text) > _SUMMARY_INJECT_CAP:
             text = "…[前段省略]\n" + text[-_SUMMARY_INJECT_CAP:]
         ctx.memories.append(MemoryBlock(

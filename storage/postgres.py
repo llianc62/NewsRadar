@@ -754,7 +754,7 @@ class PostgreSQL:
                        FROM agent_memories
                        WHERE memory_id = %s
                          AND (%s IS NULL OR memory_type = %s)
-                       ORDER BY created_at DESC
+                       ORDER BY created_at DESC, id DESC
                        LIMIT %s""",
                     (memory_id, memory_type, memory_type, limit),
                 )

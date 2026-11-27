@@ -411,7 +411,8 @@ async def test_long_load_injects_user_profile_block(mock_db, mock_mem_storage):
     ctx = Context(session_id="1", user_input="")
     await m.load(ctx)
 
-    assert (USER_MEMORY_ID, 3) in [c.args for c in mock_db.get_recent_memories.call_args_list]
+    assert (USER_MEMORY_ID, 3, "fact") in [
+        c.args for c in mock_db.get_recent_memories.call_args_list]
     titles = [b.title for b in ctx.memories]
     assert titles.count("用户画像") == 1
     block = next(b for b in ctx.memories if b.title == "用户画像")
@@ -433,7 +434,7 @@ async def test_long_load_no_prior_session_no_blocks(mock_db, mock_mem_storage):
     assert "上一会话小结" not in titles
     assert "用户画像" not in titles
     assert [c.args for c in mock_db.get_recent_memories.call_args_list] == [
-        (USER_MEMORY_ID, 3), ("m1", 1, "summary"),
+        (USER_MEMORY_ID, 3, "fact"), ("m1", 1, "summary"),
     ]
 
 
@@ -554,7 +555,26 @@ async def test_short_load_injects_user_profile(mock_db):
     block = next(b for b in ctx.memories if b.title == "用户画像")
     assert block.order == 8
     assert "用户偏好价投" in block.content
-    assert mock_db.get_recent_memories.call_args_list[-1].args == (USER_MEMORY_ID, 3)
+    assert mock_db.get_recent_memories.call_args_list[-1].args == (
+        USER_MEMORY_ID, 3, "fact")
+
+
+@pytest.mark.asyncio
+async def test_short_load_profile_excludes_summary_rows(mock_mem_storage):
+    """__user__ 下的会话小结（memory_type='summary'）不得注入用户画像块。"""
+    db = MagicMock()
+    db.get_agent_messages.return_value = []
+    rows = [{"memory_type": "summary", "content": "纯助手会话小结"}]
+
+    def dispatch(memory_id, limit=5, memory_type=None):
+        return [r for r in rows
+                if memory_type is None or r["memory_type"] == memory_type]
+
+    db.get_recent_memories.side_effect = dispatch
+    ctx = Context(session_id="1")
+    await ShortTermMemory(db).load(ctx)
+
+    assert "用户画像" not in {b.title for b in ctx.memories}
 
 
 @pytest.mark.asyncio
