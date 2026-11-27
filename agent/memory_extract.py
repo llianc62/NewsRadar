@@ -373,3 +373,61 @@ async def extract_new_memories(
 
     await _backfill_embeddings(db, embedding)
     return total
+
+
+# drain 单次触发的 pass 上限：正常场景一两轮即空
+_DRAIN_MAX_PASSES = 20
+
+
+class MemoryExtractTrigger:
+    """会话生命周期 → 提炼触发器。open/switch/close 统一走 _schedule。
+
+    fire-and-forget：调用方只拿到 ``asyncio.Task``，绝不 await 提炼本身，
+    提炼永远不在请求路径同步等待。任务间用 ``asyncio.Lock`` 串行，
+    后到者等锁后重扫积压，通常扫到空即返回。
+    """
+
+    def __init__(self, db, models_config: dict, embedding=None, llm_chat=None):
+        self._db = db
+        self._models_config = models_config
+        self._embedding = embedding
+        self._llm_chat = llm_chat      # 测试注入口，生产为 None
+        self._lock = asyncio.Lock()
+
+    def open(self, session_id: int) -> asyncio.Task:
+        return self._schedule("open", session_id, None)
+
+    def switch(self, session_id: int) -> asyncio.Task:
+        return self._schedule("switch", session_id, None)
+
+    def close(
+        self, session_id: int, wait_for: asyncio.Task | None = None,
+    ) -> asyncio.Task:
+        """``wait_for`` 为本轮对话任务；先等它落库再扫，避免读到半截消息。"""
+        return self._schedule("close", session_id, wait_for)
+
+    def _schedule(self, reason, session_id, wait_for) -> asyncio.Task:
+        return asyncio.create_task(self._run(reason, session_id, wait_for))
+
+    async def _run(self, reason, session_id, wait_for) -> None:
+        if wait_for is not None:
+            try:
+                await wait_for
+            except (asyncio.CancelledError, Exception):
+                # 断开/失败的任务不代表消息没落库；游标兜底，照常扫
+                pass
+        async with self._lock:
+            for _ in range(_DRAIN_MAX_PASSES):
+                pending = await asyncio.to_thread(
+                    self._db.get_sessions_with_new_messages)
+                if not pending:
+                    return
+                logger.info(
+                    "memory extract trigger fired (%s, session=%s): "
+                    "%d session(s) pending",
+                    reason, session_id, len(pending))
+                await extract_new_memories(
+                    self._db, self._models_config,
+                    llm_chat=self._llm_chat, embedding=self._embedding)
+        # shortcut: drain 上限 20 pass，超过说明 commit 层卡死，留给下次触发；
+        # 降级推游标保证正常场景必然抽干
