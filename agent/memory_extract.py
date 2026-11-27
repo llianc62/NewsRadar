@@ -248,7 +248,7 @@ async def _backfill_embeddings(db, embedding) -> None:
 
 
 async def extract_new_memories(
-    db, models_config: dict, llm_chat=None, embedding=None, stop_event=None,
+    db, models_config: dict, llm_chat=None, embedding=None,
 ) -> int:
     """按 session 游标提炼新消息为 ``agent_memories`` 记录。返回值 = 写入行数（fact + summary）。
 
@@ -261,8 +261,6 @@ async def extract_new_memories(
             None 时内部用 ModelHub default。
         embedding: 语义检索用的 embedding 客户端（同步 ``embed`` 接口）；
             None 时 fact/summary 的 embedding 置 NULL，靠回填兜底。
-        stop_event: daemon 关闭信号(``threading.Event``);置位后不再开始
-            下一个 session。已完成的 session 按游标落库,下次续跑。
     """
     sessions = await asyncio.to_thread(db.get_sessions_with_new_messages)
     if not sessions:
@@ -276,9 +274,6 @@ async def extract_new_memories(
 
     total = 0
     for entry in sessions:
-        if stop_event is not None and stop_event.is_set():
-            logger.info("memory extract stopped by shutdown signal")
-            break
         session_id = entry["session_id"]
         try:
             rows = await asyncio.to_thread(
@@ -393,6 +388,8 @@ class MemoryExtractTrigger:
         self._embedding = embedding
         self._llm_chat = llm_chat      # 测试注入口，生产为 None
         self._lock = asyncio.Lock()
+        # 强引用在跑的任务：asyncio 只持弱引用，不显式持有会被 GC 掉
+        self._tasks: set[asyncio.Task] = set()
 
     def open(self, session_id: int) -> asyncio.Task:
         return self._schedule("open", session_id, None)
@@ -407,9 +404,12 @@ class MemoryExtractTrigger:
         return self._schedule("close", session_id, wait_for)
 
     def _schedule(self, reason, session_id, wait_for) -> asyncio.Task:
-        return asyncio.create_task(
+        task = asyncio.create_task(
             self._run(reason, session_id, wait_for),
             name=f"memory-extract-{reason}")
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return task
 
     async def _run(self, reason, session_id, wait_for) -> None:
         if wait_for is not None:
@@ -436,6 +436,14 @@ class MemoryExtractTrigger:
                     await extract_new_memories(
                         self._db, self._models_config,
                         llm_chat=self._llm_chat, embedding=self._embedding)
+                # for 正常结束 = 打满 _DRAIN_MAX_PASSES；再查一次确认仍有积压才告警
+                remaining = await asyncio.to_thread(
+                    self._db.get_sessions_with_new_messages)
+                if remaining:
+                    logger.warning(
+                        "memory extract drain hit %d passes, %d session(s) "
+                        "still pending (session=%s)",
+                        _DRAIN_MAX_PASSES, len(remaining), session_id)
         except Exception:
             # fire-and-forget: 失败只留日志，不能变成无人检索的 Task 异常
             logger.exception(

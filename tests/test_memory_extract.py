@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import threading
 from datetime import datetime
 
 import pytest
@@ -233,26 +232,6 @@ async def test_llm_failure_keeps_those_cursors_and_others_continue():
     n = await extract_new_memories(db, {}, llm_chat=llm_chat)
     assert n == 1
     assert [c[0] for c in db.commits] == [2]  # 失败会话游标不动
-
-
-@pytest.mark.asyncio
-async def test_stop_event_halts_between_sessions():
-    sessions = [
-        {"session_id": 1, "max_id": 2, "last_message_id": 0},
-        {"session_id": 2, "max_id": 2, "last_message_id": 0},
-    ]
-    row = {"id": 2, "session_id": 1, "role": "user", "agent_id": "0",
-           "content": "x", "created_at": T1}
-    db = FakeDB(sessions=sessions, messages={1: [row], 2: [row]})
-    ev = threading.Event()
-
-    async def llm_chat(messages_):
-        ev.set()
-        return json_reply(("user", "事实"))
-
-    n = await extract_new_memories(db, {}, llm_chat=llm_chat, stop_event=ev)
-    assert n == 1
-    assert len(db.commits) == 1
 
 
 @pytest.mark.asyncio
@@ -523,6 +502,41 @@ async def test_drain_until_empty():
     assert len(calls) == 1
     assert len(db.commits) == 1
     assert db.get_sessions_with_new_messages() == []   # 已移出积压
+
+
+@pytest.mark.asyncio
+async def test_drain_cap_warns_with_remaining(monkeypatch, caplog):
+    """drain 打满 pass 上限且仍有积压 → warning 带剩余 session 数。"""
+    monkeypatch.setattr("agent.memory_extract._DRAIN_MAX_PASSES", 2)
+
+    class NeverDrainsDB(FakeDB):
+        def commit_memory_extraction(self, session_id, last_message_id, records):
+            self.commits.append((session_id, last_message_id, records))  # 不清 backlog
+
+    sessions, messages = one_session(sid=79)
+    db = NeverDrainsDB(sessions=sessions, messages=messages)
+    trigger = MemoryExtractTrigger(db, {}, llm_chat=make_llm(json_reply()))
+
+    with caplog.at_level(logging.WARNING, logger="agent.memory_extract"):
+        await trigger.close(79)
+
+    assert any("drain hit 2 passes" in r.message for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_scheduled_task_strongly_referenced():
+    """任务在跑时由 _tasks 强引用（asyncio 只持弱引用），完成后自动清空。"""
+    sessions, messages = one_session()
+    trigger = MemoryExtractTrigger(
+        FakeDB(sessions=sessions, messages=messages), {},
+        llm_chat=make_llm(json_reply()))
+
+    task = trigger.open(5)
+    assert task in trigger._tasks
+
+    await task
+    await asyncio.sleep(0)              # done callback 经 call_soon 调度
+    assert trigger._tasks == set()
 
 
 @pytest.mark.asyncio
