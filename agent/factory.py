@@ -23,6 +23,7 @@ from .memory import (
     PgMemoryStorage,
     ShortTermMemory,
 )
+from .memory_extract import MemoryExtractTrigger
 from .model_hub import ModelHub
 from .data import AgentDefinition
 from .tools import Registry
@@ -117,6 +118,9 @@ class AgentFactory:
         self._recall_max_chars = recall_max_chars
         # 记忆/知识库共用的 embedding 客户端（无 key 时为 None → 词面兜底）
         self._embedding_client = self._build_embedding_client()
+        # web 层经 app.state.agent_factory.memory_trigger 消费
+        self.memory_trigger = MemoryExtractTrigger(
+            db, models_config, embedding=self._embedding_client)
 
     def _build_embedding_client(self):
         """按 ``KNOWLEDGE_EMBEDDING_*`` 构造 embedding 客户端；未配置返回 None。"""

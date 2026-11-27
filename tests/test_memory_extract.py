@@ -2,14 +2,20 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 import threading
 from datetime import datetime
 
 import pytest
 
 from agent.memory import USER_MEMORY_ID
-from agent.memory_extract import extract_new_memories
+from agent.memory_extract import (
+    MemoryExtractTrigger,
+    _commit_failures,
+    extract_new_memories,
+)
 
 T1 = datetime(2026, 11, 24, 10, 0, 0)
 T2 = datetime(2026, 11, 24, 10, 5, 0)
@@ -51,6 +57,10 @@ class FakeDB:
 
     def commit_memory_extraction(self, session_id, last_message_id, records):
         self.commits.append((session_id, last_message_id, records))
+        # 落库即推进游标:该 session 不再有积压(drain 测试依赖此行为)
+        self.sessions = [
+            s for s in self.sessions if s["session_id"] != session_id
+        ]
 
     def get_memories_without_embedding(self, limit):
         self.backfill_calls.append(limit)
@@ -467,3 +477,90 @@ async def test_char_budget_splits_batches():
     assert "用户: m1" in calls[0][1]["content"]
     assert "用户: m8" not in calls[0][1]["content"]    # 第一批不含第二批首条
     assert all(c[2] for c in db.commits)               # 每批 records 独立非空
+
+
+# ── MemoryExtractTrigger ─────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_close_awaits_pending_task(caplog):
+    """close 先等 wait_for 落库完再扫,不并发读取未落库的消息。"""
+    order = []
+
+    async def pending():
+        await asyncio.sleep(0.01)   # 若不 await wait_for,llm 会先跑
+        order.append("task-done")
+
+    sessions, messages = one_session()
+    db = FakeDB(sessions=sessions, messages=messages)
+
+    async def llm_chat(messages_):
+        order.append("llm")
+        return json_reply()
+
+    t = asyncio.get_running_loop().create_task(pending())
+    trigger = MemoryExtractTrigger(db, {}, llm_chat=llm_chat)
+
+    with caplog.at_level(logging.INFO, logger="agent.memory_extract"):
+        await trigger.close(5, wait_for=t)
+
+    assert order == ["task-done", "llm"]
+    assert db.since_calls                       # 等落库后才真正扫
+    assert len([r for r in caplog.records if "trigger fired" in r.message]) == 1
+
+
+@pytest.mark.asyncio
+async def test_drain_until_empty():
+    """commit 后 backlog 清空 → 单次 drain 只跑一遍 extract。"""
+    sessions, messages = one_session()
+    db = FakeDB(sessions=sessions, messages=messages)
+    calls = []
+    trigger = MemoryExtractTrigger(
+        db, {}, llm_chat=make_llm(json_reply(), calls))
+
+    await trigger.open(5)
+
+    assert len(calls) == 1
+    assert len(db.commits) == 1
+    assert db.get_sessions_with_new_messages() == []   # 已移出积压
+
+
+@pytest.mark.asyncio
+async def test_drain_terminates_on_commit_failures(caplog):
+    """commit 恒抛 → 第 3 pass 降级推游标,backlog 清空,drain 终止且 llm 恰好 3 次。"""
+    _commit_failures.clear()
+
+    class BrokenCommitDB(FakeDB):
+        def commit_memory_extraction(self, session_id, last_message_id, records):
+            if records:
+                raise RuntimeError("vector dimension mismatch")
+            super().commit_memory_extraction(
+                session_id, last_message_id, records)
+
+    sessions, messages = one_session(sid=78)
+    db = BrokenCommitDB(sessions=sessions, messages=messages)
+    calls = []
+    trigger = MemoryExtractTrigger(
+        db, {}, llm_chat=make_llm(json_reply(("user", "事实")), calls))
+
+    with caplog.at_level(logging.INFO, logger="agent.memory_extract"):
+        await trigger.close(78)
+
+    assert len(calls) == 3                      # 3 次失败后退化,不是无限
+    assert [c[2] for c in db.commits] == [[]]   # 仅第 3 pass 降级提交落地
+    assert len([r for r in caplog.records if "trigger fired" in r.message]) == 3
+
+
+@pytest.mark.asyncio
+async def test_serialized_by_lock():
+    """并发两次触发:第二次等锁后扫到空积压,llm 只调一次。"""
+    sessions, messages = one_session()
+    db = FakeDB(sessions=sessions, messages=messages)
+    calls = []
+    trigger = MemoryExtractTrigger(
+        db, {}, llm_chat=make_llm(json_reply(), calls))
+
+    await asyncio.gather(trigger.close(5), trigger.switch(5))
+
+    assert len(calls) == 1
+    assert len(db.commits) == 1
