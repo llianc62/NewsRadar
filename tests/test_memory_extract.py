@@ -564,3 +564,69 @@ async def test_serialized_by_lock():
 
     assert len(calls) == 1
     assert len(db.commits) == 1
+
+
+@pytest.mark.asyncio
+async def test_cancelling_trigger_propagates_and_leaves_waited_task_alive():
+    """取消触发任务:自身 cancelled 向上传播,不连带取消被等待的会话任务,也不提炼。"""
+    sessions, messages = one_session()
+    db = FakeDB(sessions=sessions, messages=messages)
+    calls = []
+
+    wait_for = asyncio.get_running_loop().create_future()
+    trigger = MemoryExtractTrigger(
+        db, {}, llm_chat=make_llm(json_reply(), calls))
+
+    task = trigger.close(5, wait_for=wait_for)
+    await asyncio.sleep(0)              # 让 _run 进入 await shield(wait_for)
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert not wait_for.cancelled()     # 被等待任务未被连带取消
+    assert calls == []                  # 未进入提炼
+    assert db.commits == []
+    wait_for.cancel()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_wait_for_still_drains():
+    """被等待的会话任务被取消(用户 stop):不传播取消,照常提炼。"""
+    sessions, messages = one_session()
+    db = FakeDB(sessions=sessions, messages=messages)
+    calls = []
+
+    async def pending():
+        await asyncio.sleep(1)
+
+    wait_for = asyncio.get_running_loop().create_task(pending())
+    trigger = MemoryExtractTrigger(
+        db, {}, llm_chat=make_llm(json_reply(), calls))
+
+    task = trigger.close(5, wait_for=wait_for)
+    await asyncio.sleep(0)              # 进入 await shield(wait_for)
+    wait_for.cancel()
+
+    await task                          # 触发任务不 cancelled,正常收尾
+
+    assert wait_for.cancelled()
+    assert len(calls) == 1
+    assert len(db.commits) == 1
+
+
+@pytest.mark.asyncio
+async def test_db_failure_logged_not_raised(caplog):
+    """DB 读取失败只留日志,不冒泡成无人检索的后台 Task 异常。"""
+
+    class BoomDB(FakeDB):
+        def get_sessions_with_new_messages(self):
+            raise RuntimeError("db down")
+
+    trigger = MemoryExtractTrigger(
+        BoomDB(), {}, llm_chat=make_llm(json_reply()))
+
+    with caplog.at_level(logging.ERROR, logger="agent.memory_extract"):
+        await trigger.open(5)           # 不得抛
+
+    assert any("failed" in r.message for r in caplog.records)

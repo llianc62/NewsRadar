@@ -407,27 +407,39 @@ class MemoryExtractTrigger:
         return self._schedule("close", session_id, wait_for)
 
     def _schedule(self, reason, session_id, wait_for) -> asyncio.Task:
-        return asyncio.create_task(self._run(reason, session_id, wait_for))
+        return asyncio.create_task(
+            self._run(reason, session_id, wait_for),
+            name=f"memory-extract-{reason}")
 
     async def _run(self, reason, session_id, wait_for) -> None:
         if wait_for is not None:
             try:
-                await wait_for
-            except (asyncio.CancelledError, Exception):
-                # 断开/失败的任务不代表消息没落库；游标兜底，照常扫
+                await asyncio.shield(wait_for)
+            except asyncio.CancelledError:
+                if asyncio.current_task().cancelling():
+                    raise        # 自身被取消(关闭)，不能吞
+                # 被等待的会话任务被取消(用户 stop)；消息可能已落库，继续扫
+            except Exception:
+                # 会话任务失败不代表消息没落库；游标兜底，照常扫
                 pass
-        async with self._lock:
-            for _ in range(_DRAIN_MAX_PASSES):
-                pending = await asyncio.to_thread(
-                    self._db.get_sessions_with_new_messages)
-                if not pending:
-                    return
-                logger.info(
-                    "memory extract trigger fired (%s, session=%s): "
-                    "%d session(s) pending",
-                    reason, session_id, len(pending))
-                await extract_new_memories(
-                    self._db, self._models_config,
-                    llm_chat=self._llm_chat, embedding=self._embedding)
+        try:
+            async with self._lock:
+                for _ in range(_DRAIN_MAX_PASSES):
+                    pending = await asyncio.to_thread(
+                        self._db.get_sessions_with_new_messages)
+                    if not pending:
+                        return
+                    logger.info(
+                        "memory extract trigger fired (%s, session=%s): "
+                        "%d session(s) pending",
+                        reason, session_id, len(pending))
+                    await extract_new_memories(
+                        self._db, self._models_config,
+                        llm_chat=self._llm_chat, embedding=self._embedding)
+        except Exception:
+            # fire-and-forget: 失败只留日志，不能变成无人检索的 Task 异常
+            logger.exception(
+                "memory extract trigger %s (session=%s) failed",
+                reason, session_id)
         # shortcut: drain 上限 20 pass，超过说明 commit 层卡死，留给下次触发；
         # 降级推游标保证正常场景必然抽干
