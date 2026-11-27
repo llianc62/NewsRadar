@@ -89,6 +89,13 @@ def json_reply(*facts):
     ]})
 
 
+def summary_reply(scope, content, *facts):
+    return json.dumps({
+        "memories": [{"scope": s, "content": c} for s, c in facts],
+        "session_summary": {"scope": scope, "content": content},
+    })
+
+
 def rows_mixed_session():
     return [
         {"id": 1, "session_id": 5, "role": "user", "agent_id": "0",
@@ -361,3 +368,102 @@ async def test_batch_limit_truncates_and_cursor_resumes():
     assert "m201" in calls[1][1]["content"]
     assert "m250" in calls[1][1]["content"]
     assert "m200" not in calls[1][1]["content"]
+
+
+# ── 会话小结 + 字符预算分批 ────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_summary_stored_as_summary_record():
+    """同一次 LLM 调用的 session_summary 落成 memory_type='summary' 记录。"""
+    sessions, messages = one_session()
+    db = FakeDB(sessions=sessions, messages=messages,
+                definitions=[FakeDefn("a1", "巴菲特")])
+    n = await extract_new_memories(
+        db, {}, llm_chat=make_llm(
+            summary_reply("巴菲特", "用户请巴菲特点评市场",
+                          ("user", "用户长期做价投"))))
+
+    assert n == 2  # fact + summary
+    sid, cursor, records = db.commits[0]
+    types = {(r["memory_type"], r["memory_id"]) for r in records}
+    assert ("fact", USER_MEMORY_ID) in types
+    assert ("summary", "a1") in types        # scope 角色名 → 角色定义 id
+    summary = next(r for r in records if r["memory_type"] == "summary")
+    assert summary["content"] == "用户请巴菲特点评市场"
+    assert summary["session_id"] == "5"
+    assert summary["created_at"] == T2       # 批次内最新源消息时间
+
+
+@pytest.mark.asyncio
+async def test_summary_user_scope_routes_to_user_memory():
+    """scope='user'（纯默认助手会话）→ 全局用户画像 memory_id。"""
+    sessions, messages = one_session()
+    db = FakeDB(sessions=sessions, messages=messages)
+    n = await extract_new_memories(
+        db, {}, llm_chat=make_llm(summary_reply("user", "纯助手会话小结")))
+
+    assert n == 1
+    (record,) = db.commits[0][2]
+    assert (record["memory_type"], record["memory_id"]) == (
+        "summary", USER_MEMORY_ID)
+
+
+@pytest.mark.asyncio
+async def test_summary_unknown_scope_dropped():
+    """未知 scope 的小结丢弃，fact 照常写入，游标仍推进。"""
+    sessions, messages = one_session()
+    db = FakeDB(sessions=sessions, messages=messages,
+                definitions=[FakeDefn("a1", "巴菲特")])
+    n = await extract_new_memories(
+        db, {}, llm_chat=make_llm(
+            summary_reply("格雷厄姆", "无关小结", ("user", "用户长期做价投"))))
+
+    assert n == 1
+    records = db.commits[0][2]
+    assert all(r["memory_type"] != "summary" for r in records)
+    assert ("fact", USER_MEMORY_ID) in {
+        (r["memory_type"], r["memory_id"]) for r in records}
+
+
+@pytest.mark.asyncio
+async def test_huge_message_capped_and_own_batch():
+    """单条超长消息渲染取头+尾封顶，整段不进 LLM；自成一批只 commit 一次。"""
+    huge = "头" * 2000 + "中" * 46000 + "尾" * 2000  # 50k
+    sessions, messages = one_session(rows=[
+        {"id": 1, "session_id": 5, "role": "user", "agent_id": "0",
+         "content": huge, "created_at": T1},
+    ])
+    db = FakeDB(sessions=sessions, messages=messages)
+    calls = []
+    await extract_new_memories(db, {}, llm_chat=make_llm(json_reply(), calls))
+
+    transcript = calls[0][1]["content"]
+    assert "…[中段省略]" in transcript
+    assert len(transcript) < 5000            # 50k 全文没有进 LLM
+    assert len(db.commits) == 1
+    assert db.commits[0][1] == 1             # 游标 = 该消息 id
+
+
+@pytest.mark.asyncio
+async def test_char_budget_splits_batches():
+    """累计渲染字符超预算时在消息边界切批，逐批 commit，游标无遗漏无重叠。"""
+    # 每条 5002 字符 → 渲染封顶约 4k；16 条累计约 64k → 按 30k 预算切 3 批
+    rows = [
+        {"id": i, "session_id": 90, "role": "user", "agent_id": "0",
+         "content": f"m{i}" + "x" * 5000, "created_at": T1}
+        for i in range(1, 17)
+    ]
+    db = FakeDB(
+        sessions=[{"session_id": 90, "max_id": 16, "last_message_id": 0}],
+        messages={90: rows},
+    )
+    calls = []
+    await extract_new_memories(
+        db, {}, llm_chat=make_llm(json_reply(("user", "事实")), calls))
+
+    assert len(calls) == len(db.commits) == 3
+    assert [c[1] for c in db.commits] == [7, 14, 16]   # 消息边界游标
+    assert "用户: m1" in calls[0][1]["content"]
+    assert "用户: m8" not in calls[0][1]["content"]    # 第一批不含第二批首条
+    assert all(c[2] for c in db.commits)               # 每批 records 独立非空
