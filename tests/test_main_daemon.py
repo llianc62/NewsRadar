@@ -43,18 +43,6 @@ def test_uvicorn_lifespan_disabled():
     assert 'lifespan="off"' in src, "uvicorn lifespan 必须关闭,否则关闭时报 CancelledError"
 
 
-def test_daemon_registers_memory_extract_task():
-    """回归: run() 必须注册 MemoryExtract 任务。
-
-    否则 memory_extract_interval_minutes 成为死配置,记忆提炼任务永不运行。
-    """
-    from main import NewsRadarDaemon
-    src = inspect.getsource(NewsRadarDaemon.run)
-    assert "MemoryExtract" in src, "run() 必须注册 MemoryExtract 任务"
-    assert "memory_extract_interval_minutes" in src, \
-        "run() 定时器必须使用 agent.memory_extract_interval_minutes"
-
-
 def test_run_builds_factory_self_registry():
     """回归:main.py 不再手工建 registry,registry 由工厂自建并经 start() 注册 MCP 工具。"""
     from main import NewsRadarDaemon

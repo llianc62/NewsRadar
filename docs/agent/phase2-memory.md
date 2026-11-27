@@ -18,11 +18,12 @@
 ## 2. 记忆生命周期（实现现状：session 游标 + 两层归属）
 
 > 早期草案（每条消息后异步 ADD/UPDATE/DELETE 合并）未采纳。当前实现见
-> `agent/memory_extract.py`：daemon cron 每 `memory_extract_interval_minutes`
-> （默认 10 分钟）跑一轮，按 session 增量提炼。
+> `agent/memory_extract.py`：`MemoryExtractTrigger` 由会话生命周期事件驱动
+> （open=新建会话 / switch=WS 切换 / close=WS 断开），fire-and-forget 在后台
+> 按 session 游标增量提炼，不在请求路径同步等待。
 
 ```
-cron 每 10 分钟
+会话事件触发（open / switch / close）
   │
   ▼
 1. 发现（Discover）
@@ -31,16 +32,20 @@ cron 每 10 分钟
   │
   ▼
 2. 提取（Extract，session 粒度）
-   读该 session 游标之后的全部消息（不过滤 agent_id，上限 200 条）
+   读该 session 游标之后的全部消息（不过滤 agent_id，单轮上限 200 条，
+   按字符预算在消息边界切子批，单条消息头尾各封顶 2000）
    整段转写带说话人标记：用户: / [助手]: / [角色名]:
-   一次 LLM（temperature=0，固定 few-shot 模板）输出严格 JSON：
-   {"memories": [{"scope": "user" | "角色名", "content": "..."}]}
+   每子批一次 LLM（temperature=0，固定 few-shot 模板）输出严格 JSON，
+   同时产出两层 fact 与一条 session_summary：
+   {"memories": [{"scope": "user" | "角色名", "content": "..."}],
+    "session_summary": {"scope": "...", "content": "..."}}
   │
   ▼
 3. 归属（Scope）
    scope=user      → memory_id=__user__（全局用户画像，所有角色共享）
    scope=角色名    → memory_id=角色定义 id（角色独立记忆）
-   → embedding 同批计算（服务不可用则 NULL，cron 每轮回填 50 行）
+   session_summary → memory_type='summary'（下次 load 注入「上一会话小结」）
+   → embedding 同批计算（服务不可用则 NULL，每次触发回填 50 行）
   │
   ▼
 4. 存储（Store，单事务）
@@ -53,7 +58,7 @@ cron 每 10 分钟
   │
   ▼
 5. 检索（Retrieve）
-   load() 注入「用户画像」(最近 3 条) + 「上一会话回顾」
+   load() 注入「用户画像」(最近 3 条) + 「上一会话小结」
    load_turn() 每轮按用户输入做 pgvector 余弦检索 top-5
    （范围 = __user__ ∪ 当前角色；embedding 不可用/空结果 → 词面兜底）
 ```

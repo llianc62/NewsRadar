@@ -246,7 +246,7 @@ DefaultAgent (编排器,构造时注入组件给 executor)
 ├── MemoryModule - 记忆系统（可选,load/save 接口）
 │   ├── NullMemory        - 无记忆
 │   ├── ShortTermMemory   - 持 db,本会话转写读写(agent_messages,带 agent_id)
-│   └── LongTermMemory    - 继承 ShortTerm + agent_memories 角色记忆(memory_id;加载注入回顾/历史块;提炼走 daemon cron)
+│   └── LongTermMemory    - 继承 ShortTerm + agent_memories 角色记忆(memory_id;加载注入上一会话小结/画像块;提炼由 MemoryExtractTrigger 生命周期触发)
 ├── Registry - 工具注册中心
 │   ├── FunctionTool      - 内置函数（@tool 装饰器）
 │   └── MCPTool           - 外部 MCP 协议工具
@@ -347,7 +347,7 @@ WebSocket 端点瘦身为纯传输层，对话任务由 `ChatSession` 托管，�
 - `create_agent_session()` / `get_agent_sessions()` / `delete_agent_session()`
 - `save_agent_message()` / `get_agent_messages()`
 
-表：`agent_sessions` / `agent_messages` / `agent_memories` / `memory_extract_cursor`（提炼游标，FK 级联删）。`agent_memories` 由两类记忆读（load/load_turn 注入）、cron `extract_new_memories` 写；`embedding vector(N)` 供语义检索，`UNIQUE(memory_id, content)` 防逐字重复。提炼查询：`get_sessions_with_new_messages` / `get_session_messages_since` / `commit_memory_extraction`；检索：`search_memories_semantic`。
+表：`agent_sessions` / `agent_messages` / `agent_memories` / `memory_extract_cursor`（提炼游标，FK 级联删）。`agent_memories` 由两类记忆读（load/load_turn 注入）、`MemoryExtractTrigger` 事件驱动写（挂 `AgentFactory.memory_trigger`；触发点：新建会话 / WS `switch` / WS 断开，fire-and-forget 不阻塞请求路径）；`embedding vector(N)` 供语义检索，`UNIQUE(memory_id, content)` 防逐字重复。提炼查询：`get_sessions_with_new_messages` / `get_session_messages_since` / `commit_memory_extraction`；检索：`search_memories_semantic`。
 
 ### Memory system
 
@@ -357,7 +357,7 @@ WebSocket 端点瘦身为纯传输层，对话任务由 `ChatSession` 托管，�
 |---------|------|---------|---------|
 | NullMemory | 无 | no-op | no-op |
 | ShortTermMemory | PG (`agent_messages`) | 全局「用户画像」块(order=8,最近 3 条) + 本会话转写 -> `ctx.messages`；`load_turn` 语义检索「相关记忆」(范围仅全局画像) | 增量存 assistant(`messages[_saved_up_to:]`,水位为 memory 私有状态:load 建基线、save 逐条推进;user 由接口层落库;带构造注入的 `agent_id`) |
-| LongTermMemory | `agent_messages` + `agent_memories` | 继承 ShortTerm(画像块 + 本会话转写) + 「上一会话回顾」(order=7,跨会话转写,字符封顶保尾截断)；`load_turn` 语义检索「相关记忆」(order=10,同题替换,范围=全局画像+当前角色) | 同 ShortTerm；fact 提炼**不在 save 路径**,由 daemon 定时任务 `extract_new_memories`(默认 10 分钟,session 游标) 写 `agent_memories` |
+| LongTermMemory | `agent_messages` + `agent_memories` | 继承 ShortTerm(画像块 + 本会话转写) + 「上一会话小结」(order=7,该角色最近一条 `memory_type='summary'` 记忆,注入侧按 2000 字符保尾截断)；`load_turn` 语义检索「相关记忆」(order=10,同题替换,范围=全局画像+当前角色) | 同 ShortTerm；fact + 会话小结提炼**不在 save 路径**,由 `MemoryExtractTrigger` 生命周期触发(session 游标增量) 写 `agent_memories` |
 
 `LongTermMemory` 以 `memory_id`(= `AgentDefinition.id`) 隔离角色记忆；全局用户画像 `memory_id=__user__`（`USER_MEMORY_ID`），所有角色（含默认助手）共享。跨会话内容只进 `ctx.memories`,不进 `ctx.messages`(显示 `get_conversation()` 与 save 水位零污染)。`PgMemoryStorage` 通过 `asyncio.to_thread` 桥接同步 psycopg2 到异步接口；`_search_sync` 按 `memory_id = ANY([__user__, 角色id])` 词面兜底，`semantic_search` 走 pgvector 余弦（embedding 不可用/空结果自动降级词面）。
 
