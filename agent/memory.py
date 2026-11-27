@@ -417,7 +417,7 @@ class LongTermMemory(ShortTermMemory):
     跨会话内容只进 ``ctx.memories``,``ctx.messages`` 保持本会话纯净(显示/水位零改动)。
     每轮 ``load_turn`` 按输入检索「相关记忆」(order=10),范围覆盖该 memory_id 全部会话。
 
-    提炼不在 save 路径(由 daemon 定时任务 / MemoryExtractTrigger 写入)。
+    提炼不在 save 路径(由 MemoryExtractTrigger 生命周期触发写入)。
     """
 
     def __init__(self, db, mem_storage, memory_id: str, window_size: int = 20,

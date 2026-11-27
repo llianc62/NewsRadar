@@ -62,16 +62,6 @@ class NewsRadarDaemon:
                           stop_event=self._scheduler.stop_event)
         return await self._scheduler.run_blocking(crawler, crawler.sync_cycle)
 
-    async def _mem_extract_job(self) -> dict:
-        """Extract new long-term memories from recent role-agent messages."""
-        from agent.memory_extract import extract_new_memories
-        n = await extract_new_memories(
-            self.db, self.config["agent"]["models"],
-            embedding=self._agent_factory.embedding if self._agent_factory else None,
-            stop_event=self._scheduler.stop_event,
-        )
-        return {"success": True, "summary": f"记忆提炼完成，新增 {n} 条", "count": n}
-
     # ── Agent factory ────────────────────────────────────────────
 
     async def _build_agent_factory(self, mcp_cfg: dict, base_prompt: str) -> AgentFactory:
@@ -139,14 +129,9 @@ class NewsRadarDaemon:
         # 5. 注册周期任务 + 起 worker/timer
         crawl_interval = self.config.get("crawler", {}).get("crawl_circle", 60)
         sync_interval = self.config.get("crawler", {}).get("sync_circle", 60)
-        agent_cfg = self.config["agent"]
 
         self._scheduler.register("Crawl", self._crawl_job, crawl_interval)
         self._scheduler.register("Sync", self._sync_job, sync_interval)
-        self._scheduler.register(
-            "MemoryExtract", self._mem_extract_job,
-            agent_cfg["memory_extract_interval_minutes"],
-        )
         await self._scheduler.start()
 
         # 6. MCP 子进程看门狗(崩溃自动重启;未启用时不注册)

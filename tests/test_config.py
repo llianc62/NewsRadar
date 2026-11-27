@@ -26,8 +26,3 @@ def test_agent_compression_config_defaults():
     assert cfg["compress_target"] == 0.5
     assert cfg["min_window"] == 2
 
-
-def test_memory_extract_config_defaults():
-    """回归: 记忆提炼间隔须由 _load_agent_config 回传。"""
-    cfg = load_config("config/config.yaml")["agent"]
-    assert cfg["memory_extract_interval_minutes"] == 10
