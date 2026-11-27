@@ -739,53 +739,11 @@ class PostgreSQL:
         finally:
             self._pool.putconn(conn)
 
-    def get_latest_agent_messages(self, agent_id: str, exclude_session_id: int) -> list[dict]:
-        """返回该 agent 最近其他会话的完整转写（行含 ``session_id``）。
-
-        先按 ``agent_id=%s AND session_id != %s`` 的 MAX(created_at) 定出
-        最新会话，再取该会话中该 agent 的全部行 ASC。无记录返回 ``[]``。
-        """
-        conn = self._pool.getconn()
-        try:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """SELECT session_id
-                       FROM agent_messages
-                       WHERE agent_id = %s AND session_id != %s
-                         AND created_at = (
-                             SELECT MAX(created_at) FROM agent_messages
-                             WHERE agent_id = %s AND session_id != %s
-                         )
-                       ORDER BY created_at ASC
-                       LIMIT 1""",
-                    (agent_id, exclude_session_id, agent_id, exclude_session_id),
-                )
-                row = cur.fetchone()
-                if row is None:
-                    return []
-                cur.execute(
-                    """SELECT id, session_id, role, agent_id, model_version, content, created_at
-                       FROM agent_messages
-                       WHERE session_id = %s AND agent_id = %s
-                       ORDER BY created_at ASC""",
-                    (row[0], agent_id),
-                )
-                rows = cur.fetchall()
-                return [
-                    {
-                        "id": r[0], "session_id": r[1], "role": r[2],
-                        "agent_id": r[3], "model_version": r[4],
-                        "content": r[5],
-                        "created_at": r[6].isoformat() if r[6] else None,
-                    }
-                    for r in rows
-                ]
-        finally:
-            self._pool.putconn(conn)
-
-    def get_recent_memories(self, memory_id: str, limit: int = 5) -> list[dict]:
+    def get_recent_memories(self, memory_id: str, limit: int = 5,
+                            memory_type: str | None = None) -> list[dict]:
         """返回该 ``memory_id`` 最近 ``limit`` 条记忆（新到旧序）。
 
+        ``memory_type`` 非空时只返回该类型（如 ``"summary"``）。
         行形状 ``{id, session_id, memory_type, content, created_at}``。
         """
         conn = self._pool.getconn()
@@ -795,9 +753,10 @@ class PostgreSQL:
                     """SELECT id, session_id, memory_type, content, created_at
                        FROM agent_memories
                        WHERE memory_id = %s
+                         AND (%s IS NULL OR memory_type = %s)
                        ORDER BY created_at DESC
                        LIMIT %s""",
-                    (memory_id, limit),
+                    (memory_id, memory_type, memory_type, limit),
                 )
                 rows = cur.fetchall()
                 return [

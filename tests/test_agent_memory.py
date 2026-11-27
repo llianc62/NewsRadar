@@ -21,13 +21,21 @@ from tests.conftest_db import capture_sql
 # ── Fixtures ──────────────────────────────────────────────────
 
 
+def _recent_memories(profile=None, summary=None):
+    """按调用参数分派 get_recent_memories：画像查询 vs 小结查询。"""
+    def dispatch(memory_id, limit=5, memory_type=None):
+        if memory_type == "summary":
+            return summary or []
+        return profile or []
+    return dispatch
+
+
 @pytest.fixture
 def mock_db():
     """Mock db with the message/memory queries LongTermMemory touches."""
     db = MagicMock()
     db.get_agent_messages.return_value = []
-    db.get_latest_agent_messages.return_value = []
-    db.get_recent_memories.return_value = []
+    db.get_recent_memories.side_effect = _recent_memories()
     return db
 
 
@@ -336,78 +344,74 @@ async def test_long_term_load_no_user_input(mock_db, mock_mem_storage):
 
 
 @pytest.mark.asyncio
-async def test_long_load_injects_recall_block(mock_db, mock_mem_storage):
-    """上一会话回顾进 ctx.memories(order=7),但不污染 ctx.messages。"""
+async def test_long_load_injects_summary_block(mock_db, mock_mem_storage):
+    """上一会话小结进 ctx.memories(order=7),旧会话转写不再注入。"""
     mock_db.get_agent_messages.return_value = [
         {"role": "user", "content": "this-session"},
     ]
-    mock_db.get_latest_agent_messages.return_value = [
-        {"session_id": 7, "role": "user", "content": "prev q"},
-        {"session_id": 7, "role": "assistant", "content": "prev a"},
-    ]
+    mock_db.get_recent_memories.side_effect = _recent_memories(
+        summary=[{"memory_type": "summary", "content": "上次聊了白酒"}])
     m = LongTermMemory(mock_db, mock_mem_storage, memory_id="m1", agent_id="agent-1")
     ctx = Context(session_id="1", user_input="")
     await m.load(ctx)
 
-    blocks = [b for b in ctx.memories if b.title == "上一会话回顾"]
+    blocks = [b for b in ctx.memories if b.title == "上一会话小结"]
     assert len(blocks) == 1
     assert blocks[0].order == 7
     assert blocks[0].source == "memory"
-    assert "用户: prev q" in blocks[0].content
-    assert "助手: prev a" in blocks[0].content
-    # Review Focus #1: ctx.messages 只含本会话消息
+    assert blocks[0].content == "上次聊了白酒"
+    # ctx.messages 只含本会话消息;旧转写回顾块已废弃
     assert [msg.content for msg in ctx.messages] == ["this-session"]
-    mock_db.get_latest_agent_messages.assert_called_once_with("agent-1", 1)
+    assert not [b for b in ctx.memories if b.title == "上一会话回顾"]
+    assert mock_db.get_recent_memories.call_args_list[-1].args == (
+        "m1", 1, "summary")
 
 
 @pytest.mark.asyncio
-async def test_long_load_recall_block_truncates_tail(mock_db, mock_mem_storage):
-    """超长回顾保尾截断,头部标注省略,尾部保留最新一轮。"""
+async def test_long_load_truncates_huge_summary(mock_db, mock_mem_storage):
+    """超长小结保尾截断,头部标注省略;存库文本不截断(仅注入侧兜底)。"""
     mock_db.get_agent_messages.return_value = []
-    mock_db.get_latest_agent_messages.return_value = [
-        {"session_id": 7, "role": "user", "content": "OLD" * 100},
-        {"session_id": 7, "role": "assistant", "content": "NEWEST"},
-    ]
-    m = LongTermMemory(mock_db, mock_mem_storage, memory_id="m1", recall_max_chars=50)
+    mock_db.get_recent_memories.side_effect = _recent_memories(
+        summary=[{"memory_type": "summary", "content": "旧" * 3000 + "最新收尾"}])
+    m = LongTermMemory(mock_db, mock_mem_storage, memory_id="m1")
     ctx = Context(session_id="1", user_input="")
     await m.load(ctx)
 
-    block = next(b for b in ctx.memories if b.title == "上一会话回顾")
-    marker = "…[较早部分已省略]\n"
-    assert marker in block.content
-    assert block.content.endswith("NEWEST")
-    assert len(block.content) <= len(marker) + 50
+    block = next(b for b in ctx.memories if b.title == "上一会话小结")
+    marker = "…[前段省略]\n"
+    assert block.content.startswith(marker)
+    assert block.content.endswith("最新收尾")
+    assert len(block.content) == len(marker) + 2000
 
 
 @pytest.mark.asyncio
-async def test_long_load_recall_zero_limit_keeps_full_text(mock_db, mock_mem_storage):
-    """recall_max_chars<=0 视为不限:不截断、不加省略标记(避免 [-0:])。"""
+async def test_long_load_no_summary_no_block(mock_db, mock_mem_storage):
+    """有画像但无 summary 记录 → 无小结块。"""
     mock_db.get_agent_messages.return_value = []
-    mock_db.get_latest_agent_messages.return_value = [
-        {"session_id": 7, "role": "user", "content": "x" * 100},
-    ]
-    m = LongTermMemory(mock_db, mock_mem_storage, memory_id="m1", recall_max_chars=0)
+    mock_db.get_recent_memories.side_effect = _recent_memories(
+        profile=[{"memory_type": "fact", "content": "画像"}])
+    m = LongTermMemory(mock_db, mock_mem_storage, memory_id="m1")
     ctx = Context(session_id="1", user_input="")
     await m.load(ctx)
 
-    block = next(b for b in ctx.memories if b.title == "上一会话回顾")
-    assert "较早部分已省略" not in block.content
-    assert block.content == "用户: " + "x" * 100
+    titles = {b.title for b in ctx.memories}
+    assert "上一会话小结" not in titles
+    assert "用户画像" in titles
 
 
 @pytest.mark.asyncio
 async def test_long_load_injects_user_profile_block(mock_db, mock_mem_storage):
     """全局用户画像块(order=8):最近 3 条,旧→新;角色历史 top5 块已移除。"""
     mock_db.get_agent_messages.return_value = []
-    mock_db.get_recent_memories.return_value = [
+    mock_db.get_recent_memories.side_effect = _recent_memories(profile=[
         {"memory_type": "fact", "content": "画像 newer"},
         {"memory_type": "fact", "content": "画像 older"},
-    ]
+    ])
     m = LongTermMemory(mock_db, mock_mem_storage, memory_id="m1", agent_id="a")
     ctx = Context(session_id="1", user_input="")
     await m.load(ctx)
 
-    mock_db.get_recent_memories.assert_called_once_with(USER_MEMORY_ID, 3)
+    assert (USER_MEMORY_ID, 3) in [c.args for c in mock_db.get_recent_memories.call_args_list]
     titles = [b.title for b in ctx.memories]
     assert titles.count("用户画像") == 1
     block = next(b for b in ctx.memories if b.title == "用户画像")
@@ -419,16 +423,18 @@ async def test_long_load_injects_user_profile_block(mock_db, mock_mem_storage):
 
 @pytest.mark.asyncio
 async def test_long_load_no_prior_session_no_blocks(mock_db, mock_mem_storage):
-    """无上一会话且无画像:回顾/画像块都不追加。"""
+    """无上一会话小结且无画像:两个跨会话块都不追加。"""
     mock_db.get_agent_messages.return_value = []
     m = LongTermMemory(mock_db, mock_mem_storage, memory_id="m1")
     ctx = Context(session_id="1", user_input="")
     await m.load(ctx)
 
     titles = {b.title for b in ctx.memories}
-    assert "上一会话回顾" not in titles
+    assert "上一会话小结" not in titles
     assert "用户画像" not in titles
-    mock_db.get_recent_memories.assert_called_once_with(USER_MEMORY_ID, 3)
+    assert [c.args for c in mock_db.get_recent_memories.call_args_list] == [
+        (USER_MEMORY_ID, 3), ("m1", 1, "summary"),
+    ]
 
 
 @pytest.mark.asyncio
@@ -539,8 +545,8 @@ async def test_long_load_turn_falls_back_when_semantic_empty(mock_db, mock_mem_s
 async def test_short_load_injects_user_profile(mock_db):
     """默认助手也读全局画像(order=8),但不加回顾/角色记忆。"""
     mock_db.get_agent_messages.return_value = []
-    mock_db.get_recent_memories.return_value = [
-        {"memory_type": "fact", "content": "用户偏好价投"}]
+    mock_db.get_recent_memories.side_effect = _recent_memories(
+        profile=[{"memory_type": "fact", "content": "用户偏好价投"}])
     m = ShortTermMemory(mock_db)
     ctx = Context(session_id="1")
     await m.load(ctx)
@@ -548,8 +554,7 @@ async def test_short_load_injects_user_profile(mock_db):
     block = next(b for b in ctx.memories if b.title == "用户画像")
     assert block.order == 8
     assert "用户偏好价投" in block.content
-    mock_db.get_recent_memories.assert_called_once_with(USER_MEMORY_ID, 3)
-    mock_db.get_latest_agent_messages.assert_not_called()
+    assert mock_db.get_recent_memories.call_args_list[-1].args == (USER_MEMORY_ID, 3)
 
 
 @pytest.mark.asyncio
