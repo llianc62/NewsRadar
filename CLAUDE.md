@@ -441,7 +441,7 @@ To add a new site parser:
 
 ## Tests
 
-46 test files in `tests/`. Site-specific parser tests use real HTML fixtures in `tests/parser_sites/`（20 个站点 fixture 文件）. Shared fixtures in `conftest.py` and `conftest_db.py`.
+48 test files in `tests/`. Site-specific parser tests use real HTML fixtures in `tests/parser_sites/`（11 个站点 fixture 文件）. Shared fixtures in `conftest.py` and `conftest_db.py`.
 
 ### Agent test files
 

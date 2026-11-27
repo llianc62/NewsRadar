@@ -44,18 +44,14 @@ crawler:
         name: "澎湃新闻"
         tier: 2
         priority: 75
-      - id: "zaobao"
-        name: "联合早报"
-        tier: 2
-        priority: 75
+      # - id: "zaobao"
+      #   name: "联合早报"
+      #   tier: 2
+      #   priority: 75
       - id: "cankaoxiaoxi"
         name: "参考新闻"
         tier: 2
         priority: 73
-      - id: "kaopu"
-        name: "靠谱新闻"
-        tier: 2
-        priority: 72
       - id: "ifeng"
         name: "凤凰网"
         tier: 2
@@ -117,6 +113,13 @@ crawler:
         url: "https://rsshub.rssforever.com/people"
         tier: 2
         priority: 77
+        enabled: true
+        max_age_days: 1
+      - id: "chinanews"
+        name: "中国新闻网"
+        url: "https://rsshub.rssforever.com/chinanews"
+        tier: 2
+        priority: 74
         enabled: true
         max_age_days: 1
       - id: "huanqiu"
@@ -288,7 +291,6 @@ notification:
   black_list:
     - people          # 人民日报
     - cankaoxiaoxi    # 参考新闻
-    - kaopu           # 靠谱新闻
     - ifanr           # 爱范儿
     - chinacdc        # 疾控中心
     - nea             # 国家能源局
