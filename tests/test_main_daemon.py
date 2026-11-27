@@ -82,7 +82,6 @@ def _daemon_with_agent_config():
         "compress_threshold": 0.7,
         "compress_target": 0.5,
         "min_window": 2,
-        "recall_max_chars": 6000,
     }}
     return daemon
 

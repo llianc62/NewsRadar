@@ -92,7 +92,6 @@ class NewsRadarDaemon:
                 compress_threshold=agent_cfg["compress_threshold"],
                 compress_target=agent_cfg["compress_target"],
                 min_window=agent_cfg["min_window"],
-                recall_max_chars=agent_cfg["recall_max_chars"],
             )
             await agent_factory.start()
         except BaseException:
