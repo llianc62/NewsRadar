@@ -18,9 +18,9 @@
 ## 2. 记忆生命周期（实现现状：session 游标 + 两层归属）
 
 > 早期草案（每条消息后异步 ADD/UPDATE/DELETE 合并）未采纳。当前实现见
-> `agent/memory_extract.py`：`MemoryExtractTrigger` 由会话生命周期事件驱动
-> （open=新建会话 / switch=WS 切换 / close=WS 断开），fire-and-forget 在后台
-> 按 session 游标增量提炼，不在请求路径同步等待。
+> `agent/memory.py` 记忆提炼区节：`MemoryExtractor` 由会话生命周期事件驱动
+> （open=新建会话 / switch=WS 切换 / close=WS 断开，统一 `poke(reason, ...)`），
+> fire-and-forget 在后台按 session 游标增量提炼，不在请求路径同步等待。
 
 ```
 会话事件触发（open / switch / close）
