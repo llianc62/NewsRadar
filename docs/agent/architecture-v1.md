@@ -515,7 +515,7 @@ class PgMemoryStorage(MemoryStorage):
 | 持久性 | 会话级（按 `session_id` 还原） | 跨会话（按 `memory_id` = 角色 id 隔离） |
 | load 行为 | 本会话转写 -> `ctx.messages` | 继承 ShortTerm + 「上一会话小结」(order=7) / 「用户画像」(order=8) 块 -> `ctx.memories`（不进 `ctx.messages`） |
 | 每轮检索 | 无 | `load_turn` 按输入检索「相关记忆」(order=10，同题替换) |
-| save 行为 | 增量落 assistant（带 `agent_id`） | 同 ShortTerm；fact + 会话小结提炼由 `MemoryExtractTrigger` 生命周期触发（open / switch / close）增量写 `agent_memories`（不在 save 路径） |
+| save 行为 | 增量落 assistant（带 `agent_id`） | 同 ShortTerm；fact + 会话小结提炼由 `MemoryExtractor` 会话生命周期触发（open / switch / close，统一 `poke(reason, ...)`）增量写 `agent_memories`（不在 save 路径） |
 | 适用场景 | 单会话上下文 / 默认助手 | 角色跨会话记忆 |
 | 上下文压缩 | `Context.compress()` 统一 | `Context.compress()` 统一 |
 
