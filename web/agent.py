@@ -136,6 +136,15 @@ class ChatSession:
         except Exception:
             return []
 
+    def notify_closed(self, app_state) -> None:
+        """WS 断开：等本轮落库后触发记忆提炼（fire-and-forget，非关闭会话）。"""
+        extractor = _get_extractor(app_state)
+        if extractor is None:
+            return
+        ct = self.chat_task
+        wait_for = ct.task if (ct and not ct.done and ct.task) else None
+        extractor.poke("close", self.session_id, wait_for=wait_for)
+
     def destroy(self) -> None:
         """session 删除时清理：取消进行中任务 + 清空 agent 缓存。"""
         if self.chat_task and not self.chat_task.done and self.chat_task.task:
@@ -168,9 +177,9 @@ def _parse_int_sid(raw: str) -> int | None:
     return sid if sid >= 1 else None
 
 
-def _get_trigger(app_state):
-    """app.state → MemoryExtractTrigger；缺工厂/缺 trigger 时返回 None（测试/降级）。"""
-    return getattr(getattr(app_state, "agent_factory", None), "memory_trigger", None)
+def _get_extractor(app_state):
+    """app.state → MemoryExtractor；缺工厂/缺 extractor 时返回 None（测试/降级）。"""
+    return getattr(getattr(app_state, "agent_factory", None), "memory_extractor", None)
 
 
 async def _drive(
@@ -336,6 +345,9 @@ async def _switch_agent(sess: ChatSession, agent_id: str, app_state) -> str:
     await agent.activate(str(sess.session_id))
     sess.current_agent = agent
     sess.current_key = key
+    extractor = _get_extractor(app_state)
+    if extractor is not None:
+        extractor.poke("switch", sess.session_id)
     return key
 
 
@@ -365,9 +377,9 @@ async def list_sessions(request: Request, page: int = 1, page_size: int = 20):
 async def create_session(request: Request, response: Response):
     db = request.app.state.db
     session_id = db.create_agent_session()
-    trigger = _get_trigger(request.app.state)
-    if trigger is not None:
-        trigger.open(session_id)
+    extractor = _get_extractor(request.app.state)
+    if extractor is not None:
+        extractor.poke("open", session_id)
     response.set_cookie(
         key=SESSION_COOKIE,
         value=str(session_id),
@@ -645,9 +657,6 @@ async def agent_websocket_endpoint(ws: WebSocket):
                 except Exception as e:
                     await ws.send_json({"type": "error", "message": f"切换失败: {e!s}"[:500]})
                     continue
-                trigger = _get_trigger(ws.app.state)
-                if trigger is not None:
-                    trigger.switch(session_id)
                 await ws.send_json({
                     "type": "switch_ack", "agent_id": agent_id, "agent_key": key,
                 })
@@ -679,11 +688,8 @@ async def agent_websocket_endpoint(ws: WebSocket):
         _ws_clients.pop(client_id, None)
         if forward_task and not forward_task.done():
             forward_task.cancel()
-        trigger = _get_trigger(ws.app.state)
-        if sess is not None and trigger is not None:
-            ct = sess.chat_task
-            wait_for = ct.task if (ct and not ct.done and ct.task) else None
-            trigger.close(sess.session_id, wait_for=wait_for)
+        if sess is not None:
+            sess.notify_closed(ws.app.state)
 
 
 print("[Agent] Routes ready — WebSocket /api/agent/ws")
