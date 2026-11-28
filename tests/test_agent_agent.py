@@ -22,8 +22,7 @@ from agent import (
     OpenAIClient,
     ReActExecutor,
 )
-from agent.data import MemoryBlock, Message
-from agent.executor import _chunk_text
+from agent.data import MemoryBlock, Message, _chunk_text
 
 
 # ── helpers ──────────────────────────────────────────────────────

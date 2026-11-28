@@ -18,7 +18,7 @@ from typing import Any
 
 from .model_hub import ModelHub
 from .memory import Memory, NullMemory
-from .data import Context, Message, ToolResult, split_turns, turn_text
+from .data import Context, Message, ToolResult, _chunk_text, split_turns, turn_text
 
 logger = logging.getLogger(__name__)
 
@@ -38,28 +38,6 @@ _CONTEXT_CAP_RESULT = (
 
 #: 单条工具结果字符硬上限(未触预算时的固定常量)。
 MAX_LEN = 16384
-
-
-def _chunk_text(chunk: Any) -> str:
-    """从 ``AIMessageChunk.content`` 提取文本增量。
-
-    content 兼容两种形态：
-    - OpenAI 系（含 DeepSeek）：str，直接返回；
-    - Anthropic 系（含 thinking）：content block 列表，只取 ``type="text"``
-      块的文本；thinking / tool_use 块跳过（否则 block repr 会被当文本拼进回复）。
-    """
-    content = getattr(chunk, "content", None)
-    if content is None:
-        return ""
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        return "".join(
-            block.get("text", "")
-            for block in content
-            if isinstance(block, dict) and block.get("type") == "text"
-        )
-    return ""
 
 
 def _tool_calls_to_api(tool_calls: list[dict]) -> list[dict]:

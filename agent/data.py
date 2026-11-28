@@ -53,6 +53,28 @@ def turn_text(turn: list[Message]) -> tuple[str, str]:
     return u, a
 
 
+def _chunk_text(chunk: Any) -> str:
+    """从 ``AIMessageChunk.content`` 提取文本增量。
+
+    content 兼容两种形态：
+    - OpenAI 系（含 DeepSeek）：str，直接返回；
+    - Anthropic 系（含 thinking）：content block 列表，只取 ``type="text"``
+      块的文本；thinking / tool_use 块跳过（否则 block repr 会被当文本拼进回复）。
+    """
+    content = getattr(chunk, "content", None)
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(
+            block.get("text", "")
+            for block in content
+            if isinstance(block, dict) and block.get("type") == "text"
+        )
+    return ""
+
+
 def _render_turn(user: str, assistant: str) -> str:
     """把一轮投影为纯文本(丢弃工具结果/工具调用),空半截省略。"""
     parts = []

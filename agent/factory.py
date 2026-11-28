@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from .agent import DefaultAgent
-from .executor import ReActExecutor, _chunk_text
+from .executor import ReActExecutor
 from .memory import (
     USER_MEMORY_ID,
     LongTermMemory,
@@ -25,7 +25,7 @@ from .memory import (
 )
 from .memory_extract import MemoryExtractTrigger
 from .model_hub import ModelHub
-from .data import AgentDefinition
+from .data import AgentDefinition, _chunk_text
 from .tools import Registry
 from .tools.tools import setup_builtin_tools
 
