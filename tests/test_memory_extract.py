@@ -1,4 +1,4 @@
-"""Tests for agent.memory_extract — session 级增量记忆提炼。"""
+"""Tests for agent.memory（记忆提炼区节）— session 级增量记忆提炼。"""
 
 from __future__ import annotations
 
@@ -9,9 +9,9 @@ from datetime import datetime
 
 import pytest
 
-from agent.memory import USER_MEMORY_ID
-from agent.memory_extract import (
-    MemoryExtractTrigger,
+from agent.memory import (
+    MemoryExtractor,
+    USER_MEMORY_ID,
     _commit_failures,
     extract_new_memories,
 )
@@ -305,7 +305,7 @@ async def test_unparseable_output_logs_warning(caplog):
 async def test_commit_failure_advances_cursor_after_retries(caplog):
     """commit 持续失败 → 第 3 轮降级只推游标，避免同批消息无限重提 LLM。"""
     import logging
-    from agent.memory_extract import _commit_failures
+    from agent.memory import _commit_failures
 
     _commit_failures.clear()
 
@@ -458,7 +458,7 @@ async def test_char_budget_splits_batches():
     assert all(c[2] for c in db.commits)               # 每批 records 独立非空
 
 
-# ── MemoryExtractTrigger ─────────────────────────────────────────
+# ── MemoryExtractor ─────────────────────────────────────────────
 
 
 @pytest.mark.asyncio
@@ -478,10 +478,10 @@ async def test_close_awaits_pending_task(caplog):
         return json_reply()
 
     t = asyncio.get_running_loop().create_task(pending())
-    trigger = MemoryExtractTrigger(db, {}, llm_chat=llm_chat)
+    extractor = MemoryExtractor(db, {}, llm_chat=llm_chat)
 
     with caplog.at_level(logging.INFO, logger="agent.memory_extract"):
-        await trigger.close(5, wait_for=t)
+        await extractor.poke("close", 5, wait_for=t)
 
     assert order == ["task-done", "llm"]
     assert db.since_calls                       # 等落库后才真正扫
@@ -494,10 +494,10 @@ async def test_drain_until_empty():
     sessions, messages = one_session()
     db = FakeDB(sessions=sessions, messages=messages)
     calls = []
-    trigger = MemoryExtractTrigger(
+    extractor = MemoryExtractor(
         db, {}, llm_chat=make_llm(json_reply(), calls))
 
-    await trigger.open(5)
+    await extractor.poke("open", 5)
 
     assert len(calls) == 1
     assert len(db.commits) == 1
@@ -507,7 +507,7 @@ async def test_drain_until_empty():
 @pytest.mark.asyncio
 async def test_drain_cap_warns_with_remaining(monkeypatch, caplog):
     """drain 打满 pass 上限且仍有积压 → warning 带剩余 session 数。"""
-    monkeypatch.setattr("agent.memory_extract._DRAIN_MAX_PASSES", 2)
+    monkeypatch.setattr("agent.memory._DRAIN_MAX_PASSES", 2)
 
     class NeverDrainsDB(FakeDB):
         def commit_memory_extraction(self, session_id, last_message_id, records):
@@ -515,10 +515,10 @@ async def test_drain_cap_warns_with_remaining(monkeypatch, caplog):
 
     sessions, messages = one_session(sid=79)
     db = NeverDrainsDB(sessions=sessions, messages=messages)
-    trigger = MemoryExtractTrigger(db, {}, llm_chat=make_llm(json_reply()))
+    extractor = MemoryExtractor(db, {}, llm_chat=make_llm(json_reply()))
 
     with caplog.at_level(logging.WARNING, logger="agent.memory_extract"):
-        await trigger.close(79)
+        await extractor.poke("close", 79)
 
     assert any("drain hit 2 passes" in r.message for r in caplog.records)
 
@@ -527,16 +527,16 @@ async def test_drain_cap_warns_with_remaining(monkeypatch, caplog):
 async def test_scheduled_task_strongly_referenced():
     """任务在跑时由 _tasks 强引用（asyncio 只持弱引用），完成后自动清空。"""
     sessions, messages = one_session()
-    trigger = MemoryExtractTrigger(
+    extractor = MemoryExtractor(
         FakeDB(sessions=sessions, messages=messages), {},
         llm_chat=make_llm(json_reply()))
 
-    task = trigger.open(5)
-    assert task in trigger._tasks
+    task = extractor.poke("open", 5)
+    assert task in extractor._tasks
 
     await task
     await asyncio.sleep(0)              # done callback 经 call_soon 调度
-    assert trigger._tasks == set()
+    assert extractor._tasks == set()
 
 
 @pytest.mark.asyncio
@@ -554,11 +554,11 @@ async def test_drain_terminates_on_commit_failures(caplog):
     sessions, messages = one_session(sid=78)
     db = BrokenCommitDB(sessions=sessions, messages=messages)
     calls = []
-    trigger = MemoryExtractTrigger(
+    extractor = MemoryExtractor(
         db, {}, llm_chat=make_llm(json_reply(("user", "事实")), calls))
 
     with caplog.at_level(logging.INFO, logger="agent.memory_extract"):
-        await trigger.close(78)
+        await extractor.poke("close", 78)
 
     assert len(calls) == 3                      # 3 次失败后退化,不是无限
     assert [c[2] for c in db.commits] == [[]]   # 仅第 3 pass 降级提交落地
@@ -571,10 +571,10 @@ async def test_serialized_by_lock():
     sessions, messages = one_session()
     db = FakeDB(sessions=sessions, messages=messages)
     calls = []
-    trigger = MemoryExtractTrigger(
+    extractor = MemoryExtractor(
         db, {}, llm_chat=make_llm(json_reply(), calls))
 
-    await asyncio.gather(trigger.close(5), trigger.switch(5))
+    await asyncio.gather(extractor.poke("close", 5), extractor.poke("switch", 5))
 
     assert len(calls) == 1
     assert len(db.commits) == 1
@@ -588,10 +588,10 @@ async def test_cancelling_trigger_propagates_and_leaves_waited_task_alive():
     calls = []
 
     wait_for = asyncio.get_running_loop().create_future()
-    trigger = MemoryExtractTrigger(
+    extractor = MemoryExtractor(
         db, {}, llm_chat=make_llm(json_reply(), calls))
 
-    task = trigger.close(5, wait_for=wait_for)
+    task = extractor.poke("close", 5, wait_for=wait_for)
     await asyncio.sleep(0)              # 让 _run 进入 await shield(wait_for)
     task.cancel()
 
@@ -615,10 +615,10 @@ async def test_cancelled_wait_for_still_drains():
         await asyncio.sleep(1)
 
     wait_for = asyncio.get_running_loop().create_task(pending())
-    trigger = MemoryExtractTrigger(
+    extractor = MemoryExtractor(
         db, {}, llm_chat=make_llm(json_reply(), calls))
 
-    task = trigger.close(5, wait_for=wait_for)
+    task = extractor.poke("close", 5, wait_for=wait_for)
     await asyncio.sleep(0)              # 进入 await shield(wait_for)
     wait_for.cancel()
 
@@ -637,10 +637,10 @@ async def test_db_failure_logged_not_raised(caplog):
         def get_sessions_with_new_messages(self):
             raise RuntimeError("db down")
 
-    trigger = MemoryExtractTrigger(
+    extractor = MemoryExtractor(
         BoomDB(), {}, llm_chat=make_llm(json_reply()))
 
     with caplog.at_level(logging.ERROR, logger="agent.memory_extract"):
-        await trigger.open(5)           # 不得抛
+        await extractor.poke("open", 5)           # 不得抛
 
     assert any("failed" in r.message for r in caplog.records)

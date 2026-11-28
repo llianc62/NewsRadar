@@ -20,10 +20,10 @@ from .memory import (
     USER_MEMORY_ID,
     LongTermMemory,
     Memory,
+    MemoryExtractor,
     PgMemoryStorage,
     ShortTermMemory,
 )
-from .memory_extract import MemoryExtractTrigger
 from .model_hub import ModelHub
 from .data import AgentDefinition, _chunk_text
 from .tools import Registry
@@ -117,7 +117,7 @@ class AgentFactory:
         # 记忆/知识库共用的 embedding 客户端（无 key 时为 None → 词面兜底）
         self._embedding_client = self._build_embedding_client()
         # web 层经 app.state.agent_factory.memory_trigger 消费
-        self.memory_trigger = MemoryExtractTrigger(
+        self.memory_trigger = MemoryExtractor(
             db, models_config, embedding=self._embedding_client)
 
     def _build_embedding_client(self):
