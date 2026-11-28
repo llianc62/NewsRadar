@@ -9,10 +9,9 @@ import pytest
 from langchain_core.messages import AIMessage, AIMessageChunk
 
 from agent.factory import AgentFactory, _register_mcp_tools
-from agent.memory_extract import MemoryExtractTrigger
 from agent.agent import DefaultAgent
 from agent.executor import ReActExecutor
-from agent.memory import LongTermMemory, NullMemory
+from agent.memory import LongTermMemory, MemoryExtractor, NullMemory
 from agent.data import AgentConfig, AgentDefinition, AgentKnowledge, Context
 from agent.tools import Registry
 from agent.tools.base import BaseTool, ToolDef
@@ -97,11 +96,11 @@ class TestAgentFactoryInit:
         assert factory._registry is reg
 
     def test_mounts_memory_trigger(self):
-        """工厂挂载 MemoryExtractTrigger,web 层经 app.state 消费。"""
+        """工厂挂载 MemoryExtractor,web 层经 app.state 消费。"""
         db = MagicMock()
         factory = AgentFactory(_models_cfg(), db, Registry())
 
-        assert isinstance(factory.memory_trigger, MemoryExtractTrigger)
+        assert isinstance(factory.memory_trigger, MemoryExtractor)
         assert factory.memory_trigger._db is db
         assert factory.memory_trigger._embedding is factory.embedding
 

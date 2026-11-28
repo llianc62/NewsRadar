@@ -15,8 +15,7 @@ from datetime import datetime, timezone
 
 import pytest
 
-from agent.memory import USER_MEMORY_ID, PgMemoryStorage
-from agent.memory_extract import extract_new_memories
+from agent.memory import USER_MEMORY_ID, PgMemoryStorage, extract_new_memories
 from config import load_config
 from storage.postgres import KNOWLEDGE_EMBEDDING_DIM, PostgreSQL
 
