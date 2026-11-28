@@ -95,14 +95,14 @@ class TestAgentFactoryInit:
         assert factory._db is db
         assert factory._registry is reg
 
-    def test_mounts_memory_trigger(self):
+    def test_mounts_memory_extractor(self):
         """工厂挂载 MemoryExtractor,web 层经 app.state 消费。"""
         db = MagicMock()
         factory = AgentFactory(_models_cfg(), db, Registry())
 
-        assert isinstance(factory.memory_trigger, MemoryExtractor)
-        assert factory.memory_trigger._db is db
-        assert factory.memory_trigger._embedding is factory.embedding
+        assert isinstance(factory.memory_extractor, MemoryExtractor)
+        assert factory.memory_extractor._db is db
+        assert factory.memory_extractor._embedding is factory.embedding
 
 
 class TestAgentFactoryStart:

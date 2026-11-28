@@ -315,25 +315,25 @@ class TestToolRoutes:
 
 
 class TestMemoryTriggerWiring:
-    """create_session → memory_trigger.open（mock db，非 integration）。"""
+    """create_session → memory_extractor.poke("open", sid)（mock db，非 integration）。"""
 
     def test_create_session_opens_trigger(self, db, mock_cursor):
         from types import SimpleNamespace
         from unittest.mock import MagicMock
 
-        from agent.memory_extract import MemoryExtractTrigger
+        from agent.memory import MemoryExtractor
         from web.app import create_app
 
         mock_cursor.fetchone.return_value = [42]
         app = create_app(db, {}, agent_config={})
-        trigger = MagicMock(spec=MemoryExtractTrigger)
-        app.state.agent_factory = SimpleNamespace(memory_trigger=trigger)
+        trigger = MagicMock(spec=MemoryExtractor)
+        app.state.agent_factory = SimpleNamespace(memory_extractor=trigger)
 
         resp = TestClient(app).post("/api/agent/sessions")
 
         assert resp.status_code == 200
         assert resp.json()["id"] == 42
-        trigger.open.assert_called_once_with(42)
+        trigger.poke.assert_called_once_with("open", 42)
 
     def test_create_session_skips_without_factory(self, db, mock_cursor):
         """app.state 无 agent_factory → 静默跳过，不抛错。"""

@@ -825,7 +825,7 @@ def test_create_app_stores_base_prompt():
     assert app.state.base_prompt == "你是助手"
 
 
-# ── MemoryExtractTrigger 三触发点接线 ─────────────────────────────
+# ── MemoryExtractor 三触发点接线 ──────────────────────────────
 
 
 def _wait_for_call(mock, timeout=2.0):
@@ -837,14 +837,14 @@ def _wait_for_call(mock, timeout=2.0):
 
 
 def test_ws_switch_trigger_called(monkeypatch):
-    """WS switch 成功 → memory_trigger.switch(session_id)。"""
+    """WS switch 成功 → poke("switch", session_id)。"""
     monkeypatch.setattr("web.agent._sessions", {})
     from unittest.mock import MagicMock
 
     from fastapi.testclient import TestClient
-    from agent.memory_extract import MemoryExtractTrigger
+    from agent.memory import MemoryExtractor
 
-    trigger = MagicMock(spec=MemoryExtractTrigger)
+    trigger = MagicMock(spec=MemoryExtractor)
     app = _make_app_with_fake_agent(_FakeAgent([]), monkeypatch)
 
     class _Factory:
@@ -856,7 +856,7 @@ def test_ws_switch_trigger_called(monkeypatch):
             return object()
 
     app.state.agent_factory = _Factory()
-    app.state.agent_factory.memory_trigger = trigger
+    app.state.agent_factory.memory_extractor = trigger
     app.state.db = _DefnDB()
 
     with TestClient(app) as client:
@@ -865,23 +865,25 @@ def test_ws_switch_trigger_called(monkeypatch):
             ws.send_json({"type": "switch", "session_id": 12, "agent_id": "abc"})
             assert ws.receive_json()["type"] == "switch_ack"
 
-    _wait_for_call(trigger.switch)
-    trigger.switch.assert_called_once_with(12)
+    _wait_for_call(trigger.poke)
+    # poke 为三时机共用方法：断言 switch 到达即可，不断言 call_count
+    # （WS 断开的 poke("close", ...) 也会落在同一 mock 上）
+    trigger.poke.assert_any_call("switch", 12)
 
 
 def test_ws_disconnect_passes_running_task(monkeypatch):
-    """本轮仍在跑时断开 → close(wait_for=chat_task.task)。"""
+    """本轮仍在跑时断开 → poke("close", sid, wait_for=chat_task.task)。"""
     monkeypatch.setattr("web.agent._sessions", {})
     from types import SimpleNamespace
     from unittest.mock import MagicMock
 
     from fastapi.testclient import TestClient
-    from agent.memory_extract import MemoryExtractTrigger
+    from agent.memory import MemoryExtractor
 
-    trigger = MagicMock(spec=MemoryExtractTrigger)
+    trigger = MagicMock(spec=MemoryExtractor)
     fake_agent = _SlowFakeAgent(["a", "b", "c", "d", "e"], delay=0.2)
     app = _make_app_with_fake_agent(fake_agent, monkeypatch)
-    app.state.agent_factory = SimpleNamespace(memory_trigger=trigger)
+    app.state.agent_factory = SimpleNamespace(memory_extractor=trigger)
 
     with TestClient(app) as client:
         with client.websocket_connect("/api/agent/ws?session_id=20") as ws:
@@ -893,8 +895,8 @@ def test_ws_disconnect_passes_running_task(monkeypatch):
             running_task = sess.chat_task.task
             assert running_task is not None and not running_task.done()
 
-        _wait_for_call(trigger.close)
-        trigger.close.assert_called_once_with(20, wait_for=running_task)
+        _wait_for_call(trigger.poke)
+        trigger.poke.assert_called_once_with("close", 20, wait_for=running_task)
 
         for _ in range(300):            # 等流跑完，避免 portal 关闭时悬挂
             if sess.chat_task.done:
@@ -903,24 +905,24 @@ def test_ws_disconnect_passes_running_task(monkeypatch):
 
 
 def test_ws_disconnect_without_task_passes_none(monkeypatch):
-    """无进行中任务时断开 → close(wait_for=None)。"""
+    """无进行中任务时断开 → poke("close", sid, wait_for=None)。"""
     monkeypatch.setattr("web.agent._sessions", {})
     from types import SimpleNamespace
     from unittest.mock import MagicMock
 
     from fastapi.testclient import TestClient
-    from agent.memory_extract import MemoryExtractTrigger
+    from agent.memory import MemoryExtractor
 
-    trigger = MagicMock(spec=MemoryExtractTrigger)
+    trigger = MagicMock(spec=MemoryExtractor)
     app = _make_app_with_fake_agent(_FakeAgent([]), monkeypatch)
-    app.state.agent_factory = SimpleNamespace(memory_trigger=trigger)
+    app.state.agent_factory = SimpleNamespace(memory_extractor=trigger)
 
     with TestClient(app) as client:
         with client.websocket_connect("/api/agent/ws?session_id=21") as ws:
             assert ws.receive_json()["type"] == "snapshot"
 
-    _wait_for_call(trigger.close)
-    trigger.close.assert_called_once_with(21, wait_for=None)
+    _wait_for_call(trigger.poke)
+    trigger.poke.assert_called_once_with("close", 21, wait_for=None)
 
 
 def test_triggers_skip_without_factory(monkeypatch):
