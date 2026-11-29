@@ -24,11 +24,28 @@ import contextlib
 import logging
 from typing import Any
 
+import httpx
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.sse import sse_client
 from mcp.client.stdio import stdio_client
 
 logger = logging.getLogger(__name__)
+
+
+def _local_http_client_factory(
+    headers: dict[str, str] | None = None,
+    timeout: httpx.Timeout | None = None,
+    auth: httpx.Auth | None = None,
+) -> httpx.AsyncClient:
+    """MCP Server 是本机子进程：忽略 shell 的 HTTP(S)_PROXY。
+
+    httpx 默认 trust_env=True，代理变量存在时连 loopback 也会被代理拦走
+    （NO_PROXY 为空时尤其常见），表现为 /sse 返回 500。
+    """
+    return httpx.AsyncClient(
+        headers=headers, auth=auth, timeout=timeout,
+        follow_redirects=True, trust_env=False,
+    )
 
 
 class MCPClient:
@@ -151,7 +168,8 @@ class MCPClient:
         """建立 SSE 连接 + 初始化会话 + 加载工具列表（仅 owner 任务内调用）。"""
         if self._base_url is None:
             raise RuntimeError("MCPClient 无 base_url，无法建立 SSE 连接")
-        sse_ctx = sse_client(self._base_url)
+        sse_ctx = sse_client(
+            self._base_url, httpx_client_factory=_local_http_client_factory)
         streams = await sse_ctx.__aenter__()
         self._streams_ctx = sse_ctx
         read, write = streams

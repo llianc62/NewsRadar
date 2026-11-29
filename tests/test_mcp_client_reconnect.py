@@ -208,7 +208,7 @@ def _install_fake_transport(monkeypatch):
     transports: list[FakeTransport] = []
     sessions: list[FakeSdkSession] = []
 
-    def fake_sse_client(url):
+    def fake_sse_client(url, **kwargs):
         transport = FakeTransport(url)
         transports.append(transport)
         return transport

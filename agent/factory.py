@@ -396,12 +396,13 @@ async def _register_mcp_tools(registry: Registry, mcp_cfg: dict) -> MCPClient | 
                 wait = 1.0 * (2 ** (attempt - 1))
                 logger.warning(
                     "MCP register failed (attempt %d/3): %s. Retrying in %.1fs...",
-                    attempt, exc, wait,
+                    attempt, exc, wait, exc_info=True,
                 )
                 await asyncio.sleep(wait)
             else:
                 logger.error(
                     "MCP register failed after 3 attempts: %s", exc,
+                    exc_info=True,
                 )
     return None
 
