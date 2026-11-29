@@ -7,6 +7,15 @@ DeepSeek 不提供 embedding 端点，故知识库配置独立 base_url/api_key/
 
 from __future__ import annotations
 
+from urllib.parse import urlsplit
+
+_LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "0.0.0.0", "::1")
+
+
+def _is_loopback(base_url: str) -> bool:
+    """与 storage/s3.py 同一约定:loopback 请求不能被 shell 代理劫持。"""
+    return urlsplit(base_url).hostname in _LOOPBACK_HOSTS
+
 
 class EmbeddingClient:
     """OpenAI 兼容 ``/v1/embeddings`` 客户端。
@@ -28,10 +37,16 @@ class EmbeddingClient:
     ):
         if not api_key:
             raise ValueError("EmbeddingClient 需要 api_key")
+        import httpx
         from openai import OpenAI
 
         self.model = model
-        self._client = OpenAI(api_key=api_key, base_url=base_url or None)
+        # 本地 Ollama 不走 shell 代理:HTTP(S)_PROXY 存在时 SDK 默认
+        # trust_env=True 会把 loopback 也发给代理(Tinyproxy 返回 500)
+        http_client = httpx.Client(trust_env=False) if _is_loopback(base_url) else None
+        self._client = OpenAI(
+            api_key=api_key, base_url=base_url or None, http_client=http_client,
+        )
 
     def embed(self, texts: list[str], batch_size: int = 64) -> list[list[float]]:
         """批量 embedding。返回与 ``texts`` 等长的向量列表（顺序一致）。
