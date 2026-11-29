@@ -119,6 +119,20 @@ class TestEmbeddingClient:
             assert len(result) == 6
             assert client_obj.embeddings.create.call_count == 3
 
+    def test_loopback_base_url_bypasses_shell_proxy(self):
+        """本地 Ollama 不能被 shell 代理劫持(Tinyproxy 拦截 loopback 返回 500)。"""
+        with patch("openai.OpenAI") as MockOpenAI:
+            EmbeddingClient(api_key="k", base_url="http://localhost:11434/v1")
+            http_client = MockOpenAI.call_args.kwargs["http_client"]
+            assert http_client is not None and http_client.trust_env is False
+            http_client.close()
+
+    def test_remote_base_url_keeps_env_proxy(self):
+        """远端 embedding 服务继续遵守代理环境变量。"""
+        with patch("openai.OpenAI") as MockOpenAI:
+            EmbeddingClient(api_key="k", base_url="https://api.openai.com/v1")
+            assert MockOpenAI.call_args.kwargs["http_client"] is None
+
 
 # ═══════════════════════════════════════════════════════════════════
 # KnowledgeEngine
