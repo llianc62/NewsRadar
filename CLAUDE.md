@@ -383,9 +383,9 @@ pgvector 语义检索知识库，作为角色扮演 agent 的专业知识来源�
 `AgentFactory` 是唯一的 Agent 构造入口（`agent/factory.py`），没有其它快捷构造函数：
 
 - `AgentFactory(models_config, db, registry=None, *, mcp_cfg=..., base_prompt=...)` — 工厂构造。`registry=None` 时自建内置工具表；MCP 工具在 `start()` 时注册进同一 registry。
-- `await AgentFactory.start()` — MCP 启用时连接 MCP Server（SSE）并注册其工具；3 次尝试仍失败则抛 `RuntimeError`（显式失败，不静默降级为无 MCP 工具的 daemon）。建立并保留共享连接，由 `await AgentFactory.close()` 释放。
+- `await AgentFactory.start()` — 先把默认助手种子行幂等写进 `agent_definitions`（固定 uuid5 ID；提炼器的 scope→memory_id 映射只认表内角色，没有这行"默认助手"相关 fact/小结会被丢弃），再在 MCP 启用时连接 MCP Server（SSE）并注册其工具；3 次尝试仍失败则抛 `RuntimeError`（显式失败，不静默降级为无 MCP 工具的 daemon）。建立并保留共享连接，由 `await AgentFactory.close()` 释放。
 - `AgentFactory.build(defn)` — 从 `AgentDefinition` 构建 `DefaultAgent`：`tools=None` 用全量共享 registry，否则按名解析；`knowledge_id` 构建 `KnowledgeEngine(namespace=kb.namespace)`；`memory_type="short"` 装配 `ShortTermMemory`（注入 `PgMemoryStorage(db, USER_MEMORY_ID)` 读全局画像），否则 `LongTermMemory(db, PgMemoryStorage(db, defn.id), memory_id=defn.id, ...)`；两类记忆都注入共享 embedding 客户端（`factory.embedding`，env 无 key 时为 None）；压缩参数与 `summarize` 注入 `DefaultAgent`，system_prompt = `base_prompt + "\n\n" + defn.system_prompt`。
-- `default_assistant_definition()` — 内置默认助手定义（无角色个性、`tools=None`、`short` 记忆）。
+- `default_assistant_definition()` — 内置默认助手定义（无角色个性、`tools=None`、**固定 uuid5 ID**、`long` 记忆）：记忆归自己 ID 名下（跨会话小结 + 相关记忆检索成立），全局用户画像 `__user__` 仍共享；与 DB 种子行共用同一 ID，`agent_messages.agent_id` 落库亦用该 ID（存量 `"0"` 行为历史遗留）。
 
 ```python
 factory = AgentFactory(config["agent"]["models"], db,
@@ -408,6 +408,15 @@ NewsRadar 的 agent 仅用于 **AI 聊天室**场景：每个 session **严格�
 不再有页面级全局 agent 单例——原 `app.state.agent_instance` 预留位已移除（无后续实现需求）。
 
 **`default`/`quick`/`deep` 是 `agent.models` 配置的模型选择 key**（不同模型/速度档位），**不是 agent 类型**，不要与 agent 概念混淆。聊天室由 `agent.default_model` 指定默认模型。
+
+### 微信 iLink 通道 (`agent/weixin.py` + `cli/weixin.py`)
+
+个人微信私聊入口（腾讯 iLink/ClawBot HTTP API），默认关闭（`weixin.enabled`）。`python -m cli weixin login/status/logout` 扫码绑定，凭证存 `~/.newsradar/weixin/account.json`（0600 原子写）。`WeixinBridge` 长轮询 `getupdates`（游标 + seen 去重 + `in_progress_message_id` 防崩溃重放；`errcode=-14` 停通道，其余分级退避），只处理 `message_type=1` 的 allowlist 私聊文字，非白名单/非文字直接忽略或提示。
+
+- **会话**：每个微信发送者对应一个 PG 会话（标题取首条消息截断 20 字 `微信 · <text>`，`/agent` 命令/空文本回退 `微信私聊`；openid 只留在映射不进标题），映射持久在 account.json；与网页聊天共用 `AgentFactory`/`agent_messages`，但**不经 `web/agent.py` 的 ChatSession**（无 WS/SSE/审批 UI，`running_mode="normal"` 下需审批工具直接拒绝）。
+- **agent 选择**：`weixin.agent_id` 设通道默认角色（空 = 默认助手，查不到回退并告警）；微信内文本命令切换——`/agent 名字或ID`、`/agent 默认` 切回、`/agent` 列角色。命令走代码路由不进 LLM；切换语义同 `_switch_agent`（freeze 旧→build/复用→activate 重载同一会话历史，缓存 key = `sender|defn_id`）。
+- **记忆提炼**：微信会话无 open/close 生命周期，每轮回复后 `factory.memory_extractor.poke("weixin", session_id)` fire-and-forget，否则微信对话永不进 `agent_memories`。
+- 回复聚合后去 Markdown、按行边界切块（`weixin.max_message_chars`，默认 3000）逐条 `send_text`；消息处理串行，长回合会阻塞同轮其他发送者。
 
 ## Web refactoring (`web/`)
 
