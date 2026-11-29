@@ -11,6 +11,7 @@ import logging
 import os
 import subprocess
 import time
+import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -64,11 +65,22 @@ def _build_summarizer(hub: ModelHub):
     return summarize
 
 
+# 默认助手固定 ID(uuid5 确定性生成):代码与 agent_definitions 种子行共用同一值,
+# MemoryExtractor 的 scope→memory_id 映射只认表内角色,没有它"默认助手"相关的
+# fact 与会话小结会因 unknown scope 被丢弃(memory.py:_parse_facts)。
+DEFAULT_ASSISTANT_ID = str(
+    uuid.uuid5(uuid.NAMESPACE_URL, "newsradar/default-assistant"))
+
+
 def default_assistant_definition() -> AgentDefinition:
-    """聊天室默认助手的角色定义:无角色个性/全量工具/会话级记忆。"""
+    """聊天室默认助手的角色定义:无角色个性/全量工具/角色级长期记忆。
+
+    固定 ID 使记忆归自己名下(与角色约定一致);全局用户画像(__user__)
+    仍被所有 agent 共享,故跨会话小结与相关记忆检索均成立。
+    """
     return AgentDefinition(
-        id="", name="默认助手", system_prompt="",
-        tools=None, knowledge_id=None, memory_type="short",
+        id=DEFAULT_ASSISTANT_ID, name="默认助手", system_prompt="",
+        tools=None, knowledge_id=None, memory_type="long",
     )
 
 
@@ -139,12 +151,13 @@ class AgentFactory:
         return self._embedding_client
 
     async def start(self) -> None:
-        """建立工厂共享的运行时资源:按需注册 MCP 工具到全局 registry。
+        """建立工厂共享的运行时资源:种子默认助手 + 按需注册 MCP 工具。
 
         Raises:
             RuntimeError: MCP 已启用但工具注册重试耗尽 —— 不得静默降级为
                 无 MCP 工具的 daemon(角色 agent 会因此退化成 DSML 纯文本)。
         """
+        await asyncio.to_thread(self._seed_default_assistant)
         if self._mcp_cfg and self._mcp_cfg.get("enabled"):
             client = await _register_mcp_tools(self._registry, self._mcp_cfg)
             if client is None:
@@ -209,15 +222,29 @@ class AgentFactory:
         )
         return agent
 
+    def _seed_default_assistant(self) -> None:
+        """把默认助手种进 ``agent_definitions``(幂等,启动时调用)。
+
+        提炼器的 scope 映射只认表内角色;没有这行,LLM 归给"默认助手"的
+        fact 与会话小结都会被当 unknown scope 丢弃。失败只告警降级,
+        不阻塞启动(影响面仅限记忆归属)。
+        """
+        try:
+            if self._db.get_agent_definition(DEFAULT_ASSISTANT_ID) is None:
+                self._db.create_agent_definition(default_assistant_definition())
+        except Exception:
+            logger.exception("默认助手种子行写入失败;记忆提炼将无法归属默认助手")
+
     def _build_memory(self, defn: AgentDefinition) -> Memory:
         """按 ``memory_type`` 装配记忆模块。
 
-        ``"short"`` -> 会话级 ``ShortTermMemory``（默认助手，也读全局画像）；
-        否则角色级 ``LongTermMemory``（含上一会话小结与角色记忆）。
+        ``"short"`` -> 会话级 ``ShortTermMemory``（也读全局画像；
+        id 缺省时用 "0" 占位,与存量消息约定一致）；
+        否则角色级 ``LongTermMemory``（默认助手与自定义角色通用,
+        含上一会话小结与角色记忆,隔离在各 defn.id 名下）。
         两者都持 ``db``，并注入语义检索用的 embedding 客户端。
         """
         if defn.memory_type == "short":
-            # 默认助手无角色 id，用 "0" 占位(与 web 层会话级消息约定一致)
             return ShortTermMemory(
                 self._db, window_size=self._window_size,
                 agent_id=defn.id or "0",
