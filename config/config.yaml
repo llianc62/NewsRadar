@@ -380,6 +380,17 @@ mcp_server:
   host: "0.0.0.0"
   port: 8001
 
+# 微信 ClawBot：直接通过腾讯 iLink 接入个人微信私聊。
+# 先运行 `python -m cli weixin login` 扫码；凭证默认保存到用户目录且权限为 0600。
+# 第一版仅处理扫码账号的文字私聊；群聊和媒体暂不支持。
+weixin:
+  enabled: false
+  account_file: "~/.newsradar/weixin/account.json"
+  allow_from: []                 # 空列表 = 仅允许扫码登录的微信用户
+  agent_id: ""                   # 通道默认角色（agent_definitions 的 ID；空 = 默认助手）；微信内发 /agent 名字 可临时切换
+  model: "quick"                 # agent.models 中的模型档位
+  max_message_chars: 3000
+
 # 知识库（Phase 3，pgvector 语义检索）- 支撑角色扮演 agent 的专业知识来源。
 # 需先换 docker-compose 镜像为 pgvector/pgvector:pg16，并配 embedding API key。
 # DeepSeek 无 embedding 端点，embedding 用独立 base_url/api_key（默认走 OpenAI）。

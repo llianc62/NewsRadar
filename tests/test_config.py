@@ -26,3 +26,31 @@ def test_agent_compression_config_defaults():
     assert cfg["compress_target"] == 0.5
     assert cfg["min_window"] == 2
 
+
+def test_env_file_fills_empty_but_not_set_vars(monkeypatch, tmp_path):
+    """shell 导出空串的变量应被 .env 补上;已有非空值保持不变。"""
+    from config import _fill_empty_env_from_file
+
+    env_file = tmp_path / ".env"
+    env_file.write_text('NO_PROXY="localhost,127.0.0.1"\nKEEP="from_file"\n')
+    monkeypatch.setenv("NO_PROXY", "")      # 空串 = 视为未设置
+    monkeypatch.setenv("KEEP", "from_shell")
+    monkeypatch.delenv("NEVER_SET", raising=False)
+
+    _fill_empty_env_from_file(env_file)
+
+    import os
+    assert os.environ["NO_PROXY"] == "localhost,127.0.0.1"
+    assert os.environ["KEEP"] == "from_shell"
+
+
+def test_weixin_channel_defaults_to_owner_only(monkeypatch):
+    # 断言 yaml 默认(opt-in);本地 .env 的 WEIXIN_ENABLED=true 属环境覆盖,
+    # 固定 env 让测试不依赖开发者本机的 .env
+    monkeypatch.setenv("WEIXIN_ENABLED", "false")
+    cfg = load_config("config/config.yaml")["weixin"]
+    assert cfg["enabled"] is False
+    assert cfg["allow_from"] == []
+    assert cfg["agent_id"] == ""
+    assert cfg["account_file"] == "~/.newsradar/weixin/account.json"
+    assert cfg["model"] == "quick"

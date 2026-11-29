@@ -18,6 +18,7 @@ NewsRadar 是一个多源新闻聚合系统，支持热点榜单、RSS/Atom/JSON
 - **双存储** — PostgreSQL（本地）和 SQLite+S3（云端），共享抓取逻辑
 - **云端同步** — daemon 启动时从 S3 拉取 CI 抓取的快照，补下载正文后合并到 PG
 - **AI 聊天 Agent** — ReAct 推理循环 + 多角色定义，支持工具调用、流式回复、WebSocket 审批
+- **微信私聊入口** — 可选直连微信 ClawBot/iLink，消息由 NewsRadar Agent 处理（首版文字私聊）
 - **记忆系统** — 短期对话记忆（PostgreSQL）+ 长期记忆提炼与检索
 - **知识库检索** — pgvector 语义检索，文档切片入库，embedding 走本地 Ollama（`nomic-embed-text`，768 维）或任意 OpenAI 兼容 `/v1/embeddings` 服务，作为角色专业知识的来源
 - **MCP Server** — 暴露新闻查询工具（`search_news` / `get_hot_topics` / `get_news_detail` / `analyze_sentiment` / `get_source_stats`），支持 stdio / SSE 两种传输
@@ -86,6 +87,24 @@ python main.py
 # 访问 Web 面板
 # http://localhost:8000
 ```
+
+### 微信个人号（可选）
+
+微信通道默认关闭。先在 NewsRadar 主机上扫码登录，再启用通道并启动 daemon：
+
+```bash
+python -m cli weixin login   # 显示绑定二维码；若微信要求 PIN，会在终端提示输入
+```
+
+在 `config/config.yaml` 中将 `weixin.enabled` 设为 `true`，然后运行 `python main.py`。
+Bot 凭证保存到 `~/.newsradar/weixin/account.json`（权限 `0600`），不会写进 YAML 或 Git。
+`allow_from` 默认只允许扫码登录的微信用户；不要将该 Bot 暴露给不可信发送者。
+
+首版仅支持**个人私聊文字问答**，并复用 PostgreSQL 中的 Agent 会话。群聊、媒体和定时主动推送暂不支持。
+微信端没有网页审批弹窗，因此 NewsRadar 的普通工具策略会继续拒绝需要人工审批的高等级工具。
+同一个 iLink Bot 只能由一个进程轮询；不要同时让 OpenClaw 和 NewsRadar 使用同一账号。
+
+**Agent 选择**：默认对话走"默认助手"（与网页聊天共用，具有跨会话长期记忆）。`weixin.agent_id` 可把整个通道指向某个自定义角色；微信里发 `/agent 名字或ID` 临时切换、`/agent 默认` 切回、`/agent` 查看可用角色（命令由代码处理，不消耗模型调用）。每个微信账号对应一个 PostgreSQL 会话，对话每轮结束后自动触发记忆提炼。
 
 ### CLI 命令
 

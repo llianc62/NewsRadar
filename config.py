@@ -25,9 +25,22 @@ import yaml
 # 加载项目根目录的 .env（env.example 的 export 格式），让 main.py / `python -m cli`
 # / MCP server 等所有入口都吃到同一份配置；已在 shell 里 export 的变量优先级更高。
 try:
-    from dotenv import load_dotenv
+    from dotenv import dotenv_values, load_dotenv
 
-    load_dotenv(Path(__file__).parent / ".env", override=False)
+    def _fill_empty_env_from_file(env_file: Path) -> None:
+        """把 .env 的值补到"未设置或为空串"的环境变量上。
+
+        load_dotenv(override=False) 只跳过"已存在"的键——shell 里导出为
+        空串的变量(典型如 NO_PROXY="")也会挡住 .env 值。与 _get_env_*
+        的"空值视为未设置"约定保持一致。
+        """
+        for key, value in dotenv_values(env_file).items():
+            if value and not os.environ.get(key):
+                os.environ[key] = value
+
+    _env_file = Path(__file__).parent / ".env"
+    load_dotenv(_env_file, override=False)
+    _fill_empty_env_from_file(_env_file)
 except ImportError:  # python-dotenv 缺失时跳过，仍可用 shell 注入环境变量
     pass
 
@@ -294,6 +307,34 @@ def _load_mcp_server_config(raw: Dict) -> Dict:
     }
 
 
+def _load_weixin_config(raw: Dict) -> Dict:
+    """加载微信 ClawBot iLink 配置。
+
+    Bot 凭证单独保存在用户目录的权限受限 JSON 文件中，不写进 config.yaml。
+    """
+    weixin = raw.get("weixin", {})
+    env_enabled = _get_env_bool("WEIXIN_ENABLED")
+    env_allow_from = _get_env_str("WEIXIN_ALLOW_FROM")
+    allow_from = (
+        [value.strip() for value in env_allow_from.split(",") if value.strip()]
+        if env_allow_from
+        else weixin.get("allow_from", [])
+    )
+    if not isinstance(allow_from, list):
+        allow_from = []
+    return {
+        "enabled": env_enabled if env_enabled is not None else weixin.get("enabled", False),
+        "account_file": _get_env_str("WEIXIN_ACCOUNT_FILE")
+        or weixin.get("account_file", "~/.newsradar/weixin/account.json"),
+        "allow_from": [str(value).strip() for value in allow_from if str(value).strip()],
+        "agent_id": _get_env_str("WEIXIN_AGENT_ID")
+        or str(weixin.get("agent_id", "") or ""),
+        "model": _get_env_str("WEIXIN_MODEL") or weixin.get("model", "quick"),
+        "max_message_chars": _get_env_int("WEIXIN_MAX_MESSAGE_CHARS")
+        or weixin.get("max_message_chars", 3000),
+    }
+
+
 # =========================================================================
 # Main loader
 # =========================================================================
@@ -329,6 +370,7 @@ def load_config(path: str = "config/config.yaml") -> Dict[str, Any]:
         "agent": _load_agent_config(raw),
         "knowledge": _load_knowledge_config(raw),
         "mcp_server": _load_mcp_server_config(raw),
+        "weixin": _load_weixin_config(raw),
     }
 
     _print_config_sources(config)
@@ -359,5 +401,13 @@ def _print_config_sources(config: Dict) -> None:
         sources.append(f"Email({src})")
     else:
         sources.append("Email(unconfigured)")
+
+    weixin = config.get("weixin", {})
+    account_file = Path(weixin.get("account_file", "")).expanduser()
+    sources.append(
+        "Weixin(enabled)" if weixin.get("enabled") and account_file.is_file()
+        else "Weixin(enabled; login required)" if weixin.get("enabled")
+        else "Weixin(disabled)"
+    )
 
     print(f"Config sources: {', '.join(sources)}")

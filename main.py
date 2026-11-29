@@ -15,6 +15,7 @@ The daemon runs until interrupted (SIGINT / SIGTERM).
 import sys
 import signal
 import asyncio
+import logging
 import uvicorn
 
 from config import load_config
@@ -37,6 +38,7 @@ class NewsRadarDaemon:
         self._scheduler = TaskScheduler()
         self._uvicorn_server = None
         self._agent_factory = None
+        self._weixin_task = None
         self._supervisor = MCPSupervisor(self.config.get("mcp_server", {}))
 
     # ── Database init (fast, synchronous) ────────────────────────
@@ -113,6 +115,20 @@ class NewsRadarDaemon:
         agent_factory = await self._build_agent_factory(mcp_cfg, base_prompt)
         self._agent_factory = agent_factory
 
+        # Optional personal WeChat channel. It uses the same AgentFactory and
+        # PostgreSQL-backed sessions as the web chat.
+        weixin_cfg = self.config.get("weixin", {})
+        if weixin_cfg.get("enabled"):
+            from agent.weixin import WeixinBridge
+
+            bridge = WeixinBridge(
+                weixin_cfg,
+                self.db,
+                agent_factory,
+                self.config["agent"],
+            )
+            self._weixin_task = asyncio.create_task(bridge.run(), name="weixin")
+
         # 4. 创建 Web 应用（注册 Agent 路由）
         s3_config = self.config.get("storage", {}).get("resource", {})
         # web refetch 共享该 crawler:同样注入停止信号,关闭时批次不再开始
@@ -184,7 +200,18 @@ class NewsRadarDaemon:
         # 2. 置位协作停止信号:worker 线程在安全边界退出,排队任务不再开始
         self._scheduler.signal_stop()
 
-        # 3. 关掉工厂的共享 MCP 连接:其 owner 任务是长驻的,
+        # 3. Stop the WeChat long-poll before closing the AgentFactory or DB.
+        weixin_task = getattr(self, "_weixin_task", None)
+        if weixin_task is not None and not weixin_task.done():
+            weixin_task.cancel()
+            try:
+                await weixin_task
+            except asyncio.CancelledError:
+                pass
+            except Exception as e:
+                print(f"[Daemon] Weixin channel stop error (non-fatal): {e}")
+
+        # 4. 关掉工厂的共享 MCP 连接:其 owner 任务是长驻的,
         # 不先关会让下面的 gather 等满超时。
         if self._agent_factory is not None:
             try:
@@ -192,7 +219,7 @@ class NewsRadarDaemon:
             except asyncio.TimeoutError:
                 print("[Daemon] Agent factory close timed out.")
 
-        # 4. 取消所有仍在运行的任务再等它们退出。uvicorn 的连接处理任务
+        # 5. 取消所有仍在运行的任务再等它们退出。uvicorn 的连接处理任务
         # (浏览器 WS / SSE 长连接)不归任何调度器管,只设 should_exit 不会被
         # 取消,会让关闭卡到超时——必须显式取消。
         all_tasks = [t for t in asyncio.all_tasks()
@@ -209,13 +236,13 @@ class NewsRadarDaemon:
             stuck = [t.get_name() for t in all_tasks if not t.done()]
             print(f"[Daemon] Some async tasks did not stop in time: {stuck}")
 
-        # 5. 停运行中 crawler → 等 job 落完 → 关线程池（不碰 DB）
+        # 6. 停运行中 crawler → 等 job 落完 → 关线程池（不碰 DB）
         await self._scheduler.shutdown()
 
-        # 6. Close MCP Server subprocess
+        # 7. Close MCP Server subprocess
         await self._supervisor.stop()
 
-        # 7. Close database
+        # 8. Close database
         self.db.close()
         print("[Daemon] Shutdown complete.")
 
@@ -250,6 +277,10 @@ class NewsRadarDaemon:
 # =========================================================================
 
 if __name__ == "__main__":
+    # 默认 WARNING(与 print 为主的 daemon 输出一致);各子系统日志按需
+    # 单独开到 INFO,否则通道启动/轮询日志被 root 级别吞掉。
+    logging.basicConfig(level=logging.WARNING)
+    logging.getLogger("agent.weixin").setLevel(logging.INFO)
     try:
         daemon = NewsRadarDaemon()
         asyncio.run(daemon.run())

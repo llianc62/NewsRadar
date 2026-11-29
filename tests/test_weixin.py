@@ -1,0 +1,370 @@
+"""Tests for the native WeChat iLink channel."""
+
+import asyncio
+import json
+import os
+import stat
+from pathlib import Path
+
+import httpx
+
+from agent.data import AgentDefinition
+from agent.factory import DEFAULT_ASSISTANT_ID, default_assistant_definition
+from agent.weixin import (
+    IlinkClient,
+    WeixinBridge,
+    _client_version_header,
+    _message_text,
+    _parse_agent_command,
+    _session_title,
+    _split_message,
+    load_account,
+    login_weixin,
+    save_account,
+)
+
+
+def test_iLink_client_version_header_uses_upstream_semver_prefix():
+    assert _client_version_header() == str(3 << 16)
+
+
+def test_account_file_is_atomic_json_and_loadable(tmp_path: Path):
+    path = tmp_path / "state" / "account.json"
+    account = {
+        "token": "secret",
+        "account_id": "bot-1",
+        "owner_user_id": "owner@im.wechat",
+        "agent_sessions": {},
+    }
+
+    save_account(path, account)
+
+    assert load_account(path) == account
+    assert not list(path.parent.glob("*.tmp"))
+    if os.name != "nt":
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+def test_extract_text_and_split_long_responses():
+    message = {
+        "item_list": [
+            {"type": 2, "image_item": {"media": {}}},
+            {"type": 1, "text_item": {"text": "  第一段  "}},
+            {"type": "1", "text_item": {"text": "第二段"}},
+        ]
+    }
+    assert _message_text(message) == "第一段\n第二段"
+    assert _split_message("abc\ndefgh", 5) == ["abc", "defgh"]
+
+
+def test_iLink_send_uses_context_token_and_auth_headers():
+    captured = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["url"] = str(request.url)
+        captured["headers"] = request.headers
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(200, json={"ret": 0})
+
+    async def run():
+        transport = httpx.MockTransport(handler)
+        http_client = httpx.AsyncClient(transport=transport)
+        client = IlinkClient(
+            base_url="https://ilink.example/",
+            token="test-token",
+            http_client=http_client,
+        )
+        await client.send_text(
+            recipient="owner@im.wechat",
+            text="hello",
+            context_token="context-1",
+        )
+        await http_client.aclose()
+
+    asyncio.run(run())
+
+    assert captured["url"] == "https://ilink.example/ilink/bot/sendmessage"
+    assert captured["headers"]["Authorization"] == "Bearer test-token"
+    assert captured["headers"]["AuthorizationType"] == "ilink_bot_token"
+    assert captured["body"]["msg"]["to_user_id"] == "owner@im.wechat"
+    assert captured["body"]["msg"]["context_token"] == "context-1"
+    assert captured["body"]["msg"]["item_list"][0]["text_item"]["text"] == "hello"
+    assert captured["body"]["base_info"]["bot_agent"] == "NewsRadar/2.0.0"
+
+
+def test_qr_login_handles_pin_and_persists_credentials(tmp_path: Path):
+    requests = []
+    statuses = iter(
+        [
+            {"status": "need_verifycode"},
+            {"status": "scaned"},
+            {
+                "status": "confirmed",
+                "bot_token": "secret-token",
+                "ilink_bot_id": "bot-1",
+                "baseurl": "https://ilink.example",
+                "ilink_user_id": "owner@im.wechat",
+            },
+        ]
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.url.path.endswith("get_bot_qrcode"):
+            return httpx.Response(
+                200,
+                json={"qrcode": "qr-value", "qrcode_img_content": "https://qr.example"},
+            )
+        return httpx.Response(200, json=next(statuses))
+
+    async def run():
+        http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        prompts = []
+
+        async def read_line(prompt):
+            prompts.append(prompt)
+            return "123456"
+
+        account = await login_weixin(
+            tmp_path / "account.json",
+            read_line=read_line,
+            display_qr=lambda _: None,
+            http_client=http_client,
+        )
+        await http_client.aclose()
+        return account, prompts
+
+    account, prompts = asyncio.run(run())
+
+    assert account["token"] == "secret-token"
+    assert account["owner_user_id"] == "owner@im.wechat"
+    assert load_account(tmp_path / "account.json") == account
+    assert prompts == ["输入手机微信显示的 PIN 码后回车："]
+    qr_status_requests = [request for request in requests if request.method == "GET"]
+    assert "verify_code=123456" in str(qr_status_requests[1].url)
+
+
+OWNER = "owner@im.wechat"
+
+
+class FakeAgent:
+    def __init__(self, reply: str):
+        self.reply = reply
+        self.activated: list[str] = []
+        self.frozen = 0
+
+    async def activate(self, session_id: str):
+        self.activated.append(session_id)
+
+    async def freeze(self):
+        self.frozen += 1
+
+    async def chat_stream(self, text: str, *, session_id: str, model_name: str):
+        yield self.reply
+
+
+class FakeFactory:
+    """按 defn.id 复用 agent 实例(模拟 per-(sender,defn) 缓存语义)。"""
+
+    def __init__(self, extractor=None):
+        self.defns = []
+        self.agents: dict[str, FakeAgent] = {}
+        self.memory_extractor = extractor
+
+    def build(self, defn):
+        self.defns.append(defn)
+        if defn.id not in self.agents:
+            self.agents[defn.id] = FakeAgent(f"reply:{defn.name}")
+        return self.agents[defn.id]
+
+
+class FakeDB:
+    def __init__(self, definitions=()):
+        self.definitions = list(definitions)
+        self.saved = []
+        self.session_titles = []
+
+    def create_agent_session(self, title):
+        self.session_titles.append(title)
+        return 17
+
+    def save_agent_message(self, session_id, role, content, agent_id="0"):
+        self.saved.append((session_id, role, content, agent_id))
+
+    def get_agent_definition(self, id):
+        return next((d for d in self.definitions if d.id == id), None)
+
+    def list_agent_definitions(self):
+        return list(self.definitions)
+
+
+class FakeExtractor:
+    def __init__(self):
+        self.poked = []
+
+    def poke(self, reason, session_id=None, wait_for=None):
+        self.poked.append((reason, session_id))
+
+
+class FakeClient:
+    def __init__(self):
+        self.sent = []
+
+    async def send_text(self, **kwargs):
+        self.sent.append(kwargs)
+
+
+def _buffett() -> AgentDefinition:
+    return AgentDefinition(
+        id="11111111-1111-1111-1111-111111111111", name="巴菲特",
+        system_prompt="你是巴菲特", tools=None, knowledge_id=None,
+        memory_type="long",
+    )
+
+
+def _make_bridge(tmp_path: Path, db, factory, *, config_extra=None):
+    account_file = tmp_path / "account.json"
+    account = {
+        "token": "secret",
+        "account_id": "bot-1",
+        "owner_user_id": OWNER,
+        "agent_sessions": {},
+    }
+    save_account(account_file, account)
+    config = {
+        "account_file": str(account_file),
+        "allow_from": [],
+        "agent_id": "",
+        "model": "quick",
+        "max_message_chars": 3000,
+    }
+    config.update(config_extra or {})
+    bridge = WeixinBridge(config, db, factory, {"models": {"quick": {}}})
+    bridge.account = account
+    bridge.allow_from = {OWNER}
+    bridge.client = FakeClient()
+    return bridge
+
+
+def _msg(text: str) -> dict:
+    return {
+        "message_type": 1,
+        "from_user_id": OWNER,
+        "context_token": "ctx",
+        "item_list": [{"type": 1, "text_item": {"text": text}}],
+    }
+
+
+def test_session_title_from_first_message():
+    """标题取首条消息截断;命令/空文本回退固定名,openid 不进标题。"""
+    assert _session_title("最近有什么热点新闻呀") == "微信 · 最近有什么热点新闻呀"
+    assert _session_title("x" * 50) == "微信 · " + "x" * 20
+    assert _session_title("/agent 巴菲特") == "微信私聊"
+    assert _session_title("  \n ") == "微信私聊"
+
+
+def test_message_routes_to_newsradar_agent_and_sends_reply(tmp_path: Path):
+    extractor = FakeExtractor()
+    db = FakeDB()
+    factory = FakeFactory(extractor)
+
+    async def run():
+        bridge = _make_bridge(tmp_path, db, factory)
+        await bridge._handle_message(_msg("最近有什么热点"))
+
+        assert db.session_titles == ["微信 · 最近有什么热点"]
+        assert bridge.client.sent == [
+            {"recipient": OWNER, "text": "reply:默认助手", "context_token": "ctx"}
+        ]
+        # user 消息归属默认助手固定 ID(不再是遗留占位 "0")
+        assert db.saved == [(17, "user", "最近有什么热点", DEFAULT_ASSISTANT_ID)]
+        assert bridge.account["agent_sessions"][OWNER] == 17
+        # 每轮回复后 fire-and-forget 提炼,微信会话才能沉淀长期记忆
+        assert extractor.poked == [("weixin", 17)]
+
+    asyncio.run(run())
+
+
+def test_agent_command_prefix_parsing():
+    assert _parse_agent_command("/agent 巴菲特") == "巴菲特"
+    assert _parse_agent_command("  /agent  \n") == ""
+    assert _parse_agent_command("今天有什么热点") is None
+    assert _parse_agent_command("/agents 巴菲特") is None  # 前缀碰撞不算命令
+
+
+def test_agent_command_switches_role_and_routes_messages(tmp_path: Path):
+    buffett = _buffett()
+    db = FakeDB([buffett])
+    factory = FakeFactory()
+
+    async def run():
+        bridge = _make_bridge(tmp_path, db, factory)
+
+        # 1) 先与默认助手对话,再切换
+        await bridge._handle_message(_msg("最近有什么热点"))
+        await bridge._handle_message(_msg("/agent 巴菲特"))
+        assert bridge.client.sent[-1] == {
+            "recipient": OWNER, "text": "已切换到 巴菲特。", "context_token": "ctx"
+        }
+        # 旧 agent freeze;命令本身不进 LLM(无新增 save/回复)
+        assert factory.agents[DEFAULT_ASSISTANT_ID].frozen == 1
+        assert len(db.saved) == 1
+
+        # 2) 后续消息走新角色,user 落库 agent_id = 角色 id
+        await bridge._handle_message(_msg("你怎么看宏观"))
+        assert db.saved[-1] == (17, "user", "你怎么看宏观", buffett.id)
+        assert bridge.client.sent[-1]["text"] == "reply:巴菲特"
+
+        # 3) 切回默认助手:freeze 角色 agent,回复走缓存默认 agent
+        await bridge._handle_message(_msg("/agent 默认"))
+        assert bridge.client.sent[-1]["text"] == "已切换到默认助手。"
+        assert factory.agents[buffett.id].frozen == 1
+        await bridge._handle_message(_msg("谢谢"))
+        assert db.saved[-1] == (17, "user", "谢谢", DEFAULT_ASSISTANT_ID)
+        assert bridge.client.sent[-1]["text"] == "reply:默认助手"
+        # 切回缓存的默认 agent 会 activate 重载(缺角色期间的轮次)
+        assert factory.agents[DEFAULT_ASSISTANT_ID].activated == ["17", "17"]
+
+    asyncio.run(run())
+
+
+def test_agent_command_unknown_and_listing(tmp_path: Path):
+    buffett = _buffett()
+    db = FakeDB([buffett, default_assistant_definition()])
+    factory = FakeFactory()
+
+    async def run():
+        bridge = _make_bridge(tmp_path, db, factory)
+        await bridge._handle_message(_msg("/agent 不存在"))
+        assert bridge.client.sent[-1]["text"] == (
+            "没有找到角色「不存在」。发送 /agent 查看可用角色。"
+        )
+        await bridge._handle_message(_msg("/agent"))
+        # 列表只列自定义角色;种子默认助手不占列表(用法行里另行说明)
+        assert "可用角色：巴菲特" in bridge.client.sent[-1]["text"]
+
+    asyncio.run(run())
+
+
+def test_configured_agent_id_sets_channel_default(tmp_path: Path):
+    buffett = _buffett()
+    db = FakeDB([buffett])
+    factory = FakeFactory()
+
+    async def run():
+        bridge = _make_bridge(
+            tmp_path, db, factory, config_extra={"agent_id": buffett.id})
+        await bridge._handle_message(_msg("你好"))
+        # 配置的通道默认角色直接生效,无需 /agent 命令
+        assert db.saved[-1] == (17, "user", "你好", buffett.id)
+        assert bridge.client.sent[-1]["text"] == "reply:巴菲特"
+        # 配置角色被删 + 缓存冷启动(如重启):回退默认助手,
+        # 且 _current 落定空串,后续轮次不再重复查库重复告警
+        db.definitions = []
+        bridge._agents.pop(f"{OWNER}|{buffett.id}")
+        await bridge._handle_message(_msg("还在吗"))
+        assert db.saved[-1][3] == DEFAULT_ASSISTANT_ID
+        assert bridge._current[OWNER] == ""
+        assert bridge.client.sent[-1]["text"] == "reply:默认助手"
+
+    asyncio.run(run())
