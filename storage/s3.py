@@ -11,6 +11,7 @@ import os
 import tempfile
 from pathlib import Path
 from typing import List, Optional
+from urllib.parse import urlsplit
 
 logger = logging.getLogger(__name__)
 
@@ -65,10 +66,15 @@ class S3Client:
         )
         signature_version = "s3" if use_sigv2 else "s3v4"
 
+        # 本地 MinIO 不走 shell 代理：代理会拦走 loopback 请求（head_bucket 500）
+        is_local = urlsplit(endpoint_url).hostname in (
+            "localhost", "127.0.0.1", "0.0.0.0", "::1",
+        )
         boto_config = BotoConfig(
             s3={"addressing_style": "path"},
             signature_version=signature_version,
             max_pool_connections=max_connections,
+            proxies={} if is_local else None,
         )
 
         client_kwargs = {
