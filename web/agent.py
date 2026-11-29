@@ -21,7 +21,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 
 from agent.agent import DefaultAgent
 from agent.data import AgentDefinition, AgentKnowledge
-from agent.factory import default_assistant_definition
+from agent.factory import DEFAULT_ASSISTANT_ID, default_assistant_definition
 from web.config import render_template
 
 router = APIRouter()
@@ -260,7 +260,7 @@ async def _forward(ws: WebSocket, sess: ChatSession, session_id: int,
 def _build_chat_agent(app_state) -> DefaultAgent:
     """聊天室默认 agent -- 走统一 AgentFactory.build 入口。
 
-    ``default_assistant_definition()`` 声明会话级记忆 + 全量工具;
+    ``default_assistant_definition()`` 声明角色级长期记忆 + 全量工具;
     工厂持有 base_prompt / MCP 共享 registry,per-session 隔离构建。
     """
     return app_state.agent_factory.build(default_assistant_definition())
@@ -297,7 +297,11 @@ async def _start_chat(
     if sess.db is not None:
         try:
             key = sess.current_key or "chat"
-            agent_id = key[len("agent:"):] if key.startswith("agent:") else "0"
+            # 默认助手已转正为固定 ID 的角色;存量 "0" 行仅历史遗留
+            agent_id = (
+                key[len("agent:"):] if key.startswith("agent:")
+                else DEFAULT_ASSISTANT_ID
+            )
             await asyncio.to_thread(
                 sess.db.save_agent_message, sess.session_id, "user", message,
                 agent_id=agent_id)

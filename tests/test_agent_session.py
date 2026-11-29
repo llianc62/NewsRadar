@@ -554,8 +554,10 @@ async def test_start_chat_user_row_carries_agent_id(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_start_chat_user_row_default_agent_id_zero(monkeypatch):
-    """默认助手(current_key="chat")时,user 落库 agent_id 为 "0"。"""
+async def test_start_chat_user_row_default_agent_id(monkeypatch):
+    """默认助手(current_key="chat")时,user 落库 agent_id 为默认助手固定 ID。"""
+    from agent.factory import DEFAULT_ASSISTANT_ID
+
     monkeypatch.setattr("web.agent._sessions", {})
     db = _CaptureDB()
     sess = get_session(1, db=db)
@@ -567,7 +569,7 @@ async def test_start_chat_user_row_default_agent_id_zero(monkeypatch):
     ct = await _start_chat(sess, "hello", model_name="quick",
                            running_mode="normal", app_state=_FakeAppState())
     await ct.task
-    assert db.saved_agent_ids == ["0"]
+    assert db.saved_agent_ids == [DEFAULT_ASSISTANT_ID]
 
 
 # ── _switch_agent: freeze 旧 -> build/复用 -> activate 新 ─────────

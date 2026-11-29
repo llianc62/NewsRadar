@@ -9,6 +9,7 @@ import pytest
 from langchain_core.messages import AIMessage, AIMessageChunk
 
 from agent.factory import AgentFactory, _register_mcp_tools
+from agent.factory import DEFAULT_ASSISTANT_ID, default_assistant_definition
 from agent.agent import DefaultAgent
 from agent.executor import ReActExecutor
 from agent.memory import LongTermMemory, MemoryExtractor, NullMemory
@@ -532,13 +533,16 @@ class TestAgentFactoryBuild:
 
 
 def test_default_assistant_definition():
-    """默认助手定义:无 id / 全量工具 / short 记忆 / 无 prompt / 无知识库。"""
-    from agent.factory import default_assistant_definition
+    """默认助手定义:固定 ID / 全量工具 / long 记忆 / 无 prompt / 无知识库。"""
+    from agent.factory import DEFAULT_ASSISTANT_ID, default_assistant_definition
 
     d = default_assistant_definition()
 
-    assert d.id == "" and d.tools is None and d.memory_type == "short"
+    assert d.id == DEFAULT_ASSISTANT_ID and d.tools is None
+    assert d.memory_type == "long"
     assert d.system_prompt == "" and d.knowledge_id is None
+    # 固定 ID 必须确定性:重启/多进程生成的定义一致,才能与 DB 种子行对上
+    assert d.id == default_assistant_definition().id
 
 
 # ── Backward compatibility tests ────────────────────────────────
@@ -684,11 +688,44 @@ class TestDefaultAgentExecutorIntegration:
         assert "".join(tokens).startswith("hello")
 
 
-def test_default_assistant_definition_uses_short_memory():
-    """默认助手定义走 memory_type='short'(D2),不用 long。"""
-    from agent.factory import default_assistant_definition
+def test_default_assistant_definition_uses_long_memory():
+    """默认助手定义走 memory_type='long'(角色级记忆,含跨会话小结)。"""
+    from agent.factory import DEFAULT_ASSISTANT_ID, default_assistant_definition
 
-    assert default_assistant_definition().memory_type == "short"
+    d = default_assistant_definition()
+    assert d.memory_type == "long"
+    assert d.id == DEFAULT_ASSISTANT_ID
+
+
+class TestSeedDefaultAssistant:
+    """start() 种子默认助手进 agent_definitions(提炼器 scope 映射只认表内角色)。"""
+
+    @pytest.mark.asyncio
+    async def test_start_seeds_when_missing(self):
+        db = MagicMock()
+        db.get_agent_definition.return_value = None
+        factory = AgentFactory(_models_cfg(), db, Registry())
+        await factory.start()
+
+        db.get_agent_definition.assert_called_once_with(DEFAULT_ASSISTANT_ID)
+        created = db.create_agent_definition.call_args.args[0]
+        assert created.id == DEFAULT_ASSISTANT_ID and created.name == "默认助手"
+
+    @pytest.mark.asyncio
+    async def test_start_is_idempotent_when_row_exists(self):
+        db = MagicMock()
+        db.get_agent_definition.return_value = default_assistant_definition()
+        factory = AgentFactory(_models_cfg(), db, Registry())
+        await factory.start()
+
+        db.create_agent_definition.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_seed_failure_degrades_without_raising(self):
+        db = MagicMock()
+        db.get_agent_definition.side_effect = RuntimeError("db down")
+        factory = AgentFactory(_models_cfg(), db, Registry())
+        await factory.start()  # 只降级告警,不阻塞启动
 
 
 # ── 角色 agent 端到端回归(Task 8) ───────────────────────────────
