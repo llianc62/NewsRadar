@@ -1,8 +1,8 @@
 # DefaultAgent v1 架构设计
 
-> **版本**: v1.2  
-> **设计日期**: 2026-07-09 / 更新 2026-07-10  
-> **状态**: Phase 1+2+3 已完成  
+> **版本**: v1.2
+> **设计日期**: 2026-07-09 / 更新 2026-07-10
+> **状态**: Phase 1+2+3 已完成
 > **目标**: 设计一个模块化、可组合的 Agent 基座，支持热插拔的能力模块
 
 ---
@@ -170,22 +170,22 @@ agent.chat(user_input)
 ```python
 class BaseClient(ABC):
     """所有 LLM Client 的基类。
-    
+
     构造只收连接级参数，model 在每次调用时传入。
     同一个 Client 实例可切换不同模型。
     """
-    
+
     def __init__(self, api_key: str, base_url: str = ""):
         self.api_key = api_key
         self.base_url = base_url
-    
+
     @abstractmethod
     async def chat(self, model: str, messages: list[dict],
                    temperature: float = 0.7, top_p: float = 1.0,
                    **kwargs) -> str:
         """非流式调用，返回完整文本。"""
         ...
-    
+
     @abstractmethod
     async def chat_stream(self, model: str, messages: list[dict],
                           temperature: float = 0.7, top_p: float = 1.0,
@@ -197,14 +197,14 @@ class BaseClient(ABC):
 class OpenAIClient(BaseClient):
     def __init__(self, api_key: str, base_url: str = ""):
         self._client = OpenAI(api_key=api_key, base_url=base_url or None)
-    
+
     async def chat(self, model, messages, temperature=0.7, top_p=1.0, **kwargs) -> str:
         resp = self._client.chat.completions.create(
             model=model, messages=messages,
             temperature=temperature, top_p=top_p, **kwargs
         )
         return resp.choices[0].message.content
-    
+
     async def chat_stream(self, model, messages, temperature=0.7, top_p=1.0, **kwargs) -> AsyncIterator[str]:
         stream = self._client.chat.completions.create(
             model=model, messages=messages,
@@ -220,10 +220,10 @@ class OpenAIClient(BaseClient):
 class AnthropicClient(BaseClient):
     def __init__(self, api_key: str, base_url: str = ""):
         self._client = Anthropic(api_key=api_key, base_url=base_url or None)
-    
+
     async def chat(self, model, messages, temperature=0.7, top_p=1.0, **kwargs) -> str:
         ...
-    
+
     async def chat_stream(self, model, messages, temperature=0.7, top_p=1.0, **kwargs) -> AsyncIterator[str]:
         ...
 ```
@@ -239,33 +239,33 @@ _PROVIDER_MAP: dict[str, type[BaseClient]] = {
 
 class ModelHub:
     """LLM Client 管理器。
-    
+
     职责:
     - 管理模型配置（原始 dict 格式）
     - 惰性创建 BaseClient 实例
     - 按名称（别名）返回 Client
-    
+
     不负责:
     - ❌ 封装 chat() / chat_stream() 调用
     - ❌ 模型选择逻辑（交给 Executor）
-    
+
     使用方式:
         hub = ModelHub(config={
             "default": {"protocol": "openai", "model": "gpt-4o", "api_key": "..."},
             "cheap":   {"protocol": "openai", "model": "gpt-4o-mini", "api_key": "..."},
         })
-        
+
         client = hub.get_default()
         resp = await client.chat(model="gpt-4o", messages=[...])
     """
-    
+
     def __init__(self, config: dict):
         self._config = config
         self._clients: dict[str, BaseClient] = {}
-    
+
     def get_default(self) -> BaseClient:
         return self.get("default")
-    
+
     def get(self, name: str) -> BaseClient:
         if name not in self._clients:
             cfg = self._config[name]           # KeyError 自动传播
@@ -280,7 +280,7 @@ class ModelHub:
                 base_url=cfg.get("base_url", ""),
             )
         return self._clients[name]
-    
+
     def get_model_version(self, name: str) -> str:
         return self._config[name]["model"]
 ```
@@ -312,12 +312,12 @@ class ModelHub:
 ```python
 class MemoryModule(ABC):
     """记忆模块基类。"""
-    
+
     @abstractmethod
     async def on_before_execute(self, ctx: Context):
         """执行前：检索相关记忆，注入到 Context。"""
         ...
-    
+
     @abstractmethod
     async def on_after_execute(self, ctx: Context):
         """执行后：存储本次交互到记忆。"""
@@ -334,18 +334,18 @@ class ShortTermMemory(MemoryModule):
     """
     短期记忆——内存级滑动窗口，重启即失。
     适用于：不需要跨会话记忆的场景（单页 AI 助手、一次性对话）。
-    
+
     合并了原 InMemory 的设计，统一为消息列表滑动窗口。
     """
-    
+
     def __init__(self, window_size: int = 20):
         self._window: list[dict] = []
         self._window_size = window_size
-    
+
     async def on_before_execute(self, ctx: Context):
         """将历史消息列表注入 Context。"""
         ctx.memory_context = self._window  # 直接传消息列表
-    
+
     async def on_after_execute(self, ctx: Context):
         self._window.append({"role": "user", "content": ctx.user_input})
         self._window.append({"role": "assistant", "content": ctx.assistant_output})
@@ -455,7 +455,7 @@ class PgMemoryStorage(MemoryStorage):
         - idx_memories_search: GIN (to_tsvector('english', content))
         - idx_memories_search_trgm: GIN (content gin_trgm_ops)
     """
-    
+
     def __init__(self, db, memory_id: str = ""):
         self._db = db
         self._memory_id = memory_id
@@ -534,7 +534,7 @@ class PgMemoryStorage(MemoryStorage):
 ```python
 class KnowledgeModule(ABC):
     """知识库模块基类。"""
-    
+
     @abstractmethod
     async def on_before_execute(self, ctx: Context):
         """执行前：检索相关知识，注入 Context。"""
@@ -549,7 +549,7 @@ class NullKnowledge(KnowledgeModule):
 class RAGKnowledge(KnowledgeModule):
     """
     基于向量检索的知识库。
-    
+
     使用方式:
         kb = RAGKnowledge(
             name="news_knowledge",
@@ -557,12 +557,12 @@ class RAGKnowledge(KnowledgeModule):
             vector_store=PgVector(connection=pg),
         )
     """
-    
+
     def __init__(self, name: str, embedding, vector_store):
         self._name = name
         self._embedding = embedding
         self._store = vector_store
-    
+
     async def on_before_execute(self, ctx: Context):
         if not ctx.user_input:
             return
@@ -935,12 +935,12 @@ if __name__ == "__main__":
 ```python
 class Executor(ABC):
     """执行器基类——定义 Agent 的执行策略。"""
-    
+
     @abstractmethod
     async def run(self, ctx: Context, brain: ModelHub, **kwargs) -> str:
         """执行一次完整的推理循环。"""
         ...
-    
+
     @abstractmethod
     async def run_stream(self, ctx: Context, brain: ModelHub, **kwargs) -> AsyncIterator[str]:
         """流式版本。"""
@@ -951,41 +951,41 @@ class DirectExecutor(Executor):
     """
     简单直调执行器——没有 ReAct 循环，没有工具调用。
     适用于：简单问答、分类、不需要工具的纯文本场景。
-    
+
     Phase 1 实现：只接受 ctx 和 brain，不依赖 memory/knowledge/tools。
     Phase 2+ 扩展：加入 hook 调用点。
     """
-    
+
     async def run(self, ctx: Context, brain: ModelHub, **kwargs) -> str:
         model_name = ctx.model_name or "default"
         client = brain.get(model_name)
-        
+
         messages = []
         if ctx.system_prompt:
             messages.append({"role": "system", "content": ctx.system_prompt})
         # Phase 2+: memory.on_before → memory_context 注入
         # Phase 2+: knowledge.on_before → knowledge_context 注入
         messages.append({"role": "user", "content": ctx.user_input})
-        
+
         response = await client.chat(
             model=brain.get_model_version(model_name),
             messages=messages,
         )
-        
+
         ctx.assistant_output = response
         ctx.model_used = model_name
         # Phase 2+: memory.on_after → 存储记忆
         return response
-    
+
     async def run_stream(self, ctx: Context, brain: ModelHub, **kwargs) -> AsyncIterator[str]:
         model_name = ctx.model_name or "default"
         client = brain.get(model_name)
-        
+
         messages = []
         if ctx.system_prompt:
             messages.append({"role": "system", "content": ctx.system_prompt})
         messages.append({"role": "user", "content": ctx.user_input})
-        
+
         chunks: list[str] = []
         async for token in client.chat_stream(
             model=brain.get_model_version(model_name),
@@ -993,7 +993,7 @@ class DirectExecutor(Executor):
         ):
             chunks.append(token)
             yield token
-        
+
         ctx.assistant_output = "".join(chunks)
         ctx.model_used = model_name
 
@@ -1158,16 +1158,16 @@ agent = DefaultAgent(
 @dataclass
 class Context:
     """单次 chat() 调用的共享上下文。"""
-    
+
     # 输入
     user_input: str
     session_id: str = ""
     system_prompt: str = ""
     model_name: str = "default"
-    
+
     # 输出
     assistant_output: str = ""
-    
+
     # 元数据
     step_count: int = 0
     model_used: str = ""
@@ -1177,7 +1177,7 @@ class Context:
 @dataclass
 class AgentResult:
     """Agent 调用的返回结果。"""
-    
+
     content: str
     model_used: str = ""
     total_tokens: int = 0
@@ -1189,25 +1189,25 @@ class AgentResult:
 @dataclass
 class Context:
     """单次 execute 调用的共享上下文。"""
-    
+
     # 输入
     user_input: str
     session_id: str = ""
     system_prompt: str = ""
     model_name: str = "default"
-    
+
     # 模块写入（由 Memory/Knowledge 在 on_before 中填充）
     memory_context: Any = None       # 记忆检索结果 ← Phase 2
     knowledge_context: Any = None    # 知识库检索结果 ← Phase 4
-    
+
     # 执行过程
     history: list[dict] = field(default_factory=list)  # ← Phase 2
     tool_calls: list = field(default_factory=list)      # ← Phase 3
     tool_results: list = field(default_factory=list)    # ← Phase 3
-    
+
     # 输出
     assistant_output: str = ""
-    
+
     # 元数据
     step_count: int = 0
     model_used: str = ""
@@ -1232,11 +1232,11 @@ class ToolCall:
 ```python
 class DefaultAgent:
     """模块化 Agent 基座。
-    
+
     config 接收总配置文件（config.yaml）中关于模型配置的子项 dict
     （即 config["models"]），直接传递给 ModelHub。
     config 是必传参数。
-    
+
     使用方式:
         # 最小构造——只传必填参数
         agent = DefaultAgent(
@@ -1245,7 +1245,7 @@ class DefaultAgent:
             },
             executor=DirectExecutor(),
         )
-        
+
         # 带系统提示词
         agent = DefaultAgent(
             config={
@@ -1253,10 +1253,10 @@ class DefaultAgent:
             },
             system_prompt="你是一个新闻分析助手。",
         )
-        
+
         result = await agent.chat("今天的头条是什么？")
     """
-    
+
     def __init__(
         self,
         config: dict,
@@ -1268,7 +1268,7 @@ class DefaultAgent:
         self.executor = executor or DirectExecutor()
         self.memory = memory or NullMemory()
         self.system_prompt = system_prompt
-    
+
     async def chat(
         self,
         user_input: str,
@@ -1290,7 +1290,7 @@ class DefaultAgent:
             model_used=ctx.model_used,
             total_tokens=ctx.total_tokens,
         )
-    
+
     async def chat_stream(
         self,
         user_input: str,

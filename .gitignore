@@ -8,7 +8,6 @@ dist/
 
 .docker/
 
-
 .claude/
 .superpowers/
 .codegraph/
@@ -38,3 +37,5 @@ progress.md
 
 # 迁移用的 dump/镜像 tar（本地临时）
 migrate/
+
+.worktreeinclude
