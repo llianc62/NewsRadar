@@ -307,16 +307,22 @@ class PostgreSQL:
                         )"""
                     )
                     cur.execute(
-                        """CREATE UNIQUE INDEX IF NOT EXISTS idx_failed_tasks_dedup
-                           ON failed_tasks (task_type, (context->>'url'))
-                           WHERE status = 'pending'"""
-                    )
-                    cur.execute(
                         """CREATE INDEX IF NOT EXISTS idx_failed_tasks_status
                            ON failed_tasks (status, task_type, retry_times)"""
                     )
                     conn.commit()
                     print("[DB] Migration complete: failed_tasks table created.")
+
+                # 去重索引表达式迁移：旧索引建在 (context->>'url')，NULL 互不相等
+                # 使无 url 的 task 可重复插入。必须先 DROP 再重建——CREATE
+                # ... IF NOT EXISTS 对已存在旧索引是 no-op，不会更新表达式。
+                cur.execute("DROP INDEX IF EXISTS idx_failed_tasks_dedup")
+                cur.execute(
+                    """CREATE UNIQUE INDEX idx_failed_tasks_dedup
+                       ON failed_tasks (task_type, COALESCE(context->>'url', ''))
+                       WHERE status = 'pending'"""
+                )
+                conn.commit()
 
                 # Migration 004: change ranks column from SMALLINT[] to JSONB
                 # for heat_score tracking with [rank, total] snapshots.
@@ -2407,7 +2413,10 @@ class PostgreSQL:
         """Record a failed task for later retry.
 
         Uses ``INSERT ... ON CONFLICT DO NOTHING`` so duplicate pending
-        tasks for the same URL + task_type are silently ignored.
+        tasks for the same URL + task_type are silently ignored. Missing
+        ``url`` is normalised to ``''`` so no-url tasks dedupe too (the
+        conflict target must match the ``idx_failed_tasks_dedup``
+        expression exactly).
 
         Returns:
             The new task ``id``, or ``None`` if a pending task for the
@@ -2418,7 +2427,7 @@ class PostgreSQL:
                 cur.execute(
                     """INSERT INTO failed_tasks (task_type, context, max_retry)
                        VALUES (%s, %s, %s)
-                       ON CONFLICT (task_type, (context->>'url'))
+                       ON CONFLICT (task_type, COALESCE(context->>'url', ''))
                        WHERE status = 'pending'
                        DO NOTHING
                        RETURNING id""",
