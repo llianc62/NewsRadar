@@ -23,7 +23,7 @@ from datetime import date as date_type
 from datetime import datetime
 from typing import Any, List, Optional
 
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -39,6 +39,8 @@ from storage.files import FileStorage, LocalStorage, S3Storage
 from utils import format_date_today
 
 router = APIRouter()
+
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -230,6 +232,9 @@ async def hot_news(
     page_size: int = Query(20, ge=10, le=50),
 ):
     """Hot news page — editorial masonry layout with date-first filtering."""
+    if (date_from and not _DATE_RE.match(date_from)) \
+            or (date_to and not _DATE_RE.match(date_to)):
+        raise HTTPException(status_code=400, detail="invalid date, expect YYYY-MM-DD")
     db = request.app.state.db
     per_page = page_size
     offset = (page - 1) * per_page
