@@ -499,6 +499,7 @@ class TestFailedTasksDedupIndex:
             [True],    # migration 001
             [True],    # migration 002
             [True],    # migration 003: failed_tasks exists
+            [False],   # dedup 索引守卫：仍是旧表达式 → DROP+重建
             ["jsonb"], # migration 004
             [False],   # migration 006
             [False],   # migration 007
