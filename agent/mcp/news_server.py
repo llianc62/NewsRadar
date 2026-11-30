@@ -274,8 +274,10 @@ def search_news_semantic(query: str, days: int = 7, event_type: str = "",
 
     比 search_news 更擅长"意思相近但字面不同"的查询（如"大涨"命中
     "放量上攻、集体飘红"）。返回 {"mode": "vector+keyword"|"keyword-only",
-    "items": [...]}；提炼层为空或向量服务不可用时自动降级纯词面
-    （mode=keyword-only），结果仍可用。
+    "items": [...]}；向量服务不可用时自动降级纯词面（mode=keyword-only）。
+    命中但尚无 LLM 提炼行的文章（提炼层为空 / 回填未补齐）同样返回——
+    其 summary 为站点原文、event_type/entities/key_facts/significance
+    为空；带 event_type 过滤时只返回有该类提炼行的文章。
 
     Args:
         query: 查询语句（自然语言即可）

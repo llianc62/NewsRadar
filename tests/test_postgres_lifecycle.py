@@ -81,6 +81,7 @@ class TestInitSchema:
             [True],    # migration 001: idx_fulltext has content
             [True],    # migration 002: idx_fulltext_trgm exists
             [True],    # migration 003: failed_tasks table exists
+            [True],    # dedup 索引已是 COALESCE 表达式（无需重建）
             ["jsonb"], # migration 004: ranks column already JSONB
             [False],   # migration 006: idx_dedup_hotlist already on (url) only
             [False],   # migration 007: crawled_at column not yet added
@@ -108,6 +109,7 @@ class TestInitSchema:
             [True],   # migration 001: ok
             [True],   # migration 002: ok
             [True],   # migration 003: ok
+            [True],   # dedup 索引已是 COALESCE 表达式（无需重建）
             ["jsonb"], # migration 004: ranks column already JSONB
             [False],   # migration 006: idx_dedup_hotlist already on (url)
             [False],   # migration 007: crawled_at column not yet added
@@ -151,6 +153,7 @@ class TestRunMigrations:
             [idx_fulltext_with_content],
             [idx_trgm_exists],
             [True],  # migration 003: failed_tasks table exists
+            [True],  # dedup 索引已是 COALESCE 表达式（无需重建）
             ["jsonb"],  # migration 004: ranks column already JSONB
             [False],   # migration 006: idx_dedup_hotlist already on (url)
             [False],   # migration 007: crawled_at column not yet added
@@ -165,9 +168,9 @@ class TestRunMigrations:
         mock_cur = self._setup_pg_for_migration(pg_unconnected, True, True)
         pg_unconnected._run_migrations()
         executes = [str(c[0][0]) for c in mock_cur.execute.call_args_list]
-        # migration 001 不应 DROP 全文索引（failed_tasks 去重索引的
-        # 无条件 DROP/CREATE 属另一条迁移，与本用例无关）
-        drop_calls = [s for s in executes if "DROP INDEX" in s and "idx_fulltext" in s]
+        # 不应该有任何 DROP INDEX（含 failed_tasks 去重索引——守卫下
+        # 已是 COALESCE 表达式时不再重建）
+        drop_calls = [s for s in executes if "DROP INDEX" in s]
         assert len(drop_calls) == 0
 
     def test_migration_001_rebuilds_when_content_missing(self, pg_unconnected):
@@ -200,6 +203,20 @@ class TestRunMigrations:
         executes = [str(c[0][0]) for c in mock_cur.execute.call_args_list]
         assert any("idx_memories_embedding" in s for s in executes)
 
+    def test_dedup_index_rebuilds_when_old_expression(self, pg_unconnected):
+        """去重索引缺失或仍是旧表达式时才 DROP+CREATE（守卫生效）。"""
+        mock_cur = self._setup_pg_for_migration(pg_unconnected, True, True)
+        # 第 4 个 fetchone（dedup 索引 COALESCE 检查）返回 False → 重建
+        side = list(mock_cur.fetchone.side_effect)
+        side[3] = [False]
+        mock_cur.fetchone.side_effect = side
+        pg_unconnected._run_migrations()
+        executes = [str(c[0][0]) for c in mock_cur.execute.call_args_list]
+        assert any("DROP INDEX IF EXISTS idx_failed_tasks_dedup" in s
+                   for s in executes)
+        assert any("UNIQUE INDEX idx_failed_tasks_dedup" in s
+                   and "COALESCE" in s for s in executes)
+
     def test_migrations_idempotent(self, pg_unconnected):
         """两次调用 _run_migrations 第二次无变化。"""
         mock_cur = self._setup_pg_for_migration(pg_unconnected, True, True)
@@ -209,24 +226,18 @@ class TestRunMigrations:
         # Reset mock for second call
         mock_cur2 = MagicMock()
         mock_cur2.fetchone.side_effect = [
-            [True], [True], [True], ["jsonb"], [False], [True], [True],
-            [True], [True], [True],
+            [True], [True], [True], [True], ["jsonb"], [False], [True],
+            [True], [True], [True], [True],
         ]
         pg_unconnected._pool.getconn.return_value.cursor.return_value.__enter__.return_value = mock_cur2
 
         pg_unconnected._run_migrations()
-        # 第二次调用只有 2 个 SELECT EXISTS（检查索引状态）
-        # fetchone 被调用 2 次（每个 migration 检查一次），不应该有 DDL
+        # 第二次调用只有 SELECT EXISTS（检查索引状态），不应该有 DDL
         # CREATE INDEX IF NOT EXISTS 本身幂等，只禁止非幂等 DDL
-        # failed_tasks 去重索引在 init 时每轮 DROP+CREATE（表达式迁移，
-        # 幂等重建），不计入「非幂等 DDL」判定。
         ddl_calls = [
             str(c[0][0]) for c in mock_cur2.execute.call_args_list
-            if "idx_failed_tasks_dedup" not in str(c[0][0])
-            and (
-                ("CREATE INDEX" in str(c[0][0]) and "IF NOT EXISTS" not in str(c[0][0]))
-                or "DROP INDEX" in str(c[0][0])
-            )
+            if ("CREATE INDEX" in str(c[0][0]) and "IF NOT EXISTS" not in str(c[0][0]))
+            or "DROP INDEX" in str(c[0][0])
         ]
         assert len(ddl_calls) == 0
 

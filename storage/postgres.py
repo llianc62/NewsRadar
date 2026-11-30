@@ -79,6 +79,7 @@ _UPDATE_SET = """title = EXCLUDED.title,
         tags = EXCLUDED.tags,
         ranks = EXCLUDED.ranks,
         heat_score = EXCLUDED.heat_score,
+        sentiment_score = EXCLUDED.sentiment_score,
         content = CASE
             WHEN news_articles.content IS NULL OR news_articles.content = ''
             THEN EXCLUDED.content
@@ -94,6 +95,7 @@ _UPDATE_SET_OVERWRITE = """title = EXCLUDED.title,
         summary = EXCLUDED.summary,
         category = EXCLUDED.category,
         tags = EXCLUDED.tags,
+        sentiment_score = EXCLUDED.sentiment_score,
         content = EXCLUDED.content"""
 
 _HOTLIST_INSERT_SQL = f"""{_INSERT_PREFIX}
@@ -143,6 +145,16 @@ _DISTILLED_FRESH_JOIN = (
 # 检索侧水合摘要：副表 summary（LLM 重写版）优先、主表回退——
 # backfill/retry 路径只写副表时主表摘要仍是站点原文。
 _SUMMARY_HYDRATE = "COALESCE(NULLIF(d.summary, ''), a.summary) AS summary"
+
+# search_news_semantic 水合用 LEFT JOIN：无新鲜提炼行的命中（jieba 模式
+# 全库 / backfill 未补齐 / refetch 后 hash 失配）仍返回——主表字段照常、
+# 提炼字段置 NULL。词面命中绝不静默丢结果（§5：旧功能不被新功能拖累）。
+# get_entity_news / get_market_summary 保持 INNER：聚合语义要求有提炼行，
+# 层空走 available=false 降级。
+_DISTILLED_FRESH_LEFT = (
+    "LEFT JOIN news_distilled d ON d.url = a.url AND d.content_hash = "
+    "encode(sha256(convert_to(left(a.content, 4000), 'UTF8')), 'hex')"
+)
 
 
 def _load_schema() -> str:
@@ -313,16 +325,28 @@ class PostgreSQL:
                     conn.commit()
                     print("[DB] Migration complete: failed_tasks table created.")
 
-                # 去重索引表达式迁移：旧索引建在 (context->>'url')，NULL 互不相等
-                # 使无 url 的 task 可重复插入。必须先 DROP 再重建——CREATE
-                # ... IF NOT EXISTS 对已存在旧索引是 no-op，不会更新表达式。
-                cur.execute("DROP INDEX IF EXISTS idx_failed_tasks_dedup")
+                # 去重索引表达式迁移：旧索引建在 (context->>'url')，NULL 互不
+                # 相等使无 url 的 task 可重复插入。仅在索引缺失或仍是旧表达
+                # 式时才 DROP+CREATE——无条件重建会每轮拿独占锁，且 DROP 与
+                # CREATE 之间并发 record_failure 可插入重复 pending 行。
                 cur.execute(
-                    """CREATE UNIQUE INDEX idx_failed_tasks_dedup
-                       ON failed_tasks (task_type, COALESCE(context->>'url', ''))
-                       WHERE status = 'pending'"""
+                    """SELECT EXISTS (
+                        SELECT 1 FROM pg_indexes
+                        WHERE indexname = 'idx_failed_tasks_dedup'
+                          AND indexdef LIKE '%COALESCE%'
+                    )"""
                 )
-                conn.commit()
+                if not cur.fetchone()[0]:
+                    print("[DB] Migrating: rebuilding idx_failed_tasks_dedup"
+                          " with COALESCE expression...")
+                    cur.execute("DROP INDEX IF EXISTS idx_failed_tasks_dedup")
+                    cur.execute(
+                        """CREATE UNIQUE INDEX idx_failed_tasks_dedup
+                           ON failed_tasks (task_type, COALESCE(context->>'url', ''))
+                           WHERE status = 'pending'"""
+                    )
+                    conn.commit()
+                    print("[DB] Migration complete: idx_failed_tasks_dedup rebuilt.")
 
                 # Migration 004: change ranks column from SMALLINT[] to JSONB
                 # for heat_score tracking with [rank, total] snapshots.
@@ -1787,8 +1811,9 @@ class PostgreSQL:
         """双通道语义检索：向量近邻 + 词面 ILIKE，Python 侧 RRF 融合。
 
         RRF 放 Python 不放 SQL：可单测、可调权，向量通道不可用时
-        自动降级纯词面单通道（mode="keyword-only"）。水合只取新鲜提炼
-        行（content_hash 校验），摘要副表优先、主表回退。
+        自动降级纯词面单通道（mode="keyword-only"）。水合 LEFT JOIN 新鲜
+        提炼行（content_hash 校验）：无提炼行的命中照样返回——主表字段
+        照常、提炼字段置 NULL、摘要回退站点原文；摘要副表优先。
         """
         # ① 向量通道
         vec_urls: List[str] = []
@@ -1856,14 +1881,14 @@ class PostgreSQL:
             return {"mode": mode, "items": []}
         candidates = sorted(scores, key=scores.get, reverse=True)
 
-        # ④ 水合（新鲜提炼行）+ event_type 过滤
+        # ④ 水合（LEFT JOIN：无提炼行的命中也返回）+ event_type 过滤
         hydrate_sql = f"""
             SELECT a.url, a.title, {_SUMMARY_HYDRATE},
                    d.event_type, d.entities, d.key_facts,
                    d.significance, a.heat_score, a.sentiment_score,
                    a.published_at, a.source_name
             FROM news_articles a
-            {_DISTILLED_FRESH_JOIN}
+            {_DISTILLED_FRESH_LEFT}
             WHERE a.url = ANY(%s)"""
         hparams: List[Any] = [candidates]
         if event_type:
