@@ -81,7 +81,7 @@ async def knowledge_settings_page(request: Request):
     """知识库管理页面 —— 列表视图 + 详情视图。"""
     return HTMLResponse(
         render_template(
-            "pages/settings_knowledge.html", {"request": request, "active_page": "settings_knowledge"}
+            "pages/settings_knowledge.html", **{"request": request, "active_page": "settings_knowledge"}
         )
     )
 
