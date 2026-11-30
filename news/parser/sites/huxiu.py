@@ -20,13 +20,14 @@ class HuxiuParser(HtmlParser):
        主要噪声源。
     """
 
+    def _extract(self, html: str, url: str = "") -> tuple[str, dict]:
+        # 元数据改从原始 HTML 提取后，tags 仍取剔除 meta keywords 的来源，
+        # 否则站点标识会污染 tags（_preprocess 的清理不再影响元数据）。
+        tags = self._extract_metadata(self._preprocess(html, url), url)["tags"]
+        return html, {"tags": tags}
+
     def _preprocess(self, html: str, url: str) -> str:
-        html = re.sub(
-            r'<meta[^>]+name=["\']keywords["\'][^>]*/?>',
-            '',
-            html,
-            flags=re.I,
-        )
+        html = self._strip_meta_keywords(html)
         return re.sub(
             r'<div[^>]*class=["\'][^"\']*article__canonical[^"\']*["\'][^>]*>.*?</div>',
             '',

@@ -37,7 +37,7 @@ class ZaobaoParser(HtmlParser):
 
     def _preprocess(self, html: str, url: str) -> str:
         """修复懒加载图片、解析相对 URL、包裹裸 img。"""
-        html = ZaobaoParser._fix_lazy_images(html)
+        html = self._resolve_lazy_images(html)
         html = ZaobaoParser._resolve_image_urls(html, url)
         html = ZaobaoParser._wrap_bare_images(html)
         return html
@@ -141,22 +141,6 @@ class ZaobaoParser(HtmlParser):
         return result
 
     # ── Image helpers (shared across site parsers) ────────────────
-
-    @staticmethod
-    def _fix_lazy_images(html_text: str) -> str:
-        """Convert lazy-loaded ``data-src`` to ``src``."""
-        for data_attr in ("data-src", "data-original", "data-srcset"):
-            html_text = re.sub(
-                rf"<img([^>]*)\s+{data_attr}=[\"']([^\"']+)[\"']([^>]*)\s+src=[\"'][^\"']*[\"']",
-                rf"<img\1 src=\"\2\"\3",
-                html_text,
-            )
-            html_text = re.sub(
-                rf"<img([^>]*)\s+src=[\"'][^\"']*[\"']([^>]*)\s+{data_attr}=[\"']([^\"']+)[\"']",
-                rf"<img\1 src=\"\3\"\2",
-                html_text,
-            )
-        return html_text
 
     @staticmethod
     def _resolve_image_urls(html_text: str, base_url: str) -> str:

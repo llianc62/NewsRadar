@@ -38,3 +38,11 @@ class TestFastbullParserFixture:
         result = parser.parse(html, url="https://www.fastbull.com/")
         if result and "!" in result["markdown"]:
             assert "data:image" not in result["markdown"]
+
+    def test_tags_empty_after_preprocess(self):
+        """meta keywords are sentence noise — must not become tags."""
+        html = (FIXTURES / "fastbull.html").read_text(encoding="utf-8")
+        parser = FastbullParser()
+        result = parser.parse(html, url="https://www.fastbull.com/cn/news-detail/4380496_1")
+        assert result is not None
+        assert result["tags"] == []

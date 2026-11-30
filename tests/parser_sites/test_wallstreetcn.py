@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 
+from news.parser.parser import HtmlParser
 from news.parser.sites.wallstreetcn import WallstreetcnParser
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -114,10 +115,10 @@ class TestWallstreetcnParser:
         assert "<img" in result
         assert "src='https://example.com/img.jpg'" in result
 
-    def test_fix_lazy_images(self):
-        """_fix_lazy_images — converts data-src to src."""
+    def test_resolve_lazy_images(self):
+        """_resolve_lazy_images — converts data-src to src."""
         html_input = "<img data-src='https://example.com/img.jpg' src='placeholder.jpg'>"
-        result = WallstreetcnParser._fix_lazy_images(html_input)
+        result = HtmlParser._resolve_lazy_images(html_input)
         assert "data-src" not in result
         assert "https://example.com/img.jpg" in result
 

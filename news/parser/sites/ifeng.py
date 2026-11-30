@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from typing import Any, Dict, Optional
 
 from lxml import html as lxml_html
@@ -33,6 +32,14 @@ class IfengParser(HtmlParser):
         ("//div[contains(@class, 'index_copyRight_')]", "copyright footer"),
     )
 
+    # ── _extract ────────────────────────────────────────────────────
+
+    def _extract(self, html: str, url: str = "") -> tuple[str, dict]:
+        # 元数据改从原始 HTML 提取后，tags 仍取剔除 meta keywords 的来源，
+        # 否则站点标识会污染 tags（_preprocess 的清理不再影响元数据）。
+        tags = self._extract_metadata(self._preprocess(html, url), url)["tags"]
+        return html, {"tags": tags}
+
     # ── _preprocess ─────────────────────────────────────────────────
 
     def _preprocess(self, html: str, url: str) -> str:
@@ -42,12 +49,7 @@ class IfengParser(HtmlParser):
         再走 lxml DOM 清理流程。
         """
         # 移除站点全局 meta keywords 标签，让 Jieba 从正文提取
-        html = re.sub(
-            r'<meta[^>]+name=["\']keywords["\'][^>]*/?>',
-            '',
-            html,
-            flags=re.I,
-        )
+        html = self._strip_meta_keywords(html)
         try:
             tree = lxml_html.fromstring(html)
         except Exception:
