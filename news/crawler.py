@@ -1404,6 +1404,7 @@ class Crawler:
         days: Optional[int] = None,
         date_from: Optional[str] = None,
         date_to: Optional[str] = None,
+        limit: Optional[int] = None,
         dry_run: bool = False,
     ) -> Dict[str, int]:
         """补齐"有正文但无新鲜提炼行"的孤儿（同构 content backfill）。
@@ -1411,12 +1412,27 @@ class Crawler:
         覆盖 daemon 停机漏提炼 / cloud sync 合并的新行 / refetch 后
         content_hash 失配的过期行 / 提炼时 LLM 挂掉的历史孤儿。排除
         pending(已排队)与 failed(重试打满)任务记录。daemon 每轮重试后
-        跑（*days* 窗口）；CLI 存量回填走 *date_from*/*date_to* 范围。
+        跑（*days* 窗口 + retry_batch_size 上限）；CLI 存量回填走
+        *date_from*/*date_to* 范围 + 显式 *limit* 上限。
+
+        Raises:
+            ValueError: 既无 *days* 窗口又无 *limit*——无上限全库反连接
+                （带正文逐行 sha256）不可接受，必须显式约束。
         """
+        # 非 agent 后端先短路：不跑反连接查询（jieba 模式 --dry-run
+        # 也不该全库扫一遍）
+        if not hasattr(self._get_analyzer(), "distill_batch"):
+            print("[Crawler] analyzer 非 agent 后端，无提炼写入方，跳过 backfill")
+            return {"total": 0, "success": 0, "failed": 0}
+        if days is None and limit is None:
+            raise ValueError(
+                "backfill_distilled 需要 days 窗口或显式 limit，"
+                "拒绝无上限全库回填")
+
         try:
             rows = list(pg.get_missing_distilled_articles(
                 days=days, date_from=date_from, date_to=date_to,
-                limit=self.retry_batch_size if days is not None else None,
+                limit=self.retry_batch_size if days is not None else limit,
             ))
         except Exception as e:
             print(f"[Crawler] Distill backfill query error (non-fatal): {e}")
@@ -1428,9 +1444,6 @@ class Crawler:
             return {"total": len(rows), "estimated_tokens": est,
                     "success": 0, "failed": 0}
 
-        if not hasattr(self._get_analyzer(), "distill_batch"):
-            print("[Crawler] analyzer 非 agent 后端，无提炼写入方，跳过 backfill")
-            return {"total": 0, "success": 0, "failed": 0}
         if not rows:
             return {"total": 0, "success": 0, "failed": 0}
 

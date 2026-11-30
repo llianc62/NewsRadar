@@ -235,7 +235,9 @@ _backfill_missing_distilled()（每轮重试后跑，对齐现有 backfill 模�
 ```
 refetch 覆盖正文 → articles 行更新，distilled 行存续
   → 检索侧水合时校验 sha256(articles.content[:4000]) == distilled.content_hash
-  → 不匹配 = 提炼过期 → 语义/聚合工具自动排除该行，并记 backfill 重提炼
+  → 不匹配 = 提炼过期 → 聚合工具（get_entity_news / get_market_summary）
+    排除该行并记 backfill 重提炼；search_news_semantic 仍返回该行
+    （LEFT JOIN，提炼字段置空、摘要回退站点原文，绝不静默丢词面命中）
   → 匹配 → 正常返回
 ```
 

@@ -158,14 +158,51 @@ class TestSemanticSearch:
         assert item["summary"] == "LLM 摘要"
         assert item["event_type"] == "market"
 
-    def test_stale_content_hash_excluded(self, pg_db):
-        """refetch 后哈希失配 → 语义检索排除该行（§4.5）。"""
+    def test_stale_content_hash_returns_row_with_empty_distilled(self, pg_db):
+        """refetch 后哈希失配 → 该行仍返回，提炼字段置空（§4.5 修订）。
+
+        词面命中绝不静默丢：聚合工具才排除失配行，search_news_semantic
+        用 LEFT JOIN 保留主表字段。
+        """
         url = URL_PREFIX + "sem-stale"
-        _insert_article(pg_db, url, title="旧文", content="旧正文")
+        _insert_article(pg_db, url, title="旧文", content="旧正文",
+                        summary="旧站点摘要")
         # 提炼行基于另一个 content → 失配
         _insert_distilled(pg_db, url, "完全不同的新正文")
 
         result = pg_db.search_news_semantic("旧正文", query_embedding=None, days=30)
+        item = next(i for i in result["items"] if i["url"] == url)
+        assert item["event_type"] is None
+        assert item["significance"] is None
+        assert item["summary"] == "旧站点摘要"  # 回退主表
+
+    def test_keyword_hit_without_distilled_row_is_returned(self, pg_db):
+        """回归：关键词命中但无提炼行 → 不被 INNER JOIN 静默过滤。
+
+        jieba 模式全库、agent 模式 backfill 未补齐期间，该工具
+        必须仍返回结果（主表字段照常、提炼字段为空）。
+        """
+        url = URL_PREFIX + "sem-undistilled"
+        _insert_article(pg_db, url, title="沪指放量上攻",
+                        content="沪指放量上攻", summary="站点原文摘要")
+        # 不插入任何 distilled 行
+
+        result = pg_db.search_news_semantic("沪指", query_embedding=None, days=30)
+        item = next(i for i in result["items"] if i["url"] == url)
+        assert item["title"] == "沪指放量上攻"
+        assert item["summary"] == "站点原文摘要"
+        assert item["event_type"] is None
+        assert item["entities"] is None
+        assert item["key_facts"] is None
+        assert item["significance"] is None
+
+    def test_event_type_filter_still_requires_distilled(self, pg_db):
+        """event_type 过滤要求有提炼行——无提炼行的命中不返回。"""
+        url = URL_PREFIX + "sem-undistilled-2"
+        _insert_article(pg_db, url, title="市场文", content="市场内容")
+        # 无 distilled 行
+        result = pg_db.search_news_semantic(
+            "市场内容", query_embedding=None, days=30, event_type="market")
         assert all(i["url"] != url for i in result["items"])
 
     def test_event_type_filter(self, pg_db):
@@ -288,6 +325,35 @@ class TestBackfillAntiJoin:
 
 
 @pytest.mark.integration
+@pytest.mark.integration
+class TestSentimentConflictOverwrite:
+    """复评③：UPSERT 冲突分支必须更新 sentiment_score——否则 refetch /
+    jieba→agent 切换后主表永久停在首次插入值，get_market_summary 的
+    avg_sentiment 聚合随之失真。"""
+
+    def test_rss_upsert_conflict_updates_sentiment(self, pg_db):
+        from news.models import NewsData, NewsItem
+
+        def _data(sent):
+            return NewsData(date="2026-12-01", items={"int-test": [NewsItem(
+                title="冲突覆盖", source_id="int-test", source_name="集成测试",
+                source_type="rss", tier=4, priority=0,
+                url=URL_PREFIX + "ups-sent", mobile_url="", rank=0,
+                guid="ups-sent-guid", published_at=_now_iso(),
+                summary="s", content="c", author="", category="",
+                tags=[], ranks=[], heat_score=50, sentiment_score=sent,
+            )]})
+
+        pg_db.save_news_data(_data(40))
+        pg_db.save_news_data(_data(85))
+        with pg_db.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT sentiment_score FROM news_articles"
+                    " WHERE guid = %s", ("ups-sent-guid",))
+                assert cur.fetchone()[0] == 85
+
+
 class TestCrawlerDistillChain:
     """Crawler._distill_article 全链（真 PG + mock LLM analyzer）。"""
 

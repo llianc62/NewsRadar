@@ -177,12 +177,13 @@ class TestRetryOneDistill:
 
 
 class TestBackfillDistilled:
-    def test_jieba_backend_skips(self, crawler, mock_pg):
+    def test_jieba_backend_skips_before_query(self, crawler, mock_pg):
+        """jieba 模式先短路：连反连接查询都不跑（--dry-run 也不全库扫）。"""
         crawler._analyzer = object()  # 无 distill_batch = jieba 模式
-        mock_pg.get_missing_distilled_articles.return_value = [_item()]
         result = crawler.backfill_distilled(mock_pg, days=7)
         assert result == {"total": 0, "success": 0, "failed": 0}
         mock_pg.record_failure.assert_not_called()
+        mock_pg.get_missing_distilled_articles.assert_not_called()
 
     def test_dry_run_returns_estimate_without_distill(self, crawler, mock_pg):
         crawler._analyzer = FakeAgentAnalyzer([])
@@ -190,12 +191,26 @@ class TestBackfillDistilled:
             _item(content="字" * 3000), _item(url="u2", content="字" * 1000)]
         result = crawler.backfill_distilled(
             mock_pg, date_from="2026-11-01", date_to="2026-11-30",
-            dry_run=True)
+            limit=5000, dry_run=True)
         assert result["total"] == 2
         # 每篇截断 3000 字 → (3000+1000)/2 = 2000
         assert result["estimated_tokens"] == 2000
         mock_pg.record_failure.assert_not_called()
-        crawler._analyzer.calls == []  # 未触发 LLM
+        assert crawler._analyzer.calls == []  # 未触发 LLM
+
+    def test_no_days_no_limit_raises(self, crawler, mock_pg):
+        """无窗口无上限 = 无 LIMIT 全库反连接——必须显式拒绝。"""
+        crawler._analyzer = FakeAgentAnalyzer([])
+        with pytest.raises(ValueError, match="limit"):
+            crawler.backfill_distilled(mock_pg, date_from="2026-11-01")
+        mock_pg.get_missing_distilled_articles.assert_not_called()
+
+    def test_explicit_limit_passes_through(self, crawler, mock_pg):
+        crawler._analyzer = FakeAgentAnalyzer([])
+        mock_pg.get_missing_distilled_articles.return_value = []
+        crawler.backfill_distilled(mock_pg, date_from="2026-11-01", limit=123)
+        assert mock_pg.get_missing_distilled_articles.call_args.kwargs[
+            "limit"] == 123
 
     def test_backfill_records_then_retries_each(self, crawler, mock_pg):
         crawler._analyzer = FakeAgentAnalyzer([dict(VALID_DISTILLED)])
@@ -227,7 +242,8 @@ class TestBackfillDistilled:
         mock_pg.get_news_content.assert_not_called()
 
     def test_days_window_passes_batch_limit(self, crawler, mock_pg):
-        crawler._analyzer = object()
+        crawler._analyzer = FakeAgentAnalyzer([])
+        mock_pg.get_missing_distilled_articles.return_value = []
         crawler.backfill_distilled(mock_pg, days=7)
         kwargs = mock_pg.get_missing_distilled_articles.call_args.kwargs
         assert kwargs["days"] == 7

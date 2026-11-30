@@ -15,6 +15,23 @@ from storage.postgres import _vec_to_str
 from tests.conftest_db import capture_sql
 
 
+# ── UPSERT 冲突分支的 sentiment_score 覆盖 ─────────────────────────
+
+
+class TestUpsertSentimentOverwrite:
+    def test_conflict_branch_updates_sentiment_score(self):
+        """refetch / jieba→agent 切换后主表 sentiment 必须随新值覆盖。
+
+        get_market_summary 的 avg_sentiment 聚合读的就是这列——
+        冲突分支不更新的话它永久停在首次插入值。
+        """
+        import storage.postgres as pg_mod
+        assert "sentiment_score = EXCLUDED.sentiment_score" \
+            in pg_mod._UPDATE_SET
+        assert "sentiment_score = EXCLUDED.sentiment_score" \
+            in pg_mod._UPDATE_SET_OVERWRITE
+
+
 # ── upsert_distilled ──────────────────────────────────────────────
 
 
@@ -181,6 +198,8 @@ class TestSearchNewsSemantic:
         # 水合查询携带融合后的候选顺序
         sql, params = capture_sql(mock_cursor)
         assert "ANY(%s)" in sql
+        # LEFT JOIN：无提炼行的命中不被 INNER JOIN 静默过滤
+        assert "LEFT JOIN news_distilled" in sql
         assert params[0] == ["u_both", "u_vec", "u_kw"]
         assert result["mode"] == "vector+keyword"
 
