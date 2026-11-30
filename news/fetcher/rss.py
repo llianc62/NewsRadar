@@ -191,6 +191,9 @@ class RSSParser:
             raise ValueError(f"JSON Feed parse failed ({feed_url}): {e}")
 
         items_data = data.get("items", [])
+        if not isinstance(items_data, list):
+            print(f"[RSS] JSON Feed 'items' is not a list ({feed_url}), skipping feed")
+            return []
         if not items_data:
             return []
 

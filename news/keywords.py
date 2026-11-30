@@ -181,7 +181,10 @@ def _add_keyword(group: Dict[str, Any], keyword: str) -> None:
         if last_slash > 0:
             pattern = kw[1:last_slash]
             flags = re.IGNORECASE
-            group["regexes"].append(re.compile(pattern, flags))
+            try:
+                group["regexes"].append(re.compile(pattern, flags))
+            except re.error as e:
+                print(f"[Keywords] Invalid regex {pattern!r}, skipped: {e}")
     else:
         group["words"].append(kw.lower())
 

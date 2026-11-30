@@ -145,6 +145,11 @@ class TestAddKeyword:
         _add_keyword(g, "  ")
         assert g["words"] == []
 
+    def test_invalid_regex_skipped(self):
+        g = _new_group(None)
+        _add_keyword(g, "/[/")  # unterminated character set
+        assert g["regexes"] == []
+
 
 # ═══════════════════════════════════════════════════════════════════════
 # load_frequency_words — 解析规则
@@ -261,6 +266,13 @@ class TestLoadFrequencyWords:
         groups, _, _ = load_frequency_words(str(path))
         rx = groups[0]["regexes"][0]
         assert rx.flags & re.IGNORECASE
+
+    def test_invalid_regex_does_not_abort_load(self):
+        """An invalid /regex/ is skipped; other keywords still load."""
+        path = _write_config("华为\n/[/\n苹果\n")
+        groups, _, _ = load_frequency_words(str(path))
+        assert groups[0]["words"] == ["华为", "苹果"]
+        assert groups[0]["regexes"] == []
 
     # ── Anonymous group naming ────────────────────────────────────
 

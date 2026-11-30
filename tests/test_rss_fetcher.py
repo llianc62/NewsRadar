@@ -6,7 +6,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from news.fetcher.rss import ParsedRSSItem, RSSFeedConfig, RssFetcher
+from news.fetcher.rss import ParsedRSSItem, RSSFeedConfig, RSSParser, RssFetcher
 
 
 # ── Helpers ────────────────────────────────────────────────────────
@@ -229,3 +229,34 @@ class TestMaxItemsAndMaxAgeDays:
         # After max_items=5 truncation: only first 5 (old) remain
         # After max_age_days=1 filtering: all 5 old items dropped → 0
         assert len(entries) == 0
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# JSON Feed items type guard
+# ═══════════════════════════════════════════════════════════════════════
+
+class TestJsonFeedItemsType:
+    """Non-list 'items' must not raise; the feed is skipped."""
+
+    def _feed(self, items_json: str) -> str:
+        return (
+            '{"version": "https://jsonfeed.org/version/1.1", '
+            f'"title": "t", "items": {items_json}}}'
+        )
+
+    def test_items_dict_returns_empty(self):
+        parser = RSSParser()
+        assert parser.parse(self._feed('{"url": "https://example.com"}'), "u") == []
+
+    def test_items_string_returns_empty(self):
+        parser = RSSParser()
+        assert parser.parse(self._feed('"not-a-list"'), "u") == []
+
+    def test_items_list_still_parsed(self):
+        parser = RSSParser()
+        items = parser.parse(
+            self._feed('[{"url": "https://example.com/a", "title": "hello"}]'),
+            "u",
+        )
+        assert len(items) == 1
+        assert items[0].title == "hello"
