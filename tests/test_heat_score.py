@@ -5,6 +5,7 @@ import math
 from datetime import datetime, timedelta, timezone
 
 import pytest
+import pytz
 
 from news.analyzer.analyzer import Analyzer
 
@@ -124,10 +125,23 @@ class TestAgeHours:
         one_hour_ago = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
         assert Analyzer._age_hours(one_hour_ago) == pytest.approx(1.0, abs=0.2)
 
-    def test_date_only_assumes_midnight_utc(self):
-        today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    def test_date_only_assumes_midnight_in_configured_tz(self):
+        today_str = datetime.now(pytz.timezone("Asia/Shanghai")).strftime("%Y-%m-%d")
         age = Analyzer._age_hours(today_str)
         assert 0 <= age <= 24
+
+    def test_naive_datetime_uses_configured_tz(self):
+        """naive 上海当前时间 → age ≈ 0，不再被当作 UTC（多算 8 小时）。"""
+        now_sh = datetime.now(pytz.timezone("Asia/Shanghai")).strftime(
+            "%Y-%m-%d %H:%M:%S")
+        assert Analyzer._age_hours(now_sh) == pytest.approx(0.0, abs=0.1)
+
+    def test_naive_datetime_custom_tz(self):
+        """上海墙钟时间按 UTC 解释 → 比真实时刻早 8 小时（age ≈ -8）。"""
+        now_sh = datetime.now(pytz.timezone("Asia/Shanghai")).strftime(
+            "%Y-%m-%d %H:%M:%S")
+        age_utc = Analyzer._age_hours(now_sh, default_tz="UTC")
+        assert age_utc == pytest.approx(-8.0, abs=0.1)
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -255,6 +269,23 @@ class TestAnalyzeHeat:
         a.analyze_heat([item])
         # tier=4: base=12, boost=(1-1/20)*40=38, raw=50
         assert item["heat_score"] == pytest.approx(50, abs=1)
+
+    def test_naive_published_at_uses_config_timezone(self):
+        """analyze_heat 用 config app.timezone 解释 naive 时间。"""
+        twelve_h_ago_utc = (datetime.now(timezone.utc) - timedelta(hours=12)) \
+            .strftime("%Y-%m-%d %H:%M:%S")
+        utc_a = _TestAnalyzer({**_cfg(), "app": {"timezone": "UTC"}})
+        utc_item = {"tier": 1, "ranks": [], "published_at": twelve_h_ago_utc}
+        utc_a.analyze_heat([utc_item])
+        # 按 UTC 解释 → age=12h, decay=0.5 → 60 × 0.5 = 30
+        assert utc_item["heat_score"] == pytest.approx(30, abs=1)
+
+        default_a = _TestAnalyzer(_cfg())
+        default_item = {"tier": 1, "ranks": [],
+                        "published_at": twelve_h_ago_utc}
+        default_a.analyze_heat([default_item])
+        # 按默认上海解释 → 同一串还要再早 8 小时（age=20h），衰减更狠
+        assert default_item["heat_score"] < utc_item["heat_score"]
 
     # ── Batch processing ────────────────────────────────────────────
 
