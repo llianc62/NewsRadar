@@ -19,7 +19,7 @@ import pytest
 
 from agent.knowledge import KnowledgeEngine, PgVectorKnowledgeStore
 from config import load_config
-from storage.postgres import PostgreSQL
+from storage.postgres import KNOWLEDGE_EMBEDDING_DIM, PostgreSQL
 
 
 class FakeEmbeddingClient:
@@ -30,7 +30,9 @@ class FakeEmbeddingClient:
 
     model = "fake"
 
-    def __init__(self, dim: int = 1536):
+    # 维度默认读 KNOWLEDGE_EMBEDDING_DIM——知识表 vector(N) 建表时
+    # 固化该值，硬编码维度会在换 embedding 模型后与表维度失配
+    def __init__(self, dim: int = KNOWLEDGE_EMBEDDING_DIM):
         self._dim = dim
 
     def embed(self, texts, batch_size=64):

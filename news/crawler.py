@@ -14,6 +14,7 @@ is :attr:`OutputStyle.SQLITE` or :attr:`OutputStyle.POSTGRESQL`.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import random
@@ -163,6 +164,11 @@ class Crawler:
 
         # Analyzer (lazy) — shared analyzer instance
         self._analyzer: Any = None
+
+        # Embedding client (lazy) — news_embeddings 写入用；
+        # KNOWLEDGE_EMBEDDING_* 缺失时为 None（跳过向量写入，不阻塞抓取）
+        self._embedding_client: Any = None
+        self._embedding_checked: bool = False
 
         # Crawl4AI - async browser for WAF-protected sites.  Runs in a
         # dedicated background event loop thread; the AsyncWebCrawler
@@ -345,6 +351,10 @@ class Crawler:
         # ── Analysis + Persistence ──────────────────────────────────
         self._analyze_items(item)
         self.persist(item, output_style=output_style)
+        if output_style == OutputStyle.POSTGRESQL:
+            # 派生层（提炼行 + 向量）只在 PG 模式写入
+            self._persist_distilled([item])
+            self._persist_embeddings([item])
 
     def fetch_all(
         self,
@@ -403,6 +413,10 @@ class Crawler:
 
         # ── Persistence ────────────────────────────────────────────
         self.persist(*all_items, output_style=output_style)
+        if output_style == OutputStyle.POSTGRESQL:
+            # 派生层（提炼行 + 向量）只在 PG 模式写入
+            self._persist_distilled(all_items)
+            self._persist_embeddings(all_items)
 
         print(f"=== Fetch complete: {len(all_items)} items ===")
         return {
@@ -1261,6 +1275,243 @@ class Crawler:
                 retried.append(item)
         return retried
 
+    # ═══════════════════════════════════════════════════════════════════
+    # Internal — 新闻提炼派生层（news_distilled / news_embeddings）
+    # ═══════════════════════════════════════════════════════════════════
+
+    @staticmethod
+    def _content_hash(content: str) -> str:
+        """sha256(正文前 4000 字符)——refetch 后校验提炼行是否过期。"""
+        return hashlib.sha256(content[:4000].encode("utf-8")).hexdigest()
+
+    def _get_embedding_client(self):
+        """惰性构建 embedding 客户端（复用 KNOWLEDGE_EMBEDDING_*）。
+
+        缺 api_key 时返回 None 并只记一次日志：跳过向量写入、
+        不阻塞抓取，检索侧自动走词面单通道。
+        """
+        if self._embedding_checked:
+            return self._embedding_client
+        self._embedding_checked = True
+        kcfg = self._config.get("knowledge", {})
+        if not kcfg.get("embedding_api_key"):
+            print("[Crawler] KNOWLEDGE_EMBEDDING_API_KEY 未配置，"
+                  "跳过 news_embeddings 写入")
+            return None
+        try:
+            from agent.knowledge.embedding import EmbeddingClient
+            self._embedding_client = EmbeddingClient(
+                kcfg["embedding_api_key"],
+                kcfg.get("embedding_base_url", ""),
+                kcfg.get("embedding_model", "text-embedding-3-small"),
+            )
+        except Exception as e:
+            print(f"[Crawler] EmbeddingClient 构建失败，跳过向量写入: {e}")
+        return self._embedding_client
+
+    def _persist_distilled(self, items: List[Dict[str, Any]]) -> None:
+        """把 ``item['_distilled']`` 批量写入 news_distilled。"""
+        rows = []
+        for it in items:
+            d = it.get("_distilled")
+            if not d or not it.get("url") or not it.get("content"):
+                continue
+            rows.append({
+                "url": it["url"],
+                "content_hash": self._content_hash(it["content"]),
+                "summary": d.get("summary"),
+                "event_type": d.get("event_type"),
+                "entities": d.get("entities") or [],
+                "key_facts": d.get("key_facts") or [],
+                "significance": d.get("significance"),
+                "model": d.get("model"),
+            })
+        if rows:
+            self._get_pg_db().upsert_distilled(rows)
+
+    def _persist_embeddings(self, items: List[Dict[str, Any]]) -> None:
+        """把提炼成功的条目整篇向量化写入 news_embeddings。
+
+        embed 文本 = 标题\\n来源\\n日期\\n新摘要（contextual retrieval
+        技巧，显著改善语义对齐）。embedding 服务不可用则整批跳过。
+        """
+        client = self._get_embedding_client()
+        if client is None:
+            return
+        texts = []
+        urls = []
+        for it in items:
+            d = it.get("_distilled")
+            if not d or not it.get("url"):
+                continue
+            date = str(it.get("published_at") or "")[:10]
+            summary = d.get("summary") or it.get("summary") or ""
+            texts.append("\n".join([
+                it.get("title") or "",
+                it.get("source_name") or "",
+                date,
+                summary,
+            ]))
+            urls.append(it["url"])
+        if not urls:
+            return
+        try:
+            vectors = client.embed(texts)
+        except Exception as e:
+            print(f"[Crawler] news embedding 失败（跳过本批）: {e}")
+            return
+        self._get_pg_db().upsert_news_embeddings(
+            [(u, v) for u, v in zip(urls, vectors)])
+
+    def _distill_article(self, pg: Any, row: Dict[str, Any]) -> bool:
+        """提炼单篇已入库文章并写两张派生表，返回是否成功。
+
+        *row* 需含 url/title/source_name/published_at/content
+        （来自 :meth:`PostgreSQL.get_news_content`）。
+        """
+        analyzer = self._get_analyzer()
+        if not hasattr(analyzer, "distill_batch"):
+            return False
+        item = {
+            "url": row["url"],
+            "title": row.get("title", ""),
+            "source_name": row.get("source_name", ""),
+            "published_at": str(row.get("published_at") or ""),
+            "content": row.get("content", ""),
+        }
+        result = analyzer.distill_batch([item])[0]
+        if result is None:
+            return False
+        item["_distilled"] = result
+        self._persist_distilled([item])
+        self._persist_embeddings([item])
+        return True
+
+    def _retry_one_distill(self, pg: Any, task: Dict[str, Any]) -> bool:
+        """重试单条 distill 任务：重读正文 → 提炼 → 落库 → 标 completed。"""
+        url = (task.get("context") or {}).get("url", "")
+        if not url:
+            pg.mark_failure_completed(task["id"])
+            return False
+        row = pg.get_news_content(url)
+        if row is None:
+            # 无正文（content 重试尚未成功）——正文补齐后由 backfill
+            # 重新入队，当前任务不占重试位
+            pg.mark_failure_completed(task["id"])
+            return False
+        if self._distill_article(pg, row):
+            pg.mark_failure_completed(task["id"])
+            print(f"[Crawler] Retry success (distill): {url}")
+            return True
+        pg.mark_failure_retried(task["id"], error="distill failed")
+        print(f"[Crawler] Retry failed (distill): {url}")
+        return False
+
+    def _retry_distill_failures(self) -> Dict[str, int]:
+        """重试 pending 的 distill 失败任务（指数退避由 SQL 侧保证）。"""
+        analyzer = self._get_analyzer()
+        if not hasattr(analyzer, "distill_batch"):
+            return {"total": 0, "success": 0}
+        pg = self._get_pg_db()
+        tasks = pg.get_pending_failures(
+            task_type="distill", limit=self.retry_batch_size,
+            backoff_base_minutes=self.retry_backoff_base_minutes,
+        )
+        if not tasks:
+            return {"total": 0, "success": 0}
+
+        print(f"[Crawler] Retrying {len(tasks)} distill failures...")
+        total = success = 0
+        for task in tasks:
+            if self._stopping():
+                break
+            try:
+                ok = self._retry_one_distill(pg, task)
+            except Exception as e:
+                print(f"[Crawler] Retry task {task.get('id')} error "
+                      f"(skipped, non-fatal): {e}")
+                continue
+            total += 1
+            if ok:
+                success += 1
+        return {"total": total, "success": success}
+
+    def backfill_distilled(
+        self,
+        pg: Any,
+        days: Optional[int] = None,
+        date_from: Optional[str] = None,
+        date_to: Optional[str] = None,
+        limit: Optional[int] = None,
+        dry_run: bool = False,
+    ) -> Dict[str, int]:
+        """补齐"有正文但无新鲜提炼行"的孤儿（同构 content backfill）。
+
+        覆盖 daemon 停机漏提炼 / cloud sync 合并的新行 / refetch 后
+        content_hash 失配的过期行 / 提炼时 LLM 挂掉的历史孤儿。排除
+        pending(已排队)与 failed(重试打满)任务记录。daemon 每轮重试后
+        跑（*days* 窗口 + retry_batch_size 上限）；CLI 存量回填走
+        *date_from*/*date_to* 范围 + 显式 *limit* 上限。
+
+        Raises:
+            ValueError: 既无 *days* 窗口又无 *limit*——无上限全库反连接
+                （带正文逐行 sha256）不可接受，必须显式约束。
+        """
+        # 非 agent 后端先短路：不跑反连接查询（jieba 模式 --dry-run
+        # 也不该全库扫一遍）
+        if not hasattr(self._get_analyzer(), "distill_batch"):
+            print("[Crawler] analyzer 非 agent 后端，无提炼写入方，跳过 backfill")
+            return {"total": 0, "success": 0, "failed": 0}
+        if days is None and limit is None:
+            raise ValueError(
+                "backfill_distilled 需要 days 窗口或显式 limit，"
+                "拒绝无上限全库回填")
+
+        try:
+            rows = list(pg.get_missing_distilled_articles(
+                days=days, date_from=date_from, date_to=date_to,
+                limit=self.retry_batch_size if days is not None else limit,
+            ))
+        except Exception as e:
+            print(f"[Crawler] Distill backfill query error (non-fatal): {e}")
+            return {"total": 0, "success": 0, "failed": 0}
+
+        if dry_run:
+            # 中文 ≈ 2 字符/token 的量级估算，够决策不够记账
+            est = sum(min(len(r.get("content") or ""), 3000) for r in rows) // 2
+            return {"total": len(rows), "estimated_tokens": est,
+                    "success": 0, "failed": 0}
+
+        if not rows:
+            return {"total": 0, "success": 0, "failed": 0}
+
+        print(f"[Crawler] Backfill: {len(rows)} article(s) without "
+              f"fresh distilled row")
+        success = failed = 0
+        for row in rows:
+            if self._stopping():
+                break
+            context = {
+                "url": row.get("url", ""),
+                "title": row.get("title", ""),
+                "source_id": row.get("source_id", ""),
+                "source_name": row.get("source_name", ""),
+                "error": "backfill: distilled row missing",
+            }
+            try:
+                task_id = pg.record_failure("distill", context, self.max_retry)
+                if task_id is None:
+                    continue  # 并发下已有记录，交给常规退避
+                if self._retry_one_distill(pg, {"id": task_id, "context": context}):
+                    success += 1
+                else:
+                    failed += 1
+            except Exception as e:
+                print(f"[Crawler] Distill backfill task error "
+                      f"(skipped, non-fatal): {e}")
+                continue
+        return {"total": len(rows), "success": success, "failed": failed}
+
     def retry_failed_tasks(self) -> dict:
         """Retry previously failed content_fetch and image_download tasks.
 
@@ -1275,6 +1526,9 @@ class Crawler:
             "content_success": 0,
             "image_retried": 0,
             "image_success": 0,
+            "distill_retried": 0,
+            "distill_success": 0,
+            "distill_backfilled": 0,
         }
 
         # 0. Drop tasks older than the retention window - stale news is
@@ -1319,6 +1573,19 @@ class Crawler:
             result["image_success"] = img_result["success"]
         except Exception as e:
             print(f"[Crawler] Image retry error (non-fatal): {e}")
+
+        # 3. Retry distill failures + backfill 无提炼行的孤儿
+        #    （依赖正文已在库——必须排在 content 重试之后）
+        try:
+            dist_result = self._retry_distill_failures()
+            result["distill_retried"] = dist_result["total"]
+            result["distill_success"] = dist_result["success"]
+            pg = self._get_pg_db()
+            backfill = self.backfill_distilled(
+                pg, days=self.failure_retention_days)
+            result["distill_backfilled"] = backfill["success"]
+        except Exception as e:
+            print(f"[Crawler] Distill retry error (non-fatal): {e}")
 
         print(f"[Crawler] Lazy retry done: {result}")
         return result
