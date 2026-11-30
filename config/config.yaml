@@ -325,7 +325,7 @@ postgresql:
 
 analyzer:
   enabled: true
-  backend: jieba  # jieba / agent（agent = LLM 提炼，见 docs/agent/news-distillation.md）
+  backend: agent  # 生产启用 LLM 提炼（主人 2026-12-01 拍板）
   heat:
     half_life_hours: 12
     tier_base:
