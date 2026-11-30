@@ -5,6 +5,7 @@ import math
 from datetime import datetime, timezone
 from typing import Optional
 
+import pytz
 from abc import ABC, abstractmethod
 
 
@@ -21,6 +22,8 @@ class Analyzer(ABC):
     def __init__(self, config: dict, db=None):
         self._config = config
         self._db = db
+        # naive published_at 的解释时区，与 notifier 对齐
+        self._tz_name = config.get("app", {}).get("timezone", "Asia/Shanghai")
 
         # 热度参数（带默认值，config 缺失时不崩溃）
         heat_cfg = config.get("analyzer", {}).get("heat", {})
@@ -54,7 +57,7 @@ class Analyzer(ABC):
                 if isinstance(item, dict)
                 else getattr(item, "published_at", "")
             )
-            age_hours = self._age_hours(published_at)
+            age_hours = self._age_hours(published_at, default_tz=self._tz_name)
             decay = self._time_decay(age_hours, self._half_life_hours)
             item["heat_score"] = round(raw * decay)
 
@@ -90,13 +93,17 @@ class Analyzer(ABC):
         return math.exp(-math.log(2) * age_hours / half_life)
 
     @staticmethod
-    def _age_hours(published_at: str) -> float:
-        """从 published_at 计算发表距今的小时数。空字符串返回 0.0。"""
+    def _age_hours(published_at: str, default_tz: str = "Asia/Shanghai") -> float:
+        """从 published_at 计算发表距今的小时数。空字符串返回 0.0。
+
+        naive 时间按 *default_tz*（配置时区）解释，与 notifier 的 naive 约定一致。
+        """
         dt = Analyzer._parse_published_at(published_at)
         if dt is None:
             return 0.0
         if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
+            # pytz 必须用 localize，replace(tzinfo=...) 会拿错 offset
+            dt = pytz.timezone(default_tz).localize(dt)
         now = datetime.now(timezone.utc)
         return (now - dt).total_seconds() / 3600.0
 
