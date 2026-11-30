@@ -124,7 +124,8 @@ class TestInitSchema:
         # + agent_messages + agent_memories + knowledge_chunks (Phase 3 pgvector)
         # + agent_definitions + agent_knowledge (Role System)
         # + memory_extract_cursor（记忆提炼游标）
-        assert len(ddl_calls) == 7
+        # + news_distilled + news_embeddings（新闻提炼派生层）
+        assert len(ddl_calls) == 9
         assert any("memory_extract_cursor" in s for s in ddl_calls)
         assert any("agent_sessions" in s for s in ddl_calls)
         assert any("agent_messages" in s for s in ddl_calls)
@@ -132,6 +133,8 @@ class TestInitSchema:
         assert any("knowledge_chunks" in s for s in ddl_calls)
         assert any("agent_definitions" in s for s in ddl_calls)
         assert any("agent_knowledge" in s for s in ddl_calls)
+        assert any("news_distilled" in s for s in ddl_calls)
+        assert any("news_embeddings" in s for s in ddl_calls)
 
 
 class TestRunMigrations:

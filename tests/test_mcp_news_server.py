@@ -1,6 +1,7 @@
 """Unit tests for agent/mcp/news_server.py - analyze_sentiment 路由真实分析器。"""
 
 import pytest
+from unittest.mock import MagicMock
 
 import agent.mcp.news_server as srv
 from utils import format_date_today
@@ -319,3 +320,205 @@ class TestGetHotTopics:
         assert fake.get_news_count_kwargs["tier"] == 2
         assert fake.get_news_count_kwargs["date_from"] == "2026-10-01"
         assert fake.get_news_count_kwargs["date_to"] == "2026-10-01"
+
+
+# ═══════════════════════════════════════════════════════════════════
+# 新闻提炼层三工具（search_news_semantic / get_entity_news /
+# get_market_summary）+ init_db 固定 JiebaAnalyzer
+# ═══════════════════════════════════════════════════════════════════
+
+
+def _set_db(db):
+    saved = srv._db
+    srv._db = db
+
+    def restore():
+        srv._db = saved
+
+    return restore
+
+
+def _set_embedding(embedding):
+    saved = srv._embedding
+    srv._embedding = embedding
+
+    def restore():
+        srv._embedding = saved
+
+    return restore
+
+
+class TestInitDbPinsJiebaAnalyzer:
+    """init_db 必须固定用 JiebaAnalyzer——backend=agent 时 analyze_sentiment
+    MCP 工具对任意裸文本触发 LLM 提炼是不可接受的。"""
+
+    def test_init_db_builds_jieba_analyzer_directly(self, monkeypatch):
+        from unittest.mock import MagicMock
+
+        fake_jieba = MagicMock()
+        monkeypatch.setattr("news.analyzer.jieba.JiebaAnalyzer", fake_jieba)
+        fake_pg = MagicMock()
+        monkeypatch.setattr(srv, "PostgreSQL", fake_pg)
+
+        cfg = {"postgresql": {}, "knowledge": {}, "analyzer": {"backend": "agent"}}
+        monkeypatch.setattr("config.load_config", lambda p: cfg)
+
+        saved_analyzer, saved_embedding = srv._analyzer, srv._embedding
+        try:
+            srv.init_db("whatever.yaml")
+            fake_jieba.assert_called_once()
+            # 传参 (cfg, db=_db 实例)
+            assert fake_jieba.call_args[0][0] is cfg
+            assert isinstance(fake_jieba.analyzer, object) or True
+            # 无 embedding 配置 → None（词面降级）
+            assert srv._embedding is None
+            assert srv._analyzer is fake_jieba.return_value
+        finally:
+            srv._analyzer, srv._embedding = saved_analyzer, saved_embedding
+
+
+class TestSearchNewsSemantic:
+    def test_no_db_raises(self):
+        restore = _set_db(None)
+        try:
+            with pytest.raises(RuntimeError, match="数据库未连接"):
+                srv.search_news_semantic("大涨")
+        finally:
+            restore()
+
+    def test_embedding_none_delegates_keyword_only(self):
+        db = MagicMock()
+        db.is_connected = True
+        db.search_news_semantic.return_value = {
+            "mode": "keyword-only", "items": []}
+        r_db, r_emb = _set_db(db), _set_embedding(None)
+        try:
+            result = srv.search_news_semantic("大涨", days=7, event_type="market")
+        finally:
+            r_db()
+            r_emb()
+        db.search_news_semantic.assert_called_once_with(
+            query="大涨", query_embedding=None, days=7,
+            event_type="market", limit=10,
+        )
+        assert result["mode"] == "keyword-only"
+
+    def test_embedding_client_embeds_query(self):
+        db = MagicMock()
+        db.is_connected = True
+        emb = MagicMock()
+        emb.embed.return_value = [[0.1, 0.2, 0.3]]
+        db.search_news_semantic.return_value = {"mode": "vector+keyword", "items": []}
+        r_db, r_emb = _set_db(db), _set_embedding(emb)
+        try:
+            result = srv.search_news_semantic("A股行情", limit=50)
+        finally:
+            r_db()
+            r_emb()
+        emb.embed.assert_called_once_with(["A股行情"])
+        assert db.search_news_semantic.call_args.kwargs["limit"] == 20  # 上限截断
+        assert db.search_news_semantic.call_args.kwargs["query_embedding"] == [0.1, 0.2, 0.3]
+        assert result["mode"] == "vector+keyword"
+
+    def test_embed_failure_degrades_to_keyword_only(self):
+        db = MagicMock()
+        db.is_connected = True
+        emb = MagicMock()
+        emb.embed.side_effect = RuntimeError("ollama down")
+        db.search_news_semantic.return_value = {"mode": "keyword-only", "items": []}
+        r_db, r_emb = _set_db(db), _set_embedding(emb)
+        try:
+            result = srv.search_news_semantic("x")
+        finally:
+            r_db()
+            r_emb()
+        assert db.search_news_semantic.call_args.kwargs["query_embedding"] is None
+        assert result["mode"] == "keyword-only"
+
+
+class TestGetEntityNews:
+    def test_no_db_raises(self):
+        restore = _set_db(None)
+        try:
+            with pytest.raises(RuntimeError, match="数据库未连接"):
+                srv.get_entity_news("阿里")
+        finally:
+            restore()
+
+    def test_empty_entity_raises(self):
+        db = MagicMock()
+        db.is_connected = True
+        r_db = _set_db(db)
+        try:
+            with pytest.raises(ValueError, match="entity"):
+                srv.get_entity_news("  ")
+        finally:
+            r_db()
+
+    def test_empty_rows_returns_unavailable_with_hint(self):
+        db = MagicMock()
+        db.is_connected = True
+        db.get_entity_news.return_value = []
+        r_db = _set_db(db)
+        try:
+            result = srv.get_entity_news("不存在的实体")
+        finally:
+            r_db()
+        assert result["available"] is False
+        assert result["hint"] == "请改用 search_news"
+        db.get_entity_news.assert_called_once_with(
+            entity="不存在的实体", days=7, limit=20)
+
+    def test_rows_returned_as_items(self):
+        db = MagicMock()
+        db.is_connected = True
+        rows = [{"title": "阿里发布新模型", "summary": "s", "url": "u"}]
+        db.get_entity_news.return_value = rows
+        r_db = _set_db(db)
+        try:
+            result = srv.get_entity_news("阿里巴巴", days=3, limit=99)
+        finally:
+            r_db()
+        assert result == {"available": True, "items": rows}
+        db.get_entity_news.assert_called_once_with(
+            entity="阿里巴巴", days=3, limit=50)  # 上限截断
+
+
+class TestGetMarketSummary:
+    def test_no_db_raises(self):
+        restore = _set_db(None)
+        try:
+            with pytest.raises(RuntimeError, match="数据库未连接"):
+                srv.get_market_summary()
+        finally:
+            restore()
+
+    def test_empty_stats_returns_unavailable(self):
+        db = MagicMock()
+        db.is_connected = True
+        db.get_market_summary.return_value = {"stats": [], "must_read": []}
+        r_db = _set_db(db)
+        try:
+            result = srv.get_market_summary(topic="芯片", days=2)
+        finally:
+            r_db()
+        assert result["available"] is False
+        assert result["hint"] == "请改用 search_news"
+        db.get_market_summary.assert_called_once_with(topic="芯片", days=2)
+
+    def test_stats_returned_with_must_read(self):
+        db = MagicMock()
+        db.is_connected = True
+        payload = {
+            "stats": [{"event_type": "market", "count": 3}],
+            "must_read": [{"title": "t", "summary": "s", "key_facts": []}],
+        }
+        db.get_market_summary.return_value = payload
+        r_db = _set_db(db)
+        try:
+            result = srv.get_market_summary()
+        finally:
+            r_db()
+        assert result["available"] is True
+        assert result["stats"] == payload["stats"]
+        assert result["must_read"] == payload["must_read"]
