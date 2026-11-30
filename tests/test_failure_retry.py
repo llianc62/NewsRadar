@@ -205,6 +205,15 @@ class TestRecordFailure:
         assert id2 == 3
         assert id2 != id1
 
+    def test_record_failure_conflict_target_matches_dedup_index(
+            self, pg_db, mock_conn_cursor):
+        """ON CONFLICT 表达式必须与新去重索引的 COALESCE 表达式一致，
+        否则 PG 报 "no unique or exclusion constraint matching"（真库发现）。"""
+        mock_conn_cursor.fetchone.return_value = [1]
+        pg_db.record_failure("content_fetch", {"url": "https://example.com/x"})
+        sql = mock_conn_cursor.execute.call_args[0][0]
+        assert "ON CONFLICT (task_type, COALESCE(context->>'url', ''))" in sql
+
     def test_record_failure_custom_max_retry(self, pg_db, mock_conn_cursor):
         """record_failure accepts custom max_retry parameter."""
         mock_conn_cursor.fetchone.return_value = [99]
@@ -306,6 +315,16 @@ class TestGetPendingFailures:
         mock_conn_cursor.fetchall.return_value = []
         tasks = pg_db.get_pending_failures()
         assert tasks == []
+
+    def test_claim_is_atomic_update_with_skip_locked(self, pg_db, mock_conn_cursor):
+        """领取即占坑：单条 UPDATE ... FOR UPDATE SKIP LOCKED，并 bump last_retry。"""
+        mock_conn_cursor.fetchall.return_value = []
+        pg_db.get_pending_failures(task_type="content_fetch")
+        sql = mock_conn_cursor.execute.call_args[0][0]
+        assert sql.lstrip().startswith("UPDATE failed_tasks")
+        assert "last_retry = NOW()" in sql
+        assert "FOR UPDATE SKIP LOCKED" in sql
+        assert "RETURNING" in sql
 
 
 class TestArticleHasContent:
@@ -449,36 +468,60 @@ class TestGetPendingFailuresBatching:
         assert "ORDER BY created_at DESC" in sql
 
 
-class TestMarkFailureRetriedDowngrade:
-    """mark_failure_retried must survive unique-key violations."""
+class TestMarkFailureRetriedNoCatch:
+    """mark_failure_retried no longer catches UniqueViolation (dead branch)."""
 
-    def test_unique_violation_downgrades_to_completed(self, pg_db, mock_conn_cursor):
-        """On UniqueViolation (duplicate pending task for same URL),
-        the row yields by being marked completed instead of raising."""
+    def test_unique_violation_propagates(self, pg_db, mock_conn_cursor):
+        """UPDATE cannot hit the dedup index (it changes no index column):
+        a UniqueViolation must surface instead of being swallowed."""
         import psycopg2.errors
 
-        calls = []
-
-        def execute(sql, params=()):
-            calls.append(sql)
-            if "retry_times = retry_times + 1" in sql:
-                raise psycopg2.errors.UniqueViolation(
-                    "duplicate key value violates unique constraint "
-                    "\"idx_failed_tasks_dedup\"")
-
-        mock_conn_cursor.execute.side_effect = execute
-
-        # Should not raise - downgrades to completed
-        pg_db.mark_failure_retried(42, error="HTTP failed after retries")
-
-        assert any("SET status = 'completed'" in sql for sql in calls)
-        assert any("retry_times = retry_times + 1" in sql for sql in calls)
+        mock_conn_cursor.execute.side_effect = psycopg2.errors.UniqueViolation(
+            "duplicate key value violates unique constraint "
+            "\"idx_failed_tasks_dedup\"")
+        with pytest.raises(psycopg2.errors.UniqueViolation):
+            pg_db.mark_failure_retried(42, error="HTTP failed after retries")
 
     def test_other_exceptions_propagate(self, pg_db, mock_conn_cursor):
         """Non-unique errors still raise for the caller to log."""
         mock_conn_cursor.execute.side_effect = RuntimeError("db down")
         with pytest.raises(RuntimeError):
             pg_db.mark_failure_retried(42)
+
+
+class TestFailedTasksDedupIndex:
+    """Dedup unique index must treat missing url as '' (not NULL)."""
+
+    def test_dedup_index_dropped_then_recreated_with_coalesce(
+            self, pg_db, mock_conn_cursor):
+        mock_conn_cursor.fetchone.side_effect = [
+            [True],    # _schema_ready: tables exist
+            [True],    # migration 001
+            [True],    # migration 002
+            [True],    # migration 003: failed_tasks exists
+            ["jsonb"], # migration 004
+            [False],   # migration 006
+            [False],   # migration 007
+            [True],    # migration 009
+            [True],    # migration 011 embedding
+            [True],    # migration 011 unique
+            [True],    # migration 011 extract cursor
+        ]
+        pg_db.init_schema()
+
+        executes = [
+            str(c[0][0]) for c in mock_conn_cursor.execute.call_args_list if c[0]
+        ]
+        drop_pos = next(
+            i for i, s in enumerate(executes)
+            if "DROP INDEX IF EXISTS idx_failed_tasks_dedup" in s
+        )
+        create_pos = next(
+            i for i, s in enumerate(executes)
+            if "CREATE UNIQUE INDEX idx_failed_tasks_dedup" in s
+        )
+        assert drop_pos < create_pos
+        assert "COALESCE(context->>'url', '')" in executes[create_pos]
 
 
 # ═══════════════════════════════════════════════════════════════════
