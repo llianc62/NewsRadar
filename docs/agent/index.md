@@ -19,6 +19,7 @@
 | Phase 4 | [phase4-tools.md](phase4-tools.md) | 工具调用 / MCP |
 | 角色扮演 | [persona.md](persona.md) | PersonaAgent + 多角色编排（仿 ai-hedge-fund，已完成） |
 | KB 升级 | [knowledge-upgrade-plan.md](knowledge-upgrade-plan.md) | 知识库 RAG 后续演进（hybrid/rerank/query 改写，规划中） |
+| 新闻提炼 | [news-distillation.md](news-distillation.md) | AgentAnalyzer 新闻提炼 + 派生层 + 语义检索/聚合工具（设计定稿，待实施） |
 | 配置 | [configuration.md](configuration.md) | config.yaml + loader 设计 |
 | 集成 | [integration.md](integration.md) | 与现有系统融合 + 数据库表 |
 

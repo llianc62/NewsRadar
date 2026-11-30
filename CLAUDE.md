@@ -14,6 +14,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - [agent/architecture-v1.md](docs/agent/architecture-v1.md) — AI Agent 子系统设计（Phase 1-3 完成）
 - [agent/configuration.md](docs/agent/configuration.md) — 配置参考
 - [agent/phase0-chat.md](docs/agent/phase0-chat.md) — 聊天 Agent 设计
+- [agent/news-distillation.md](docs/agent/news-distillation.md) — 新闻提炼与语义检索设计（AgentAnalyzer + 派生层 + 检索工具）
 
 历史开发记录在 `docs/superpowers/`（plans + specs），不主动加载。
 
