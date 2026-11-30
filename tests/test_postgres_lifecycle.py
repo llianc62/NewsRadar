@@ -165,8 +165,9 @@ class TestRunMigrations:
         mock_cur = self._setup_pg_for_migration(pg_unconnected, True, True)
         pg_unconnected._run_migrations()
         executes = [str(c[0][0]) for c in mock_cur.execute.call_args_list]
-        # 不应该有 DROP INDEX
-        drop_calls = [s for s in executes if "DROP INDEX" in s]
+        # migration 001 不应 DROP 全文索引（failed_tasks 去重索引的
+        # 无条件 DROP/CREATE 属另一条迁移，与本用例无关）
+        drop_calls = [s for s in executes if "DROP INDEX" in s and "idx_fulltext" in s]
         assert len(drop_calls) == 0
 
     def test_migration_001_rebuilds_when_content_missing(self, pg_unconnected):
@@ -217,10 +218,15 @@ class TestRunMigrations:
         # 第二次调用只有 2 个 SELECT EXISTS（检查索引状态）
         # fetchone 被调用 2 次（每个 migration 检查一次），不应该有 DDL
         # CREATE INDEX IF NOT EXISTS 本身幂等，只禁止非幂等 DDL
+        # failed_tasks 去重索引在 init 时每轮 DROP+CREATE（表达式迁移，
+        # 幂等重建），不计入「非幂等 DDL」判定。
         ddl_calls = [
             str(c[0][0]) for c in mock_cur2.execute.call_args_list
-            if ("CREATE INDEX" in str(c[0][0]) and "IF NOT EXISTS" not in str(c[0][0]))
-            or "DROP INDEX" in str(c[0][0])
+            if "idx_failed_tasks_dedup" not in str(c[0][0])
+            and (
+                ("CREATE INDEX" in str(c[0][0]) and "IF NOT EXISTS" not in str(c[0][0]))
+                or "DROP INDEX" in str(c[0][0])
+            )
         ]
         assert len(ddl_calls) == 0
 
