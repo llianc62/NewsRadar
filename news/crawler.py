@@ -57,6 +57,18 @@ MAX_IMAGE_PROCESSOR_WORKERS = 20  # Limit for concurrent image downloads
 
 _WAF_DOMAINS: frozenset[str] = frozenset({"xueqiu.com", "huxiu.com", "juejin.cn"})
 
+_DB_KEY_DATE_RE = re.compile(r"(\d{4}-\d{2}-\d{2})")
+
+
+def _db_key_date(key: str) -> Optional[str]:
+    """Extract ``YYYY-MM-DD`` from an S3 DB key.
+
+    Handles both shard keys (``db/2026-11-30/103055.db``) and legacy
+    daily keys (``db/2026-06-10.db``); returns None for other names.
+    """
+    m = _DB_KEY_DATE_RE.search(key)
+    return m.group(1) if m else None
+
 
 class Crawler:
     """News crawler — fetch, enrich, persist.
@@ -1503,14 +1515,15 @@ class Crawler:
         for key in all_keys:
             if not key.endswith(".db"):
                 continue
-            basename = key.rsplit("/", 1)[-1]  # "2026-06-10.db"
-            date_str = basename.replace(".db", "")
+            date_str = _db_key_date(key)
+            if date_str is None:
+                continue  # skip keys with unexpected names
             try:
                 key_dt = datetime.strptime(date_str, "%Y-%m-%d").date()
                 if since_dt is None or key_dt >= since_dt:
                     db_keys.append(key)
             except ValueError:
-                continue  # skip keys with unexpected names
+                continue  # skip impossible dates
 
         if not db_keys:
             print("[Sync] No DBs found to sync")
@@ -1526,7 +1539,7 @@ class Crawler:
             if self._stopping():
                 print("[Sync] Stop signal received, aborting remaining DBs")
                 break
-            date_str = key.rsplit("/", 1)[-1].replace(".db", "")
+            date_str = _db_key_date(key)
             print(f"\n[Sync] Processing {date_str}...")
 
             tmp = cloud_storage.download_to_temp(key)

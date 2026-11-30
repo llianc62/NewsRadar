@@ -1,11 +1,14 @@
 # coding=utf-8
 """Tests for run_notifier time-range filtering and ISO 8601 conversion."""
 
+import shutil
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from news.notifier import _iso_to_db_format, run_notifier
+from news.models import NewsData, NewsItem
+from news.notifier import _iso_to_db_format, _merge_s3_shards, run_notifier
+from storage.sqlite import Sqlite
 
 
 class TestIsoToDbFormat:
@@ -64,6 +67,7 @@ class TestRunNotifierTimeFiltering:
 
             mock_s3 = mock_s3_cls.init_by_config.return_value
             mock_s3.object_exists.return_value = False
+            mock_s3.list_objects.return_value = []
 
             run_notifier(config, **run_kwargs)
 
@@ -130,6 +134,7 @@ class TestRunNotifierTimeFiltering:
 
             mock_s3 = mock_s3_cls.init_by_config.return_value
             mock_s3.object_exists.return_value = False
+            mock_s3.list_objects.return_value = []
 
             config = {
                 "app": {"timezone": "Asia/Shanghai"},
@@ -139,3 +144,69 @@ class TestRunNotifierTimeFiltering:
 
             run_notifier(config, dry_run=True)
             mock_send.assert_not_called()
+
+
+class TestMergeS3Shards:
+    """Cloud CI now uploads append-only shards — notifier must merge them."""
+
+    DATE = "2026-06-27"
+
+    def _write_shard(self, tmp_path, name, items):
+        """Create a shard DB shaped like cli/crawl.py's upload."""
+        shard_dir = tmp_path / name
+        db = Sqlite(data_dir=str(shard_dir))
+        news_data = NewsData(date=self.DATE)
+        news_data.items["weibo"] = items
+        db.save_news_data(news_data)
+        db.cleanup()
+        return shard_dir / "db" / f"{self.DATE}.db"
+
+    def _fake_s3(self, tmp_path, shards):
+        """Mock S3 with download_to_temp copying from *shards*."""
+        s3 = MagicMock()
+
+        def download_to_temp(key):
+            dst = tmp_path / "downloads" / f"{key.replace('/', '_')}"
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(shards[key], dst)
+            return dst
+
+        s3.download_to_temp.side_effect = download_to_temp
+        return s3
+
+    def test_merges_two_shards_and_dedups(self, tmp_path):
+        a = self._write_shard(tmp_path, "shard_a", [
+            NewsItem(title="A", source_id="weibo", source_type="hotlist", url="https://x/a"),
+            NewsItem(title="B", source_id="weibo", source_type="hotlist", url="https://x/b"),
+        ])
+        b = self._write_shard(tmp_path, "shard_b", [
+            # same URL as shard A → must not be counted twice
+            NewsItem(title="A again", source_id="weibo", source_type="hotlist", url="https://x/a"),
+            NewsItem(title="C", source_id="weibo", source_type="hotlist", url="https://x/c"),
+        ])
+        keys = ["db/2026-06-27/100000.db", "db/2026-06-27/110000.db"]
+        s3 = self._fake_s3(tmp_path, dict(zip(keys, (a, b))))
+
+        db_path = tmp_path / "output" / "db" / f"{self.DATE}.db"
+        _merge_s3_shards(s3, keys, db_path)
+
+        db = Sqlite(data_dir=str(tmp_path / "output"))
+        rows = db.get_all(self.DATE)
+        db.cleanup()
+        urls = [row["url"] for row in rows]
+        assert len(rows) == 3
+        assert urls.count("https://x/a") == 1
+        assert set(urls) == {"https://x/a", "https://x/b", "https://x/c"}
+        # temp downloads were cleaned up
+        assert list((tmp_path / "downloads").iterdir()) == []
+
+    def test_failed_shard_download_is_skipped(self, tmp_path):
+        s3 = MagicMock()
+        s3.download_to_temp.return_value = None
+        db_path = tmp_path / "output" / "db" / f"{self.DATE}.db"
+
+        _merge_s3_shards(s3, ["db/2026-06-27/100000.db"], db_path)
+
+        db = Sqlite(data_dir=str(tmp_path / "output"))
+        assert db.get_all(self.DATE) == []
+        db.cleanup()

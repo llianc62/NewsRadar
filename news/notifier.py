@@ -9,6 +9,7 @@ provider table.
 """
 
 import smtplib
+import sqlite3
 from datetime import datetime
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
@@ -264,6 +265,51 @@ def rules_blacklist(items: list[dict], black_list: list[str]) -> list[dict]:
     return items
 
 
+def _merge_s3_shards(s3: S3Client, keys: List[str], db_path: Path) -> None:
+    """Download *keys* and merge their rows into the local daily DB.
+
+    CI uploads append-only shards, so a day is spread over several DB
+    files. Each shard is ATTACHed and its rows are INSERT OR IGNORE'd
+    into the daily DB — the unique indexes in ``storage/sqlite.sql``
+    dedup by URL / (source_id, guid).
+    """
+    schema = (Path(__file__).parent.parent / "storage" / "sqlite.sql").read_text(
+        encoding="utf-8"
+    )
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path))
+    columns = (
+        "title, source_id, source_name, source_type, tier, priority, "
+        "url, mobile_url, rank, heat_score, guid, published_at, "
+        "summary, author, category, tags, created_at"
+    )
+    try:
+        conn.executescript(schema)
+        for key in keys:
+            tmp = s3.download_to_temp(key)
+            if tmp is None:
+                print(f"[Notify] Failed to download {key}, skipping")
+                continue
+            try:
+                conn.execute("ATTACH DATABASE ? AS shard", (str(tmp),))
+                conn.execute(
+                    f"INSERT OR IGNORE INTO news_items ({columns}) "
+                    f"SELECT {columns} FROM shard.news_items"
+                )
+                conn.commit()
+            except sqlite3.Error as e:
+                conn.rollback()
+                print(f"[Notify] Failed to merge {key}: {e}")
+            finally:
+                try:
+                    conn.execute("DETACH DATABASE shard")
+                except sqlite3.Error:
+                    pass  # ATTACH itself failed
+                tmp.unlink(missing_ok=True)
+    finally:
+        conn.close()
+
+
 def run_notifier(
     config: dict,
     dry_run: bool = False,
@@ -272,7 +318,7 @@ def run_notifier(
 ) -> None:
     """Run the full notification pipeline (render, save, optionally send).
 
-    1. Download daily SQLite DB from S3 (CI only)
+    1. Download and merge daily SQLite DB shards from S3 (CI only)
     2. Query all items
     3. Match keywords and group
     4. Build HTML report
@@ -311,6 +357,8 @@ def run_notifier(
 
     # ── Download daily DB from S3 ─────────────────────────────────
     # GitHub Actions runs are ephemeral — pull the snapshot first.
+    # CI uploads append-only shards db/<date>/<HHMMSS>.db; the legacy
+    # daily db/<date>.db may still exist for older dates.
     s3 = S3Client.init_by_config(config["storage"]["cloud"])
     if not s3:
         raise ValueError(
@@ -318,12 +366,17 @@ def run_notifier(
             "Configure storage.cloud in config/config.yaml or set CLOUD_S3_* env vars."
         )
     db_path = Path(data_dir) / "db" / f"{data_date}.db"
-    if s3.object_exists(f"db/{data_date}.db"):
-        db_path.parent.mkdir(parents=True, exist_ok=True)
-        if s3.download_file(f"db/{data_date}.db", db_path):
-            print("[Notify] Restored DB from S3")
-        else:
-            print("[Notify] Failed to download DB from S3")
+    shard_keys = sorted(
+        k for k in s3.list_objects(prefix=f"db/{data_date}/") if k.endswith(".db")
+    )
+    legacy_key = f"db/{data_date}.db"
+    if s3.object_exists(legacy_key):
+        shard_keys.append(legacy_key)
+    if shard_keys:
+        _merge_s3_shards(s3, shard_keys, db_path)
+        print(f"[Notify] Merged {len(shard_keys)} DB shard(s) from S3")
+    else:
+        print("[Notify] No DB shards on S3 — using local DB if present")
 
     db = Sqlite(data_dir=data_dir, timezone=timezone)
     db_start = _iso_to_db_format(start_time, timezone)
