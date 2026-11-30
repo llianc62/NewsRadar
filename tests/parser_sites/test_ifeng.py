@@ -96,3 +96,15 @@ class TestIfengParserFixtures:
         parser = IfengParser()
         result = parser.parse("<html><body><p>no article here</p></body></html>")
         assert result is None
+
+    def test_tags_empty_after_preprocess(self):
+        """With meta keywords removed, parse result tags should be empty."""
+        html = (
+            '<html><head>'
+            '<meta name="keywords" content="凤凰网,财经,股票,投资,金融,科技">'
+            '</head><body>' + "<p>test content " * 30 + "</p></body></html>"
+        )
+        parser = IfengParser()
+        result = parser.parse(html)
+        assert result is not None
+        assert result["tags"] == []

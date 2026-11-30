@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import re
-import html as _html
 
 from news.parser.parser import HtmlParser
 
@@ -189,19 +188,3 @@ class ThepaperParser(HtmlParser):
             return [json.loads(text[start:end])]
         except (json.JSONDecodeError, ValueError):
             return []
-
-    @staticmethod
-    def _build_image_markdown(html_text: str) -> str:
-        """Build markdown from image-heavy HTML when readability fails."""
-        imgs = re.findall(
-            r'<img[^>]+src=["\']([^"\']+)["\'][^>]*>',
-            html_text, re.IGNORECASE,
-        )
-        text = re.sub(r'<[^>]+>', '', html_text)
-        text = _html.unescape(text)
-        text = re.sub(r'\s+', ' ', text).strip()
-
-        parts = [f'![]({url})' for url in imgs]
-        if text:
-            parts.append(text)
-        return '\n\n'.join(parts)

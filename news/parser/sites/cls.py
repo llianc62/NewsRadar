@@ -107,7 +107,7 @@ class ClsParser(HtmlParser):
         这里将其转为纯文本（保留链接文字，移除 <a> 标签）。
         """
         html = self._strip_custom_protocol_links(html)
-        html = ClsParser._fix_lazy_images(html)
+        html = self._resolve_lazy_images(html)
         html = ClsParser._wrap_bare_images(html)
         return html
 
@@ -162,22 +162,6 @@ class ClsParser(HtmlParser):
         return None
 
     # ── Image helpers (shared across site parsers) ────────────────
-
-    @staticmethod
-    def _fix_lazy_images(html_text: str) -> str:
-        """Convert lazy-loaded ``data-src`` to ``src``."""
-        for data_attr in ("data-src", "data-original", "data-srcset"):
-            html_text = re.sub(
-                rf"<img([^>]*)\s+{data_attr}=[\"']([^\"']+)[\"']([^>]*)\s+src=[\"'][^\"']*[\"']",
-                rf"<img\1 src=\"\2\"\3",
-                html_text,
-            )
-            html_text = re.sub(
-                rf"<img([^>]*)\s+src=[\"'][^\"']*[\"']([^>]*)\s+{data_attr}=[\"']([^\"']+)[\"']",
-                rf"<img\1 src=\"\3\"\2",
-                html_text,
-            )
-        return html_text
 
     @staticmethod
     def _wrap_bare_images(html_text: str) -> str:

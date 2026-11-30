@@ -19,7 +19,6 @@ from news.parser.sites.gelonghui import GelonghuiParser
 from news.parser.sites.huanqiu import HuanqiuParser
 from news.parser.sites.ifanr import IfanrParser
 from news.parser.sites.xinhua import XinhuaParser
-from news.parser.sites.yicai import YicaiParser
 from news.parser.sites.eastmoney import EastmoneyParser
 from news.parser.sites.kr36 import Kr36Parser
 from news.parser.sites.samrdprc import SamrdprcParser
@@ -58,7 +57,7 @@ registry.register("csrc-news", CsrcParser(), domains=["csrc.gov.cn"])
 registry.register("xinhua-politics", _xinhua, domains=["xinhuanet.com", "news.cn"])
 registry.register("xinhua-finance", _xinhua, domains=["xinhuanet.com", "news.cn"])
 registry.register("xinhua-world", _xinhua, domains=["xinhuanet.com", "news.cn"])
-registry.register("yicai-news", YicaiParser(), domains=["yicai.com"])
+registry.register("yicai-news", HtmlParser(), domains=["yicai.com"])
 registry.register("eastmoney-stock", _eastmoney, domains=["eastmoney.com"])
 registry.register("eastmoney-partener", _eastmoney)
 registry.register("36kr-news", Kr36Parser(), domains=["36kr.com"])

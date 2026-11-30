@@ -77,8 +77,8 @@ class HtmlParser:
         # 2. _preprocess: 子类清理 HTML
         content_html = self._preprocess(content_html, url)
 
-        # 3. 元数据提取（用 _extract 返回的 HTML，trafilatura）
-        metadata = self._extract_metadata(content_html, url)
+        # 3. 元数据提取（用原始 HTML，trafilatura；片段可能只含 <article>，无 meta/JSON-LD）
+        metadata = self._extract_metadata(html, url)
         # 子类提取的元数据优先级更高
         metadata.update(extracted_meta)
 
@@ -121,6 +121,34 @@ class HtmlParser:
 
         默认行为：不修改 HTML。
         """
+        return html
+
+    # ── Shared preprocessing helpers ───────────────────────────────
+
+    @staticmethod
+    def _strip_meta_keywords(html: str) -> str:
+        """移除 ``<meta name="keywords">``（站点全局/脏关键词，会污染 tags）。"""
+        return re.sub(
+            r'<meta[^>]+name=["\']keywords["\'][^>]*/?>',
+            '',
+            html,
+            flags=re.I,
+        )
+
+    @staticmethod
+    def _resolve_lazy_images(html: str) -> str:
+        """把懒加载属性（``data-src`` 等）转为 ``src``。"""
+        for data_attr in ("data-src", "data-original", "data-srcset"):
+            html = re.sub(
+                rf"<img([^>]*)\s+{data_attr}=[\"']([^\"']+)[\"']([^>]*)\s+src=[\"'][^\"']*[\"']",
+                rf"<img\1 src=\"\2\"\3",
+                html,
+            )
+            html = re.sub(
+                rf"<img([^>]*)\s+src=[\"'][^\"']*[\"']([^>]*)\s+{data_attr}=[\"']([^\"']+)[\"']",
+                rf"<img\1 src=\"\3\"\2",
+                html,
+            )
         return html
 
     # ── Pipeline steps ─────────────────────────────────────────────

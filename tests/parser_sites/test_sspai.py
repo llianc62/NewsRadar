@@ -38,3 +38,11 @@ class TestSspaiParserFixture:
         result = parser.parse(html, url="https://sspai.com/")
         if result and "!" in result["markdown"]:
             assert "data:image" not in result["markdown"]
+
+    def test_tags_are_article_tags_not_meta_keywords(self):
+        """meta keywords JSON fragments must not replace the real tags."""
+        html = (FIXTURES / "sspai.html").read_text(encoding="utf-8")
+        parser = SspaiParser()
+        result = parser.parse(html, url="https://sspai.com/post/111216")
+        assert result is not None
+        assert sorted(result["tags"]) == ["本周看什么", "热门文章", "生活方式"]
