@@ -21,6 +21,7 @@ import re
 import threading
 import time
 import requests
+from requests.adapters import HTTPAdapter
 
 from enum import Enum
 from urllib.parse import urlparse
@@ -197,6 +198,12 @@ class Crawler:
     def session(self) -> requests.Session:
         if self._session is None:
             self._session = requests.Session()
+            # 并发线程共享本 session，per-host 池必须 >= max_workers，
+            # 否则同源批量抓取（如 nea 全指向 www.nea.gov.cn）连接用完即弃
+            adapter = HTTPAdapter(pool_maxsize=self.max_workers,
+                                  pool_connections=self.max_workers)
+            self._session.mount("http://", adapter)
+            self._session.mount("https://", adapter)
             self._session.headers.update({
                 "User-Agent": (
                     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "

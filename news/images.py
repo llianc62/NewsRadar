@@ -30,6 +30,7 @@ import re
 import time
 
 import requests
+from requests.adapters import HTTPAdapter
 
 from typing import Dict, Optional
 from urllib.parse import unquote, urlparse
@@ -96,6 +97,13 @@ class ImageProcessor:
     def session(self) -> requests.Session:
         if self._session is None:
             self._session = requests.Session()
+            # 池 >= 并发下载数，避免同 host 图片下载连接被丢弃重建
+            adapter = HTTPAdapter(
+                pool_maxsize=max(self._max_workers, 10),
+                pool_connections=max(self._max_workers, 10),
+            )
+            self._session.mount("http://", adapter)
+            self._session.mount("https://", adapter)
             self._session.headers.update({
                 "User-Agent": (
                     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
