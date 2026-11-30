@@ -325,7 +325,7 @@ postgresql:
 
 analyzer:
   enabled: true
-  backend: jieba  # jieba / agent
+  backend: jieba  # jieba / agent（agent = LLM 提炼，见 docs/agent/news-distillation.md）
   heat:
     half_life_hours: 12
     tier_base:
@@ -338,6 +338,12 @@ analyzer:
       2: 30
       3: 35
       4: 40
+  # LLM 提炼参数（backend: agent 时生效；缺 MODELS_DISTILL_* 时 fail fast）
+  distill:
+    max_concurrency: 8     # asyncio Semaphore 并发
+    timeout_seconds: 60
+    retries: 1             # JSON 校验失败重试次数（语义层）
+    truncate_chars: 3000  # prompt 正文截断
 
 web:
   host: "0.0.0.0"
@@ -369,6 +375,13 @@ agent:
       protocol: anthropic
       model: deepseek-v4-pro
       base_url: "https://api.deepseek.com/anthropic"
+      api_key: ""
+    # 提炼档（analyzer.backend=agent 时必填；env: MODELS_DISTILL_*）。
+    # 离线切换零代码改动：BASE_URL 指向 Ollama、MODEL 换 qwen3:4b 即切。
+    distill:
+      protocol: openai
+      model: deepseek-v4-flash
+      base_url: "https://api.deepseek.com"
       api_key: ""
 
 # MCP 新闻服务 — 独立 HTTP 服务，提供 search_news/get_hot_topics 等工具。

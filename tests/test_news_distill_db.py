@@ -1,0 +1,255 @@
+# coding=utf-8
+"""单元测试 - storage/postgres.py 新闻提炼派生层（mock cursor，无真实 PG）。
+
+仿 test_postgres_knowledge.py 模式：断言生成的 SQL 而非返回值。
+"""
+
+from __future__ import annotations
+
+from unittest.mock import patch
+
+import psycopg2.extras
+import pytest
+
+from storage.postgres import _vec_to_str
+from tests.conftest_db import capture_sql
+
+
+# ── upsert_distilled ──────────────────────────────────────────────
+
+
+class TestUpsertDistilled:
+    def test_empty_rows_returns_zero_without_db(self, db, mock_cursor):
+        assert db.upsert_distilled([]) == 0
+        mock_cursor.execute.assert_not_called()
+
+    def test_uses_execute_values_upsert_on_url(self, db):
+        rows = [{
+            "url": "https://a.cn/1",
+            "content_hash": "abc123",
+            "summary": "LLM 重写摘要",
+            "event_type": "market",
+            "entities": [{"name": "阿里巴巴", "type": "company"}],
+            "key_facts": ["沪指涨2.1%"],
+            "significance": 80,
+            "model": "deepseek-v4-flash",
+        }]
+        with patch("psycopg2.extras.execute_values") as mock_ev:
+            n = db.upsert_distilled(rows)
+        assert n == 1
+        sql = mock_ev.call_args[0][1]
+        assert "INSERT INTO news_distilled" in sql
+        assert "ON CONFLICT (url) DO UPDATE" in sql
+        assert "content_hash = EXCLUDED.content_hash" in sql
+        # 行结构 8 列，entities/key_facts 为 Json 包装
+        row = mock_ev.call_args[0][2][0]
+        assert row[0] == "https://a.cn/1"
+        assert row[1] == "abc123"
+        assert row[2] == "LLM 重写摘要"
+        assert row[3] == "market"
+        assert isinstance(row[4], psycopg2.extras.Json)
+        assert isinstance(row[5], psycopg2.extras.Json)
+        assert row[6] == 80
+        assert row[7] == "deepseek-v4-flash"
+
+    def test_null_fields_pass_through(self, db):
+        """字段级坏值置 NULL 的行照存——不抛错。"""
+        rows = [{
+            "url": "u", "content_hash": "h",
+            "summary": None, "event_type": None,
+            "entities": [], "key_facts": [],
+            "significance": None, "model": None,
+        }]
+        with patch("psycopg2.extras.execute_values") as mock_ev:
+            assert db.upsert_distilled(rows) == 1
+        assert mock_ev.call_args[0][2][0][2] is None
+
+
+# ── upsert_news_embeddings ─────────────────────────────────────────
+
+
+class TestUpsertNewsEmbeddings:
+    def test_empty_rows_returns_zero(self, db, mock_cursor):
+        assert db.upsert_news_embeddings([]) == 0
+        mock_cursor.execute.assert_not_called()
+
+    def test_uses_execute_values_with_vector_cast(self, db):
+        with patch("psycopg2.extras.execute_values") as mock_ev:
+            n = db.upsert_news_embeddings([("https://a.cn/1", [0.1, 0.2])])
+        assert n == 1
+        sql = mock_ev.call_args[0][1]
+        assert "INSERT INTO news_embeddings" in sql
+        assert "ON CONFLICT (url) DO UPDATE" in sql
+        assert "::vector" in mock_ev.call_args.kwargs["template"]
+        url, vec = mock_ev.call_args[0][2][0]
+        assert url == "https://a.cn/1"
+        assert vec == _vec_to_str([0.1, 0.2])
+
+
+# ── get_news_content ──────────────────────────────────────────────
+
+
+class TestGetNewsContent:
+    def test_selects_by_url_with_content_guard(self, db, mock_cursor):
+        mock_cursor.fetchone.return_value = {
+            "url": "u", "title": "t", "source_name": "s",
+            "published_at": None, "content": "c",
+        }
+        row = db.get_news_content("u")
+        sql, params = capture_sql(mock_cursor)
+        assert "FROM news_articles" in sql
+        assert "content IS NOT NULL" in sql
+        assert params == ("u",)
+        assert row["title"] == "t"
+
+    def test_missing_row_returns_none(self, db, mock_cursor):
+        mock_cursor.fetchone.return_value = None
+        assert db.get_news_content("nope") is None
+
+
+# ── get_missing_distilled_articles ─────────────────────────────────
+
+
+class TestGetMissingDistilledArticles:
+    def test_days_window_anti_join(self, db, mock_cursor):
+        mock_cursor.fetchall.return_value = [
+            ("u1", "s1", "rss", "源", "标题", None, "正文"),
+        ]
+        rows = db.get_missing_distilled_articles(days=7, limit=200)
+        sql, params = capture_sql(mock_cursor)
+        # 反连接两张派生表 + failed_tasks 排除
+        assert "NOT EXISTS" in sql
+        assert "news_distilled" in sql
+        assert "content_hash" in sql
+        assert "task_type = 'distill'" in sql
+        assert "make_interval(days => %s)" in sql
+        assert params == (7, 200)
+        assert rows[0]["url"] == "u1"
+        assert rows[0]["content"] == "正文"
+
+    def test_date_range_params(self, db, mock_cursor):
+        mock_cursor.fetchall.return_value = []
+        db.get_missing_distilled_articles(
+            date_from="2026-11-01", date_to="2026-11-30")
+        _, params = capture_sql(mock_cursor)
+        assert ("2026-11-01", "2026-11-30") == params
+
+    def test_no_limit_omits_limit_clause(self, db, mock_cursor):
+        mock_cursor.fetchall.return_value = []
+        db.get_missing_distilled_articles(date_from="2026-11-01")
+        sql, _ = capture_sql(mock_cursor)
+        assert "LIMIT" not in sql
+
+
+# ── search_news_semantic ───────────────────────────────────────────
+
+
+class TestSearchNewsSemantic:
+    def test_no_embedding_and_no_hits_returns_keyword_only_empty(
+            self, db, mock_cursor):
+        mock_cursor.fetchall.side_effect = [[], []]
+        result = db.search_news_semantic("大涨", query_embedding=None, days=7)
+        assert result == {"mode": "keyword-only", "items": []}
+        sql, params = capture_sql(mock_cursor)
+        assert "ILIKE" in sql  # CJK 走 OR-ILIKE 词面通道
+        assert "%大涨%" in params
+
+    def test_vector_channel_query_uses_cosine_order(self, db, mock_cursor):
+        mock_cursor.fetchall.side_effect = [
+            [("u1",)], [], [],
+        ]
+        db.search_news_semantic(
+            "market rally", query_embedding=[0.1, 0.2], days=3)
+        # 第一条 execute 即向量通道查询
+        call = mock_cursor.execute.call_args_list[0]
+        first_sql, first_params = call[0][0], call[0][1]
+        assert "news_embeddings" in first_sql
+        assert "<=>" in first_sql
+        assert first_sql.count("make_interval(days => %s)") == 1
+        assert first_params[0] == 3
+        assert first_params[1] == _vec_to_str([0.1, 0.2])
+
+    def test_rrf_dual_channel_boost_and_order(self, db, mock_cursor):
+        """双通道命中的 url 排在单通道命中之前。"""
+        # 向量: [u_both, u_vec]; 词面: [u_both, u_kw]
+        mock_cursor.fetchall.side_effect = [
+            [("u_both",), ("u_vec",)],
+            [("u_both",), ("u_kw",)],
+            [],  # 水合返回空 → items 为空，只验证融合排序对查询的影响
+        ]
+        result = db.search_news_semantic("x", query_embedding=[0.1], limit=10)
+        # 水合查询携带融合后的候选顺序
+        sql, params = capture_sql(mock_cursor)
+        assert "ANY(%s)" in sql
+        assert params[0] == ["u_both", "u_vec", "u_kw"]
+        assert result["mode"] == "vector+keyword"
+
+    def test_event_type_filter_appended_to_hydration(self, db, mock_cursor):
+        # 词面通道命中一条 → 水合查询执行，event_type 过滤挂在水合上
+        mock_cursor.fetchall.side_effect = [[("u1",)], []]
+        db.search_news_semantic("x", query_embedding=None, event_type="market")
+        sql, params = capture_sql(mock_cursor)
+        assert "d.event_type = %s" in sql
+        assert "market" in params
+
+    def test_vector_error_degrades_to_keyword_only(self, db, mock_cursor):
+        """向量通道抛异常 → 降级词面单通道，不抛错。"""
+        mock_cursor.fetchall.side_effect = [
+            RuntimeError("pgvector down"),  # 向量通道
+            [("u1",)],                       # 词面通道
+            [],                             # 水合
+        ]
+        result = db.search_news_semantic("x", query_embedding=[0.1])
+        assert result["mode"] == "keyword-only"
+
+
+# ── get_entity_news / get_market_summary ──────────────────────────
+
+
+class TestGetEntityNews:
+    def test_gin_containment_and_timeline_order(self, db, mock_cursor):
+        mock_cursor.fetchall.return_value = [
+            {"title": "t", "summary": "s", "url": "u"},
+        ]
+        rows = db.get_entity_news("阿里巴巴", days=7, limit=20)
+        sql, params = capture_sql(mock_cursor)
+        assert "d.entities @> %s" in sql
+        assert "ORDER BY a.published_at" in sql
+        assert params[1].adapted == [{"name": "阿里巴巴"}]
+        assert params[0] == 7 and params[2] == 20
+        assert rows[0]["title"] == "t"
+
+    def test_summary_hydrates_distilled_first(self, db):
+        """检索侧水合：副表 summary 优先、主表回退。"""
+        import storage.postgres as pg_mod
+        assert "COALESCE(NULLIF(d.summary, ''), a.summary)" \
+            in pg_mod._SUMMARY_HYDRATE
+
+
+class TestGetMarketSummary:
+    def test_stats_group_by_event_type(self, db, mock_cursor):
+        mock_cursor.fetchall.side_effect = [
+            [{"event_type": "market", "n": 5,
+              "avg_sentiment": 60, "avg_significance": 70}],
+            [{"title": "t", "summary": "s", "key_facts": []}],
+        ]
+        result = db.get_market_summary(days=1)
+        sql, params = capture_sql(mock_cursor)
+        # capture_sql 取最后一次 execute = must_read 查询
+        assert "ORDER BY d.significance DESC NULLS LAST" in sql
+        assert "GROUP BY d.event_type" not in sql
+        assert params == (1,)
+        assert result["stats"][0]["count"] == 5
+        assert result["stats"][0]["avg_significance"] == 70
+        assert result["must_read"][0]["title"] == "t"
+
+    def test_topic_filter_uses_ilike_and_entities(self, db, mock_cursor):
+        mock_cursor.fetchall.side_effect = [[], []]
+        db.get_market_summary(topic="芯片", days=1)
+        sql, params = capture_sql(mock_cursor)
+        assert "a.title ILIKE %s" in sql
+        assert "d.entities @> %s" in sql
+        # days 在前、topic 参数在后（SQL 占位符顺序）
+        assert params[0] == 1
+        assert params[1] == "%芯片%"
+        assert params[2].adapted == [{"name": "芯片"}]

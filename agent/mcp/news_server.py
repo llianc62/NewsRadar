@@ -32,7 +32,8 @@ from utils import format_date_today
 # 全局状态 — 延迟初始化（FastMCP 启动后注入）
 # ======================================================================
 _db: PostgreSQL | None = None
-_analyzer = None  # news.analyzer.Analyzer | None，复用抓取管线的 jieba 分析器
+_analyzer = None  # JiebaAnalyzer | None，复用抓取管线的 jieba 分析器
+_embedding = None  # EmbeddingClient | None，语义检索工具用
 
 
 def _sentiment_label(score: int) -> str:
@@ -46,19 +47,37 @@ def _sentiment_label(score: int) -> str:
 
 def init_db(config_path: str = "config/config.yaml") -> None:
     """初始化数据库连接（FastMCP lifespan 中调用）。"""
-    global _db, _analyzer
+    global _db, _analyzer, _embedding
     from config import load_config
-    from news.analyzer import create_analyzer
 
     cfg = load_config(config_path)
     _db = PostgreSQL(cfg["postgresql"])
     _db.connect()
-    # 复用抓取管线的 JiebaAnalyzer，保证 MCP 工具与入库情感分同口径
+    # 固定用 JiebaAnalyzer，不随 analyzer.backend 走：backend=agent 时
+    # analyze_sentiment MCP 工具对任意裸文本触发 LLM 提炼是不可接受的。
     try:
-        _analyzer = create_analyzer(cfg, db=_db)
+        from news.analyzer.jieba import JiebaAnalyzer
+        _analyzer = JiebaAnalyzer(cfg, db=_db)
     except Exception as exc:  # 分析器初始化失败不应阻断 MCP 服务
         print(f"[MCP Server] analyzer init failed, fall back to mini dict: {exc}", file=sys.stderr)
         _analyzer = None
+
+    # 语义检索的查询 embedding 客户端（复用 KNOWLEDGE_EMBEDDING_*）。
+    # 缺配置只降级词面单通道，不阻断服务。
+    _embedding = None
+    kcfg = cfg.get("knowledge", {})
+    if kcfg.get("embedding_api_key"):
+        try:
+            from agent.knowledge.embedding import EmbeddingClient
+            _embedding = EmbeddingClient(
+                kcfg["embedding_api_key"],
+                kcfg.get("embedding_base_url", ""),
+                kcfg.get("embedding_model", "text-embedding-3-small"),
+            )
+        except Exception as exc:
+            print(f"[MCP Server] embedding init failed, "
+                  f"semantic search degrades to keyword-only: {exc}",
+                  file=sys.stderr)
 
 
 # ======================================================================
@@ -69,7 +88,9 @@ mcp = FastMCP(
     "NewsRadar MCP Server",
     instructions=(
         "NewsRadar 新闻数据查询服务。可以搜索新闻、获取热门话题、"
-        "查看新闻详情、分析情感倾向和获取来源统计。"
+        "查看新闻详情、分析情感倾向和获取来源统计；也可以走新闻提炼层"
+        "做语义搜索、实体追踪和当日市场汇总（这些工具在提炼层为空时"
+        "会返回 available=false 或降级词面检索，此时改用 search_news）。"
     ),
     host="0.0.0.0",
     port=8001,
@@ -244,6 +265,92 @@ def analyze_sentiment(text: str) -> dict:
         "label": _sentiment_label(score),
         "detail": f"正面词{pos_count}个，负面词{neg_count}个（兜底词典）",
     }
+
+
+@mcp.tool()
+def search_news_semantic(query: str, days: int = 7, event_type: str = "",
+                         limit: int = 10) -> dict:
+    """语义搜索新闻 —— 向量+词面双通道融合，返回提炼摘要与结构化字段。
+
+    比 search_news 更擅长"意思相近但字面不同"的查询（如"大涨"命中
+    "放量上攻、集体飘红"）。返回 {"mode": "vector+keyword"|"keyword-only",
+    "items": [...]}；提炼层为空或向量服务不可用时自动降级纯词面
+    （mode=keyword-only），结果仍可用。
+
+    Args:
+        query: 查询语句（自然语言即可）
+        days: 时间窗口（近 N 天，默认 7）
+        event_type: 可选过滤（market|policy|funding|product|person|tech|macro|other）
+        limit: 返回条数上限（默认 10，最大 20）
+    """
+    if _db is None or not _db.is_connected:
+        raise RuntimeError("数据库未连接")
+
+    limit = max(1, min(limit, 20))
+    query_vec = None
+    if _embedding is not None:
+        try:
+            query_vec = _embedding.embed([query])[0]
+        except Exception as exc:
+            print(f"[MCP Server] query embed failed, keyword-only: {exc}",
+                  file=sys.stderr)
+    return _db.search_news_semantic(
+        query=query, query_embedding=query_vec,
+        days=days, event_type=event_type, limit=limit,
+    )
+
+
+@mcp.tool()
+def get_entity_news(entity: str, days: int = 7, limit: int = 20) -> dict:
+    """追踪某个实体（公司/人物/产品等）近 N 天的新闻时间线。
+
+    实体名已被 LLM 归一（查"阿里巴巴"能命中写"阿里"的文章）。
+    按发布时间旧→新排序。提炼层为空时返回 available=false。
+
+    Args:
+        entity: 实体规范名（如 "阿里巴巴"、"美联储"、"新能源车"）
+        days: 时间窗口（近 N 天，默认 7）
+        limit: 返回条数上限（默认 20，最大 50）
+    """
+    if _db is None or not _db.is_connected:
+        raise RuntimeError("数据库未连接")
+
+    if not entity.strip():
+        raise ValueError("entity 不能为空")
+    limit = max(1, min(limit, 50))
+    items = _db.get_entity_news(entity=entity.strip(), days=days, limit=limit)
+    if not items:
+        return {
+            "available": False,
+            "reason": "新闻提炼层为空或该实体无记录",
+            "hint": "请改用 search_news",
+        }
+    return {"available": True, "items": items}
+
+
+@mcp.tool()
+def get_market_summary(topic: str = "", days: int = 1) -> dict:
+    """近 N 天市场汇总：按事件类型分组统计 + significance 必读清单。
+
+    聚合由 SQL 现算（毫秒、零 token），给的是无偏完整样本 + 必读清单；
+    "意味着什么/为什么"仍需你结合各篇 summary 自行综合。提炼层为空时
+    返回 available=false。
+
+    Args:
+        topic: 可选主题过滤（匹配标题或实体名，如 "芯片"、"房地产"）
+        days: 时间窗口（默认 1=当日）
+    """
+    if _db is None or not _db.is_connected:
+        raise RuntimeError("数据库未连接")
+
+    result = _db.get_market_summary(topic=topic.strip(), days=days)
+    if not result["stats"]:
+        return {
+            "available": False,
+            "reason": "新闻提炼层为空或该主题无记录",
+            "hint": "请改用 search_news",
+        }
+    return {"available": True, **result}
 
 
 @mcp.tool()

@@ -14,6 +14,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - [agent/architecture-v1.md](docs/agent/architecture-v1.md) — AI Agent 子系统设计（Phase 1-3 完成）
 - [agent/configuration.md](docs/agent/configuration.md) — 配置参考
 - [agent/phase0-chat.md](docs/agent/phase0-chat.md) — 聊天 Agent 设计
+- [agent/news-distillation.md](docs/agent/news-distillation.md) — 新闻提炼与语义检索（已实施）
 
 历史开发记录在 `docs/superpowers/`（plans + specs），不主动加载。
 
@@ -29,6 +30,7 @@ cli/
 ├── grab.py       # python -m cli grab-one — 单 URL 测试
 ├── knowledge.py  # python -m cli knowledge - 知识库 ingest/search/list/clear
 ├── agent.py      # python -m cli agent - 角色定义 create/list/delete
+├── distill.py    # python -m cli distill - 存量提炼回填（--start/--end/--dry-run）
 └── db.py         # python -m cli db clear — 数据库维护
 ```
 
@@ -83,6 +85,10 @@ python -m cli knowledge ingest path/to/doc.md --namespace buffett   # 导入文�
 python -m cli knowledge search "查询语句" --namespace buffett        # 语义检索
 python -m cli knowledge list --namespace buffett                    # 查看切片数
 python -m cli knowledge clear --namespace buffett --force           # 清空命名空间
+
+# News distillation backfill (requires analyzer.backend: agent + MODELS_DISTILL_*)
+python -m cli distill --start "2026-11-01" --end "2026-11-30"      # 存量提炼回填
+python -m cli distill --dry-run                                    # 只估数量与 token
 
 # MCP Server (standalone)
 python -m agent.mcp.news_server                           # stdio mode (default)
@@ -171,7 +177,7 @@ All fetchers return `list[dict]` — flat list of standardised item dicts. Failu
 - `news/models.py` — `NewsItem` / `NewsData` dataclasses. `NewsItem.ranks` = `[[rank, total], ...]` JSONB; `heat_score` = 0-100
 - `news/fetcher/` — `Fetcher` ABC + `NewsnowFetcher` + `RssFetcher`
 - `news/parser/` — HtmlParser + Registry + 24 个站点解析器（29 条 source_id 注册）。Three-tier extraction: custom hook → readability → HTML-strip fallback
-- `news/analyzer/` — `Analyzer` ABC + `JiebaAnalyzer` (heat + sentiment + keywords) + `AgentAnalyzer` (reserved)
+- `news/analyzer/` — `Analyzer` ABC + `JiebaAnalyzer` (heat + sentiment + keywords) + `AgentAnalyzer` (LLM 提炼：一次调用产 `_distilled`，主表回填 summary/tags/sentiment，jieba 组合兜底)
 - `news/images.py` — `ImageProcessor`: concurrent download → `FileStorage` backend
 - `news/notifier.py` — HTML report + SMTP email
 - `news/keywords.py` — parses `frequency_words.txt` format
@@ -182,6 +188,7 @@ All fetchers return `list[dict]` — flat list of standardised item dicts. Failu
 ### Storage (详见 [docs/storage.md](docs/storage.md))
 
 - **PostgreSQL** — canonical store. ThreadedConnectionPool, batch UPSERT, GIN+trigram CJK search. Two UPSERT templates: `_UPDATE_SET` (preserve content) / `_UPDATE_SET_OVERWRITE` (replace).
+- **新闻提炼派生层** — `news_distilled`（LLM 提炼行，url 键 + `content_hash` 新鲜度校验 + `summary` 副表优先水合）+ `news_embeddings`（整篇向量，维度同 `KNOWLEDGE_EMBEDDING_DIM`）。`news_articles` schema 零改动；jieba 模式无写入方，表空即降级。写入链：`fetch_all`/单条 `fetch` persist 后 `_persist_distilled`/`_persist_embeddings`；重试 + backfill 走 `failed_tasks` type=`distill`；CLI `python -m cli distill` 存量回填。
 - **SQLite + S3** — Cloud CI backend. One `.db` per day, uploaded to S3.
 - **Cloud sync** — downloads daily DBs, enriches content, UPSERTs into PG.
 - **FileStorage** — ABC with Local/S3 implementations for article images.
@@ -193,7 +200,7 @@ All fetchers return `list[dict]` — flat list of standardised item dicts. Failu
 - **Sentiment**: jieba tokenization + 4 dictionaries (positive/negative/negation/degree), tanh mapping to 0-100.
 - **Keywords**: TF-IDF with custom IDF corpus from DB articles, TextRank fallback with POS filtering.
 
-Config: `analyzer.enabled: true/false`, `analyzer.backend: jieba`.
+Config: `analyzer.enabled: true/false`, `analyzer.backend: jieba | agent`（agent = LLM 提炼，需 `MODELS_DISTILL_*`，缺配置 fail fast；降级三层见 [docs/agent/news-distillation.md](docs/agent/news-distillation.md) §5）。
 
 ### Web frontend (详见 [docs/web.md](docs/web.md))
 
@@ -273,9 +280,9 @@ MCP 协议实现的新闻查询服务，两种传输模式：
 - **stdio**: 子进程管道，`python -m agent.mcp.news_server` 默认模式；客户端用 `MCPClient.connect_stdio()` 连接（不支持断线自愈）
 - **SSE**: HTTP 服务，daemon 启动后由 `AgentFactory.start()` 连接并把工具注册进共享 registry；外部 Agent 可通过 `MCPClient.connect_sse()` 连接
 
-工具列表：`search_news` / `get_hot_topics` / `get_news_detail` / `analyze_sentiment` / `get_source_stats`
+工具列表：`search_news` / `get_hot_topics` / `get_news_detail` / `analyze_sentiment` / `get_source_stats` / `search_news_semantic` / `get_entity_news` / `get_market_summary`（后三者走新闻提炼派生层，层空时降级：`search_news_semantic` 退化词面单通道返回 `mode: keyword-only`，`get_entity_news` / `get_market_summary` 返回 `available: false` + hint 改用 `search_news`）
 
-MCP Server 在 `news_server.py` 中使用 FastMCP，全局延迟初始化 DB 连接。
+MCP Server 在 `news_server.py` 中使用 FastMCP，全局延迟初始化 DB 连接；`init_db` **固定**用 `JiebaAnalyzer`（不随 `analyzer.backend` 走，防止 backend: agent 时 `analyze_sentiment` 工具对裸文本触发 LLM 提炼）。
 
 ### Session 托管 (`web/agent.py`)
 
@@ -508,7 +515,7 @@ hub._clients["default"] = mock_client  # 注入 mock
 |--------|------|
 | `MODELS_<NAME>_{MODEL,BASE_URL,API_KEY}` | 覆盖 `agent.models.<name>`（`DEFAULT`/`QUICK`/`DEEP` 三档），优先级高于 YAML |
 | `KNOWLEDGE_{ENABLED,EMBEDDING_BASE_URL,EMBEDDING_API_KEY,EMBEDDING_MODEL,EMBEDDING_DIM,TOP_K}` | 知识库开关与 embedding（本机 Ollama：`http://localhost:11434/v1` + `nomic-embed-text` + 768 维） |
-| `AI_API_*` | LLM 通用配置，预留给 `AgentAnalyzer` |
+| `MODELS_DISTILL_{MODEL,BASE_URL,API_KEY}` | 提炼 LLM（`agent.models.distill` 档，`analyzer.backend: agent` 必填，缺 key 即 fail fast；离线档指 Ollama 即切） |
 
 Agent 依赖 `config.yaml` 的 `agent.models` 段（`default`/`quick`/`deep` 是模型档位，不是 agent 类型），api_key 建议留空由环境变量注入：
 

@@ -131,6 +131,19 @@ _RECENT_NEWS_ORDER_BY = {
     "sentiment": "sentiment_score DESC NULLS LAST, created_at DESC NULLS LAST",
 }
 
+# 新闻提炼派生层的水合条件：副表行必须与主表当前正文一致
+# （sha256(前 4000 字符)）。refetch 覆盖正文后旧提炼行自动失配、
+# 被检索侧排除，由 backfill 重新提炼。content 为 NULL 时
+# sha256 结果为 NULL，等值比较不成立——正好排除无正文行。
+_DISTILLED_FRESH_JOIN = (
+    "JOIN news_distilled d ON d.url = a.url AND d.content_hash = "
+    "encode(sha256(convert_to(left(a.content, 4000), 'UTF8')), 'hex')"
+)
+
+# 检索侧水合摘要：副表 summary（LLM 重写版）优先、主表回退——
+# backfill/retry 路径只写副表时主表摘要仍是站点原文。
+_SUMMARY_HYDRATE = "COALESCE(NULLIF(d.summary, ''), a.summary) AS summary"
+
 
 def _load_schema() -> str:
     """Read the PostgreSQL schema DDL from schema_postgres.sql."""
@@ -554,6 +567,43 @@ class PostgreSQL:
                 cur.execute("""
                     CREATE INDEX IF NOT EXISTS idx_knowledge_embedding
                         ON knowledge_chunks USING hnsw (embedding vector_cosine_ops);
+                """)
+                # ── 新闻提炼派生层（news_distilled + news_embeddings） ─────
+                # 原始层 news_articles schema 零改动；副表按 url 键，可删
+                # 可重建。jieba 模式无写入方，表空即降级，零特判。
+                # 维度与 knowledge_chunks 同源（KNOWLEDGE_EMBEDDING_DIM），
+                # 换 embedding 模型需 DROP 重建本表——主表不受影响。
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS news_distilled (
+                        url           TEXT PRIMARY KEY,
+                        content_hash  TEXT NOT NULL,
+                        summary       TEXT,
+                        event_type    TEXT,
+                        entities      JSONB DEFAULT '[]',
+                        key_facts     JSONB DEFAULT '[]',
+                        significance  SMALLINT CHECK (significance BETWEEN 0 AND 100),
+                        model         TEXT,
+                        distilled_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+                    );
+                """)
+                cur.execute("""
+                    CREATE INDEX IF NOT EXISTS idx_distilled_event_type
+                        ON news_distilled (event_type);
+                """)
+                cur.execute("""
+                    CREATE INDEX IF NOT EXISTS idx_distilled_entities
+                        ON news_distilled USING GIN (entities jsonb_path_ops);
+                """)
+                cur.execute(f"""
+                    CREATE TABLE IF NOT EXISTS news_embeddings (
+                        url          TEXT PRIMARY KEY,
+                        embedding    vector({KNOWLEDGE_EMBEDDING_DIM}),
+                        embedded_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+                    );
+                """)
+                cur.execute("""
+                    CREATE INDEX IF NOT EXISTS idx_news_embeddings_hnsw
+                        ON news_embeddings USING hnsw (embedding vector_cosine_ops);
                 """)
                 # ── 角色系统（agent_definitions + agent_knowledge） ────────
                 cur.execute("""
@@ -1557,6 +1607,351 @@ class PostgreSQL:
                     params + [limit, offset],
                 )
                 return cur.fetchall()
+
+    # ═════════════════════════════════════════════════════════════════
+    # 新闻提炼派生层（news_distilled / news_embeddings）
+    # ═════════════════════════════════════════════════════════════════
+
+    def upsert_distilled(self, rows: List[Dict[str, Any]]) -> int:
+        """批量写入提炼行，按 url UPSERT（refetch 重提炼就地覆盖）。
+
+        每个 row::
+
+            {"url": str, "content_hash": str, "summary": str|None,
+             "event_type": str|None, "entities": list, "key_facts": list,
+             "significance": int|None, "model": str|None}
+
+        个别字段坏已由调用方置 NULL——整行照存，部分成功好过反复重烧。
+        """
+        if not rows:
+            return 0
+        data = [
+            (
+                r["url"], r["content_hash"], r.get("summary"),
+                r.get("event_type"),
+                psycopg2.extras.Json(r.get("entities") or []),
+                psycopg2.extras.Json(r.get("key_facts") or []),
+                r.get("significance"), r.get("model"),
+            )
+            for r in rows
+        ]
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                psycopg2.extras.execute_values(
+                    cur,
+                    """
+                    INSERT INTO news_distilled
+                        (url, content_hash, summary, event_type,
+                         entities, key_facts, significance, model,
+                         distilled_at)
+                    VALUES %s
+                    ON CONFLICT (url) DO UPDATE SET
+                        content_hash = EXCLUDED.content_hash,
+                        summary = EXCLUDED.summary,
+                        event_type = EXCLUDED.event_type,
+                        entities = EXCLUDED.entities,
+                        key_facts = EXCLUDED.key_facts,
+                        significance = EXCLUDED.significance,
+                        model = EXCLUDED.model,
+                        distilled_at = NOW()
+                    """,
+                    data,
+                    template="(%s, %s, %s, %s, %s, %s, %s, %s, NOW())",
+                )
+        return len(data)
+
+    def upsert_news_embeddings(self, rows: List[Tuple[str, Any]]) -> int:
+        """批量写入整篇新闻向量，按 url UPSERT。
+
+        每个 row 为 ``(url, embedding)``，embedding 是浮点向量列表。
+        """
+        if not rows:
+            return 0
+        data = [(url, _vec_to_str(vec)) for url, vec in rows]
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                psycopg2.extras.execute_values(
+                    cur,
+                    """
+                    INSERT INTO news_embeddings (url, embedding)
+                    VALUES %s
+                    ON CONFLICT (url) DO UPDATE SET
+                        embedding = EXCLUDED.embedding,
+                        embedded_at = NOW()
+                    """,
+                    data,
+                    template="(%s, %s::vector)",
+                )
+        return len(data)
+
+    def get_news_content(self, url: str) -> Optional[Dict[str, Any]]:
+        """按 URL 读单篇正文字段（distill 重试用）。
+
+        只取提炼所需列；无正文（正文抓取尚未成功）返回 None。
+        """
+        with self.get_conn() as conn:
+            with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                cur.execute(
+                    """SELECT url, title, source_name, published_at, content
+                       FROM news_articles
+                       WHERE url = %s
+                         AND content IS NOT NULL
+                         AND content != ''
+                       LIMIT 1""",
+                    (url,),
+                )
+                row = cur.fetchone()
+                return dict(row) if row else None
+
+    def get_missing_distilled_articles(
+        self,
+        days: Optional[int] = None,
+        date_from: Optional[str] = None,
+        date_to: Optional[str] = None,
+        limit: Optional[int] = None,
+    ) -> List[Dict[str, Any]]:
+        """返回"有正文但无新鲜提炼行、且无 pending/failed distill 任务"的文章。
+
+        新鲜 = news_distilled 行存在且 content_hash 与当前正文一致；缺行
+        （daemon 停机漏提炼 / cloud sync 合并的新行）与 refetch 后哈希失配
+        （§4.5 提炼过期）都算待补。排除 pending(已排队)与 failed(重试打满)
+        对齐 :meth:`get_missing_content_articles` 语义。
+
+        Args:
+            days: 近 N 天窗口（daemon backfill 用，与 failure 保留期对齐）。
+            date_from / date_to: YYYY-MM-DD 日期范围（CLI 存量回填用）。
+            limit: 批量上限；``None`` 表示不限。
+        """
+        conds = ["content IS NOT NULL", "content != ''", "COALESCE(url, '') != ''"]
+        params: List[Any] = []
+        if days is not None:
+            conds.append("created_at >= NOW() - make_interval(days => %s)")
+            params.append(days)
+        if date_from:
+            conds.append("created_at >= %s::date")
+            params.append(date_from)
+        if date_to:
+            conds.append("created_at < %s::date + interval '1 day'")
+            params.append(date_to)
+        sql = f"""
+            SELECT url, source_id, source_type, source_name, title,
+                   published_at, content
+            FROM news_articles a
+            WHERE {" AND ".join(conds)}
+              AND NOT EXISTS (
+                  SELECT 1 FROM news_distilled d
+                  WHERE d.url = a.url
+                    AND d.content_hash = encode(
+                        sha256(convert_to(left(a.content, 4000), 'UTF8')),
+                        'hex'))
+              AND NOT EXISTS (
+                  SELECT 1 FROM failed_tasks ft
+                  WHERE ft.task_type = 'distill'
+                    AND ft.context->>'url' = a.url
+                    AND ft.status IN ('pending', 'failed'))
+            ORDER BY created_at DESC"""
+        if limit is not None:
+            sql += " LIMIT %s"
+            params.append(limit)
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, tuple(params))
+                rows = cur.fetchall()
+                return [
+                    {
+                        "url": r[0],
+                        "source_id": r[1],
+                        "source_type": r[2],
+                        "source_name": r[3],
+                        "title": r[4],
+                        "published_at": str(r[5]) if r[5] else "",
+                        "content": r[6] or "",
+                    }
+                    for r in rows
+                ]
+
+    def search_news_semantic(
+        self,
+        query: str,
+        query_embedding: Optional[List[float]] = None,
+        days: int = 7,
+        event_type: str = "",
+        limit: int = 10,
+    ) -> Dict[str, Any]:
+        """双通道语义检索：向量近邻 + 词面 ILIKE，Python 侧 RRF 融合。
+
+        RRF 放 Python 不放 SQL：可单测、可调权，向量通道不可用时
+        自动降级纯词面单通道（mode="keyword-only"）。水合只取新鲜提炼
+        行（content_hash 校验），摘要副表优先、主表回退。
+        """
+        # ① 向量通道
+        vec_urls: List[str] = []
+        if query_embedding is not None:
+            try:
+                q = _vec_to_str(query_embedding)
+                with self.get_conn() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            """SELECT e.url
+                               FROM news_embeddings e
+                               JOIN news_articles a ON a.url = e.url
+                               WHERE COALESCE(a.published_at, a.created_at)
+                                   >= NOW() - make_interval(days => %s)
+                               ORDER BY e.embedding <=> %s::vector
+                               LIMIT 50""",
+                            (days, q),
+                        )
+                        vec_urls = [r[0] for r in cur.fetchall()]
+            except Exception as exc:
+                print(f"[DB] vector channel failed, degrade to keyword: {exc}")
+                vec_urls = []
+
+        # ② 词面通道（复用 search_news 的 CJK OR-ILIKE 语义 + 时间窗）
+        fields = (
+            "title || ' ' || COALESCE(summary, '')"
+            " || ' ' || COALESCE(content, '')"
+        )
+        if _contains_cjk(query):
+            keywords = [kw for kw in query.split() if kw] or [query]
+            condition = "(" + " OR ".join(
+                f"({fields}) ILIKE %s" for _ in keywords) + ")"
+            params: List[Any] = [f"%{kw}%" for kw in keywords]
+        else:
+            condition = (
+                f"to_tsvector('simple', {fields})"
+                " @@ plainto_tsquery('simple', %s)"
+            )
+            params = [query]
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"""SELECT url FROM news_articles
+                        WHERE {condition}
+                          AND COALESCE(published_at, created_at)
+                              >= NOW() - make_interval(days => %s)
+                        ORDER BY heat_score DESC NULLS LAST
+                        LIMIT 50""",
+                    params + [days],
+                )
+                kw_urls = [r[0] for r in cur.fetchall()]
+
+        mode = "vector+keyword" if vec_urls else "keyword-only"
+
+        # ③ RRF 融合：score = Σ 1/(60+rank)，双通道命中额外加 1.0
+        # （相当于多一条 rank-0 通道，显著加权）
+        scores: Dict[str, float] = {}
+        for urls in (vec_urls, kw_urls):
+            for rank, url in enumerate(urls):
+                scores[url] = scores.get(url, 0.0) + 1.0 / (60 + rank)
+        both = set(vec_urls) & set(kw_urls)
+        for url in both:
+            scores[url] += 1.0
+        if not scores:
+            return {"mode": mode, "items": []}
+        candidates = sorted(scores, key=scores.get, reverse=True)
+
+        # ④ 水合（新鲜提炼行）+ event_type 过滤
+        hydrate_sql = f"""
+            SELECT a.url, a.title, {_SUMMARY_HYDRATE},
+                   d.event_type, d.entities, d.key_facts,
+                   d.significance, a.heat_score, a.sentiment_score,
+                   a.published_at, a.source_name
+            FROM news_articles a
+            {_DISTILLED_FRESH_JOIN}
+            WHERE a.url = ANY(%s)"""
+        hparams: List[Any] = [candidates]
+        if event_type:
+            hydrate_sql += " AND d.event_type = %s"
+            hparams.append(event_type)
+        with self.get_conn() as conn:
+            with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                cur.execute(hydrate_sql, tuple(hparams))
+                by_url = {r["url"]: dict(r) for r in cur.fetchall()}
+
+        items = [by_url[u] for u in candidates if u in by_url][:limit]
+        return {"mode": mode, "items": items}
+
+    def get_entity_news(
+        self,
+        entity: str,
+        days: int = 7,
+        limit: int = 20,
+    ) -> List[Dict[str, Any]]:
+        """实体新闻时间线（旧→新）。实体名已由 LLM 归一，GIN 点查。"""
+        entity_filter = psycopg2.extras.Json([{"name": entity}])
+        with self.get_conn() as conn:
+            with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                cur.execute(
+                    f"""SELECT a.title, {_SUMMARY_HYDRATE},
+                               a.published_at, a.url, a.source_name,
+                               a.sentiment_score, d.significance
+                        FROM news_articles a
+                        {_DISTILLED_FRESH_JOIN}
+                        WHERE COALESCE(a.published_at, a.created_at)
+                              >= NOW() - make_interval(days => %s)
+                          AND d.entities @> %s
+                        ORDER BY a.published_at
+                        LIMIT %s""",
+                    (days, entity_filter, limit),
+                )
+                return [dict(r) for r in cur.fetchall()]
+
+    def get_market_summary(
+        self,
+        topic: str = "",
+        days: int = 1,
+    ) -> Dict[str, Any]:
+        """当日/近 N 天市场汇总——SQL 现算聚合，零预存、零 LLM token。
+
+        返回 ``{"stats": [...], "must_read": [...]}``；stats 按 event_type
+        分组统计，must_read 按 significance 排序的必读清单。
+        """
+        topic_cond = ""
+        params: List[Any] = [days]
+        if topic:
+            topic_cond = " AND (a.title ILIKE %s OR d.entities @> %s)"
+            params += [f"%{topic}%", psycopg2.extras.Json([{"name": topic}])]
+
+        with self.get_conn() as conn:
+            with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                cur.execute(
+                    f"""SELECT d.event_type, COUNT(*) AS n,
+                               ROUND(AVG(a.sentiment_score)) AS avg_sentiment,
+                               ROUND(AVG(d.significance)) AS avg_significance
+                        FROM news_articles a
+                        {_DISTILLED_FRESH_JOIN}
+                        WHERE COALESCE(a.published_at, a.created_at)
+                              >= NOW() - make_interval(days => %s)
+                              {topic_cond}
+                        GROUP BY d.event_type
+                        ORDER BY n DESC""",
+                    tuple(params),
+                )
+                stats = []
+                for r in cur.fetchall():
+                    r = dict(r)
+                    stats.append({
+                        "event_type": r["event_type"],
+                        "count": int(r["n"]),
+                        "avg_sentiment": int(r["avg_sentiment"] or 50),
+                        "avg_significance": int(r["avg_significance"] or 0),
+                    })
+
+                cur.execute(
+                    f"""SELECT a.title, {_SUMMARY_HYDRATE}, d.key_facts,
+                               d.significance, a.url
+                        FROM news_articles a
+                        {_DISTILLED_FRESH_JOIN}
+                        WHERE COALESCE(a.published_at, a.created_at)
+                              >= NOW() - make_interval(days => %s)
+                              {topic_cond}
+                        ORDER BY d.significance DESC NULLS LAST
+                        LIMIT 10""",
+                    tuple(params),
+                )
+                must_read = [dict(r) for r in cur.fetchall()]
+
+        return {"stats": stats, "must_read": must_read}
 
     def get_news_count(
         self,

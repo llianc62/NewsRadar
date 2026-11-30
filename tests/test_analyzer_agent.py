@@ -1,0 +1,298 @@
+# coding=utf-8
+"""AgentAnalyzer 单元测试 — mock LLM，jieba 兜底走真实词典。
+
+仿 test_agent_agent.py 的 MockClient 模式：不调真实 API。
+"""
+
+from __future__ import annotations
+
+import json
+from unittest.mock import MagicMock
+
+import pytest
+from langchain_core.messages import AIMessage
+
+from news.analyzer.agent import AgentAnalyzer, DISTILL_PROMPT
+
+
+# ── helpers ──────────────────────────────────────────────────────
+
+
+def make_config(distill_model="test-model", api_key="sk-test",
+                retries=1, truncate_chars=3000):
+    return {
+        "analyzer": {
+            "enabled": True,
+            "backend": "agent",
+            "distill": {
+                "max_concurrency": 2,
+                "timeout_seconds": 5,
+                "retries": retries,
+                "truncate_chars": truncate_chars,
+            },
+        },
+        "agent": {
+            "models": {
+                "distill": {
+                    "protocol": "openai",
+                    "model": distill_model,
+                    "base_url": "http://localhost:1",
+                    "api_key": api_key,
+                },
+            },
+        },
+    }
+
+
+VALID_JSON = json.dumps({
+    "summary": "央行宣布降准0.5个百分点。",
+    "event_type": "policy",
+    "entities": [{"name": "美联储", "type": "institution"}],
+    "key_facts": ["降准0.5个百分点"],
+    "keywords": ["降准", "货币政策"],
+    "sentiment": 72,
+    "significance": 90,
+}, ensure_ascii=False)
+
+
+class StubClient:
+    """按脚本回放 chat() 响应的假 LLM 客户端。"""
+
+    def __init__(self, responses):
+        # responses: list[str] 逐次调用消费；耗尽后重复最后一个
+        self.responses = list(responses)
+        self.calls: list[str] = []
+
+    async def chat(self, messages, tools=None, **kwargs):
+        self.calls.append(messages[0]["content"])
+        text = self.responses.pop(0) if self.responses else ""
+        if isinstance(text, Exception):
+            raise text
+        return AIMessage(content=text)
+
+
+def make_analyzer(config, responses, db=None):
+    analyzer = AgentAnalyzer(config, db=db)
+    analyzer._client = StubClient(responses)
+    return analyzer
+
+
+def make_item(content="央行宣布降准0.5个百分点，释放长期资金约1万亿元。"):
+    return {
+        "url": "https://example.com/news/1",
+        "title": "央行降准",
+        "source_name": "测试源",
+        "source_id": "test",
+        "published_at": "2026-11-30T10:00:00+08:00",
+        "content": content,
+        "summary": "站点原文摘要",
+        "tags": ["原始标签"],
+        "sentiment_score": 50,
+    }
+
+
+# ── 配置 fail-fast ──────────────────────────────────────────────
+
+
+class TestFailFastConfig:
+    def test_missing_distill_model_raises(self):
+        cfg = make_config()
+        del cfg["agent"]["models"]["distill"]["model"]
+        with pytest.raises(ValueError, match="MODELS_DISTILL"):
+            AgentAnalyzer(cfg)
+
+    def test_missing_api_key_raises(self):
+        cfg = make_config(api_key="")
+        with pytest.raises(ValueError, match="拒绝启动"):
+            AgentAnalyzer(cfg)
+
+    def test_missing_distill_section_raises(self):
+        cfg = make_config()
+        del cfg["agent"]["models"]["distill"]
+        with pytest.raises(ValueError, match="agent.models.distill"):
+            AgentAnalyzer(cfg)
+
+
+# ── 提炼成功路径 ─────────────────────────────────────────────────
+
+
+class TestDistillSuccess:
+    def test_analyze_sentiment_fills_distilled_and_overwrites_summary(self):
+        analyzer = make_analyzer(make_config(), [VALID_JSON])
+        item = make_item()
+        analyzer.analyze_sentiment([item])
+
+        assert item["sentiment_score"] == 72
+        assert item["summary"] == "央行宣布降准0.5个百分点。"
+        d = item["_distilled"]
+        assert d["event_type"] == "policy"
+        assert d["significance"] == 90
+        assert d["keywords"] == ["降准", "货币政策"]
+        assert d["model"] == "test-model"  # 质量追踪戳
+
+    def test_analyze_keywords_reads_distilled_zero_llm_calls(self):
+        analyzer = make_analyzer(make_config(), [VALID_JSON])
+        item = make_item()
+        analyzer.analyze_sentiment([item])
+        calls_before = len(analyzer._client.calls)
+        analyzer.analyze_keywords([item])
+        assert len(analyzer._client.calls) == calls_before  # 0 次新调用
+        assert item["tags"] == ["降准", "货币政策"]
+
+    def test_analyze_heat_inherited_from_base(self):
+        """热度分继承基类公式（tier_base × decay），LLM 不接管。"""
+        analyzer = make_analyzer(make_config(), [VALID_JSON])
+        item = make_item()
+        item["tier"] = 1
+        analyzer.analyze_heat([item])
+        assert 0 <= item["heat_score"] <= 100
+
+    def test_prompt_truncates_content(self):
+        analyzer = make_analyzer(
+            make_config(truncate_chars=100), [VALID_JSON])
+        item = make_item(content="正" * 500)
+        analyzer.analyze_sentiment([item])
+        prompt = analyzer._client.calls[0]
+        assert "正" * 100 in prompt
+        assert "正" * 101 not in prompt
+        # prompt 带标题与来源
+        assert "央行降准" in prompt
+        assert "测试源" in prompt
+
+    def test_prompt_template_matches_design(self):
+        assert "输出严格 JSON" in DISTILL_PROMPT
+        assert "significance" in DISTILL_PROMPT
+
+
+# ── jieba 兜底（组合，非 super()） ────────────────────────────────
+
+
+class TestJiebaFallback:
+    def test_llm_exception_falls_back_to_jieba_and_records_failure(self):
+        db = MagicMock()
+        analyzer = make_analyzer(
+            make_config(), [RuntimeError("network down")], db=db)
+        item = make_item()
+        analyzer.analyze_sentiment([item])
+
+        # 主表字段由 jieba 兜底回填
+        assert "_distilled" not in item
+        assert isinstance(item["sentiment_score"], int)
+        assert 0 <= item["sentiment_score"] <= 100
+        # 失败记 failed_tasks(type='distill')
+        db.record_failure.assert_called_once()
+        task_type, context = db.record_failure.call_args[0][:2]
+        assert task_type == "distill"
+        assert context["url"] == item["url"]
+        assert "network down" in context["error"]
+
+    def test_garbage_json_exhausts_retries_then_falls_back(self):
+        """JSON 坏 → 语义层重试 1 次 → 仍坏 → jieba 兜底。"""
+        db = MagicMock()
+        analyzer = make_analyzer(
+            make_config(retries=1), ["不是JSON", "{还是不是"], db=db)
+        item = make_item()
+        analyzer.analyze_sentiment([item])
+
+        assert len(analyzer._client.calls) == 2  # 1 + 重试 1
+        assert "_distilled" not in item
+        assert 0 <= item["sentiment_score"] <= 100
+        db.record_failure.assert_called_once()
+
+    def test_bad_json_retry_then_valid_succeeds(self):
+        analyzer = make_analyzer(
+            make_config(retries=1), ["garbage", VALID_JSON])
+        item = make_item()
+        analyzer.analyze_sentiment([item])
+        assert item["sentiment_score"] == 72
+        assert len(analyzer._client.calls) == 2
+
+    def test_code_fenced_json_is_stripped(self):
+        fenced = f"```json\n{VALID_JSON}\n```"
+        analyzer = make_analyzer(make_config(), [fenced])
+        item = make_item()
+        analyzer.analyze_sentiment([item])
+        assert item["sentiment_score"] == 72
+
+    def test_analyze_keywords_fallback_without_distilled(self):
+        analyzer = make_analyzer(make_config(), [VALID_JSON])
+        item = make_item(content="央行降准利好股市银行板块估值修复")
+        analyzer.analyze_keywords([item])  # 未提炼 → jieba 提取
+        assert isinstance(item["tags"], list)
+        assert len(item["tags"]) >= 1
+
+    def test_failure_without_db_is_silent(self):
+        analyzer = make_analyzer(
+            make_config(), [RuntimeError("boom")])
+        item = make_item()
+        item.pop("url")
+        analyzer.analyze_sentiment([item])  # 不抛错
+        assert 0 <= item["sentiment_score"] <= 100
+
+
+# ── 字段级容错（坏字段置 NULL 整行照存） ────────────────────────────
+
+
+class TestFieldLevelTolerance:
+    def test_bad_event_type_and_scores_become_none(self):
+        payload = {
+            "summary": "s",
+            "event_type": "not-a-type",
+            "entities": "oops",
+            "key_facts": "oops",
+            "keywords": [123, "有效词"],
+            "sentiment": 500,
+            "significance": "high",
+        }
+        analyzer = make_analyzer(make_config(), [json.dumps(payload)])
+        item = make_item()
+        analyzer.analyze_sentiment([item])
+
+        assert item["_distilled"]["event_type"] is None
+        assert item["_distilled"]["entities"] == []
+        assert item["_distilled"]["key_facts"] == []
+        assert item["_distilled"]["keywords"] == ["有效词"]
+        # 越界 sentiment 截到 100；非法 significance 置 None 但整行照存
+        assert item["_distilled"]["sentiment"] == 100
+        assert item["_distilled"]["significance"] is None
+
+    def test_non_dict_json_raises_and_falls_back(self):
+        db = MagicMock()
+        analyzer = make_analyzer(
+            make_config(), ["[1, 2, 3]", "[4]"], db=db)
+        item = make_item()
+        analyzer.analyze_sentiment([item])
+        assert "_distilled" not in item
+        assert 0 <= item["sentiment_score"] <= 100
+        db.record_failure.assert_called_once()
+
+    def test_missing_summary_keeps_site_summary(self):
+        payload = json.loads(VALID_JSON)
+        del payload["summary"]
+        analyzer = make_analyzer(make_config(), [json.dumps(payload)])
+        item = make_item()
+        analyzer.analyze_sentiment([item])
+        # LLM 没给 summary → 主表摘要保留站点原文
+        assert item["summary"] == "站点原文摘要"
+
+
+# ── distill_batch ─────────────────────────────────────────────────
+
+
+class TestDistillBatch:
+    def test_empty_input_returns_empty(self):
+        analyzer = make_analyzer(make_config(), [])
+        assert analyzer.distill_batch([]) == []
+
+    def test_results_align_with_input_order(self):
+        ok = json.dumps(json.loads(VALID_JSON))
+        # 并发 1 保证响应回放顺序与输入顺序一致
+        cfg = make_config()
+        cfg["analyzer"]["distill"]["max_concurrency"] = 1
+        analyzer = make_analyzer(cfg, [RuntimeError("x"), ok])
+        items = [make_item(), make_item()]
+        results = analyzer.distill_batch(items)
+        assert results[0] is None
+        # 第二条照常提炼——单条失败不阻断批次
+        assert results[1]["sentiment"] == 72
+        assert results[1]["event_type"] == "policy"
