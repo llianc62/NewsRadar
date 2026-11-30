@@ -38,6 +38,13 @@ def test_db_key_date(key, expected):
     assert _db_key_date(key) == expected
 
 
+def test_rows_to_newsdata_normalizes_tracking_params():
+    c = _make_crawler()
+    rows = [{"url": "https://x.com/a?utm_source=rss&id=1", "source_id": "s"}]
+    data = c._rows_to_newsdata(rows, "2026-11-30")
+    assert data.items["s"][0].url == "https://x.com/a?id=1"
+
+
 def test_sync_from_cloud_downloads_shards_and_legacy_skips_unknown(monkeypatch):
     c = _make_crawler()
     storage = MagicMock()

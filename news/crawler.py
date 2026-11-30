@@ -34,8 +34,22 @@ from news.models import NewsData, NewsItem
 from storage.files import FileStorage, LocalStorage, S3Storage
 from utils import (
     format_date_today, format_datetime_now, format_time_now, sanitize_filename,
-    http_get_with_retry,
+    http_get_with_retry, normalize_url,
 )
+
+
+def normalize_item_urls(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Strip tracking params from item URLs, in place.
+
+    The same story can arrive via RSS (with utm params) and a hot list
+    (clean URL); raw-string dedup treats them as two articles and the
+    ``(source_id, url)`` UPSERT key would split them into two rows.
+    """
+    for item in items:
+        url = item.get("url")
+        if url:
+            item["url"] = normalize_url(url)
+    return items
 
 class OutputStyle(Enum):
     MARKDOWN = "markdown"
@@ -364,6 +378,9 @@ class Crawler:
             rss_results = rss_fetcher.fetch()
             if rss_results:
                 all_items.extend(rss_results)
+
+        # ── Normalize URLs (strip tracking params) before dedup ────
+        all_items = normalize_item_urls(all_items)
 
         # ── Cross-source URL dedup ─────────────────────────────────
         all_items = self._dedup_items_by_url(all_items)
@@ -1074,7 +1091,9 @@ class Crawler:
         :meth:`mark_failure_completed`.
         """
         ctx = task["context"]
-        url = ctx.get("url", "")
+        # 旧 failed_tasks 的 context 可能存着未归一的 URL;不归一会与
+        # 迁移后的存量行在 (source_id, url) 键上分裂成两行
+        url = normalize_url(ctx.get("url", ""))
         if not url:
             pg.mark_failure_completed(task["id"])
             return None
@@ -1644,7 +1663,7 @@ class Crawler:
                 source_type=row.get("source_type", "hotlist"),
                 tier=row.get("tier", 4),
                 priority=row.get("priority", 0),
-                url=row.get("url", ""),
+                url=normalize_url(row.get("url", "")),
                 mobile_url=row.get("mobile_url", ""),
                 rank=row.get("rank") or 0,
                 heat_score=row.get("heat_score") or 0,
