@@ -7,6 +7,7 @@
     python -m cli knowledge clear --namespace buffett --force
 """
 
+import os
 from pathlib import Path
 from typing import Optional
 
@@ -61,7 +62,11 @@ def _build_engine(config: dict):
     )
     store = PgVectorKnowledgeStore(db)
     engine = KnowledgeEngine(
-        store=store, embedding=embedding, top_k=kcfg.get("top_k", 5)
+        store=store,
+        embedding=embedding,
+        top_k=kcfg.get("top_k", 5),
+        # 与 config._load_knowledge_config / storage.postgres 建表维度同一来源
+        dim=int(os.environ.get("KNOWLEDGE_EMBEDDING_DIM", "1536")),
     )
     return engine, store, db
 

@@ -192,6 +192,32 @@ class TestIngestDocuments:
         )
         assert store.ingested[0]["metadata"] == {}
 
+    def test_ingest_dim_mismatch_raises(self):
+        store = _FakeStore()
+        engine = KnowledgeEngine(
+            store=store, embedding=_FakeEmbedding(dim=8), dim=16
+        )
+        with pytest.raises(ValueError) as exc:
+            engine.ingest_documents(
+                [{"source": "d.md", "content": "一段文字"}], namespace="ns"
+            )
+        msg = str(exc.value)
+        assert "8" in msg and "16" in msg
+        assert "KNOWLEDGE_EMBEDDING_DIM" in msg
+        assert store.ingested == []  # 校验失败不写库
+
+    def test_ingest_dim_match_stores(self):
+        store = _FakeStore()
+        engine = KnowledgeEngine(
+            store=store, embedding=_FakeEmbedding(dim=8), dim=8
+        )
+        n = engine.ingest_documents(
+            [{"source": "d.md", "content": "一段文字"}], namespace="ns"
+        )
+        assert n == 1
+        assert len(store.ingested) == 1
+        assert len(store.ingested[0]["embedding"]) == 8
+
 
 class TestRetrieve:
     def test_retrieve_calls_embedding_and_store(self):

@@ -277,8 +277,8 @@ def _load_knowledge_config(raw: Dict) -> Dict:
         or knowledge.get("embedding_api_key", ""),
         "embedding_model": _get_env_str("KNOWLEDGE_EMBEDDING_MODEL")
         or knowledge.get("embedding_model", "text-embedding-3-small"),
-        "embedding_dim": _get_env_int("KNOWLEDGE_EMBEDDING_DIM")
-        or knowledge.get("embedding_dim", 1536),
+        # 只读 env，单一来源与 storage/postgres.py 的建表维度对齐，避免两处分叉
+        "embedding_dim": _get_env_int("KNOWLEDGE_EMBEDDING_DIM") or 1536,
         "top_k": _get_env_int("KNOWLEDGE_TOP_K")
         or knowledge.get("top_k", 5),
         "table": knowledge.get("table", "knowledge_chunks"),
