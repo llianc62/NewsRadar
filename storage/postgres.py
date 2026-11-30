@@ -294,16 +294,22 @@ class PostgreSQL:
                         )"""
                     )
                     cur.execute(
-                        """CREATE UNIQUE INDEX IF NOT EXISTS idx_failed_tasks_dedup
-                           ON failed_tasks (task_type, (context->>'url'))
-                           WHERE status = 'pending'"""
-                    )
-                    cur.execute(
                         """CREATE INDEX IF NOT EXISTS idx_failed_tasks_status
                            ON failed_tasks (status, task_type, retry_times)"""
                     )
                     conn.commit()
                     print("[DB] Migration complete: failed_tasks table created.")
+
+                # 去重索引表达式迁移：旧索引建在 (context->>'url')，NULL 互不相等
+                # 使无 url 的 task 可重复插入。必须先 DROP 再重建——CREATE
+                # ... IF NOT EXISTS 对已存在旧索引是 no-op，不会更新表达式。
+                cur.execute("DROP INDEX IF EXISTS idx_failed_tasks_dedup")
+                cur.execute(
+                    """CREATE UNIQUE INDEX idx_failed_tasks_dedup
+                       ON failed_tasks (task_type, COALESCE(context->>'url', ''))
+                       WHERE status = 'pending'"""
+                )
+                conn.commit()
 
                 # Migration 004: change ranks column from SMALLINT[] to JSONB
                 # for heat_score tracking with [rank, total] snapshots.
@@ -2012,7 +2018,10 @@ class PostgreSQL:
         """Record a failed task for later retry.
 
         Uses ``INSERT ... ON CONFLICT DO NOTHING`` so duplicate pending
-        tasks for the same URL + task_type are silently ignored.
+        tasks for the same URL + task_type are silently ignored. Missing
+        ``url`` is normalised to ``''`` so no-url tasks dedupe too (the
+        conflict target must match the ``idx_failed_tasks_dedup``
+        expression exactly).
 
         Returns:
             The new task ``id``, or ``None`` if a pending task for the
@@ -2023,7 +2032,7 @@ class PostgreSQL:
                 cur.execute(
                     """INSERT INTO failed_tasks (task_type, context, max_retry)
                        VALUES (%s, %s, %s)
-                       ON CONFLICT (task_type, (context->>'url'))
+                       ON CONFLICT (task_type, COALESCE(context->>'url', ''))
                        WHERE status = 'pending'
                        DO NOTHING
                        RETURNING id""",
@@ -2082,13 +2091,19 @@ class PostgreSQL:
         limit: Optional[int] = None,
         backoff_base_minutes: int = 60,
     ) -> List[Dict[str, Any]]:
-        """Return pending failed tasks due for retry, with exponential backoff.
+        """Claim pending failed tasks due for retry, with exponential backoff.
 
         Retries a pending task only once ``backoff_base_minutes * 2^retry_times``
         minutes have passed since its last attempt (``last_retry``, or
         ``created_at`` for a freshly recorded failure).  This stops the
         hourly crawl from re-hammering the same backlog every cycle — the
         immediate trigger for WAF frequency-based challenges.
+
+        Claiming is atomic: the SELECT uses ``FOR UPDATE SKIP LOCKED`` and
+        the UPDATE bumps ``last_retry`` in the same statement, so a
+        concurrent caller (daemon + hourly CLI) cannot pick up the same
+        task — the backoff window is pushed forward by the bump.  A task
+        claimed then crashed is reclaimable once that window expires.
 
         Newest tasks come first so recent failures are retried before
         older ones; tasks older than the retention window are cleaned
@@ -2099,14 +2114,15 @@ class PostgreSQL:
             limit: Optional cap on the number of tasks returned.
             backoff_base_minutes: Base backoff in minutes; doubles each retry.
         """
-        sql = """SELECT id, task_type, context, retry_times, max_retry,
-                        last_retry, status, created_at, updated_at
-                 FROM failed_tasks
-                 WHERE status = 'pending'
-                   AND retry_times < max_retry
-                   AND COALESCE(last_retry, created_at)
-                       < NOW() - make_interval(
-                           mins => (%s * POWER(2, retry_times))::int)"""
+        sql = """UPDATE failed_tasks
+                 SET last_retry = NOW(), updated_at = NOW()
+                 WHERE id IN (
+                     SELECT id FROM failed_tasks
+                     WHERE status = 'pending'
+                       AND retry_times < max_retry
+                       AND COALESCE(last_retry, created_at)
+                           < NOW() - make_interval(
+                               mins => (%s * POWER(2, retry_times))::int)"""
         params: list = [backoff_base_minutes]
         if task_type:
             sql += " AND task_type = %s"
@@ -2115,6 +2131,11 @@ class PostgreSQL:
         if limit is not None:
             sql += " LIMIT %s"
             params.append(limit)
+        sql += """
+                     FOR UPDATE SKIP LOCKED
+                 )
+                 RETURNING id, task_type, context, retry_times, max_retry,
+                           last_retry, status, created_at, updated_at"""
 
         with self.get_conn() as conn:
             with conn.cursor() as cur:
@@ -2171,33 +2192,23 @@ class PostgreSQL:
 
         If retry_times reaches max_retry after increment, set status to
         ``'failed'`` (permanent).
-
-        A unique violation on ``idx_failed_tasks_dedup`` means another
-        pending task for the same URL already exists - downgrades to
-        ``completed`` so this row yields instead of crashing the retry
-        loop.
         """
-        try:
-            with self.get_conn() as conn:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        """UPDATE failed_tasks
-                           SET retry_times = retry_times + 1,
-                               last_retry = NOW(),
-                               updated_at = NOW(),
-                               status = CASE
-                                   WHEN retry_times + 1 >= max_retry
-                                   THEN 'failed'
-                                   ELSE 'pending'
-                               END
-                           WHERE id = %s
-                             AND status = 'pending'""",
-                        (task_id,),
-                    )
-        except psycopg2.errors.UniqueViolation:
-            print(f"[DB] Duplicate pending task for id={task_id}, "
-                  f"marking completed instead")
-            self.mark_failure_completed(task_id)
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """UPDATE failed_tasks
+                       SET retry_times = retry_times + 1,
+                           last_retry = NOW(),
+                           updated_at = NOW(),
+                           status = CASE
+                               WHEN retry_times + 1 >= max_retry
+                               THEN 'failed'
+                               ELSE 'pending'
+                           END
+                       WHERE id = %s
+                         AND status = 'pending'""",
+                    (task_id,),
+                )
 
     def cleanup_expired_failures(self, retention_days: int = 7) -> int:
         """Delete failed tasks older than *retention_days* (any status).
