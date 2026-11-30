@@ -560,6 +560,8 @@ async def ingest_knowledge_doc(knowledge_id: str, request: Request):
             model=os.environ.get("KNOWLEDGE_EMBEDDING_MODEL", "text-embedding-3-small"),
         ),
         top_k=5,
+        # 与 config._load_knowledge_config / storage.postgres 建表维度同一来源
+        dim=int(os.environ.get("KNOWLEDGE_EMBEDDING_DIM", "1536")),
     )
     count = await asyncio.to_thread(
         engine.ingest_documents,

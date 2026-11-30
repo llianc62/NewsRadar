@@ -38,6 +38,7 @@ class KnowledgeEngine:
         embedding: EmbeddingClient,
         top_k: int = 5,
         namespace: str = "",
+        dim: int | None = None,
     ):
         if top_k < 1:
             raise ValueError("top_k must be >= 1")
@@ -45,6 +46,7 @@ class KnowledgeEngine:
         self._embedding = embedding
         self._top_k = top_k
         self._namespace = namespace      # 构造时绑定
+        self._dim = dim                  # 建表维度；None 跳过 ingest 维度校验
 
     def ingest_documents(self, docs: list[dict], namespace: str) -> int:
         """``docs=[{source, content, metadata?}]`` -> 切片 -> embed -> 存库。
@@ -69,6 +71,13 @@ class KnowledgeEngine:
         if len(embeddings) != len(chunks):
             raise RuntimeError(
                 f"embedding 数量({len(embeddings)})与切片数({len(chunks)})不匹配"
+            )
+        if self._dim is not None and embeddings and len(embeddings[0]) != self._dim:
+            model = getattr(self._embedding, "model", "unknown")
+            raise ValueError(
+                f"embedding 维度不匹配：模型 {model} 返回 {len(embeddings[0])} 维，"
+                f"配置/表维度为 {self._dim} 维。换模型需同步修改 "
+                f"KNOWLEDGE_EMBEDDING_DIM 并 DROP 重建 knowledge_chunks 表。"
             )
         for chunk, emb in zip(chunks, embeddings):
             chunk["embedding"] = emb

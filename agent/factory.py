@@ -306,6 +306,8 @@ class AgentFactory:
             embedding=self._embedding_client,
             top_k=self._top_k,
             namespace=kb.namespace or "",
+            # 与 config._load_knowledge_config / storage.postgres 建表维度同一来源
+            dim=int(os.environ.get("KNOWLEDGE_EMBEDDING_DIM", "1536")),
         )
         return engine, kb.namespace or None
 
