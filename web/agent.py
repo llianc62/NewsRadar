@@ -365,12 +365,14 @@ async def _start_chat(
     is_main = rt is not None and sess.session_id == rt.session_id
 
     if is_main:
-        agent = rt.agent
-        if sess.current_agent is not agent:
-            # 主 agent 重建后旧引用失效——强制对齐（不做 activate，
-            # 常驻实例 ctx 已是主会话）
-            sess.agents["chat"] = agent
-            sess.current_agent = agent
+        # 主 agent 重建后旧引用失效——只在默认位对齐；"agent:" 角色位是
+        # 用户主动切换的合法状态，不得吞（不做 activate，常驻实例 ctx
+        # 已是主会话）
+        if sess.current_agent is None or (
+                sess.current_key in ("", "chat")
+                and sess.current_agent is not rt.agent):
+            sess.agents["chat"] = rt.agent
+            sess.current_agent = rt.agent
             sess.current_key = "chat"
     else:
         if rt is not None:
@@ -509,15 +511,20 @@ async def create_session(request: Request, response: Response):
 
 @router.delete("/api/agent/sessions/{session_id}")
 async def delete_session(request: Request, session_id: int):
-    """删除会话；删的是主会话则立即兜底重建（前端刷新即见新主会话）。"""
+    """删除会话；删的是主会话则兜底重建（锁内，防与在跑轮竞态）。"""
     db = request.app.state.db
     deleted = db.delete_agent_session(session_id)
     if not deleted:
         return JSONResponse({"ok": False, "error": "会话不存在"}, status_code=404)
-    destroy_session(session_id)  # 清理内存 ChatSession + 取消任务
     rt = _main_rt(request.app.state)
     if rt is not None and session_id == rt.session_id:
-        await ensure_main(rt)
+        # 主会话兜底（destroy + ensure_main/rebuild）持跨端锁：
+        # 锁外 rebuild 会 freeze 还在流式输出的 rt.agent、往已删行写 assistant
+        async with rt.lock:
+            destroy_session(session_id)  # 清理内存 ChatSession + 取消任务
+            await ensure_main(rt)
+        return {"ok": True}
+    destroy_session(session_id)
     return {"ok": True}
 
 

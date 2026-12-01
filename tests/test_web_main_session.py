@@ -375,3 +375,69 @@ async def test_list_sessions_returns_is_main():
                                            page_size=20)
     flags = {s["id"]: s.get("is_main") for s in result["sessions"]}
     assert flags == {7: True, 8: False}
+
+
+# ── 验收修复回归 ─────────────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_main_session_role_switch_survives_next_message():
+    """主会话切角色后发消息必须由角色回答（_start_chat 不得吞切换状态）。"""
+    from agent.data import AgentDefinition
+
+    class _RoleDB(FakeDB):
+        def get_agent_definition(self, defn_id):
+            return AgentDefinition(id=defn_id, name="角色", system_prompt="x",
+                                   tools=[], knowledge_id=None,
+                                   memory_type="short")
+
+    db = _RoleDB()
+    factory = FakeFactory()
+    rt = _rt(db, factory)
+    state = _state(db, factory, rt)
+    sess = get_session(7, db=db)
+
+    await _switch_agent(sess, "role-1", state)
+    assert sess.current_key == "agent:role-1"
+
+    ct = await _start_chat(sess, "hi", model_name="quick",
+                           running_mode="normal", app_state=state)
+    await ct.task
+    assert sess.current_agent is factory.built[0], "回复者必须是角色实例"
+    assert rt.agent.chat_calls == [], "主 agent 不得被调用"
+    # user 落库 agent_id 取角色位
+    assert db.saved == [(7, "user", "hi", "role-1")]
+
+
+@pytest.mark.asyncio
+async def test_start_chat_realigns_only_default_slot():
+    """主 agent 重建后的对齐只发生在默认位（key 为空/chat），角色位不动。"""
+    db = FakeDB()
+    factory = FakeFactory()
+    rt = _rt(db, factory)
+    state = _state(db, factory, rt)
+    sess = get_session(7, db=db)
+    stale = FakeAgent("stale")
+    sess.current_agent = stale
+    sess.current_key = "agent:role-1"
+    await _start_chat(sess, "hi", model_name="quick",
+                     running_mode="normal", app_state=state)
+    assert sess.current_agent is stale, "角色位不得被强制对齐"
+    assert sess.current_key == "agent:role-1"
+
+
+@pytest.mark.asyncio
+async def test_delete_main_waits_for_lock():
+    """删除主会话的兜底（destroy + 重建）必须等在跑轮释放锁后进行。"""
+    db = FakeDB()
+    rt = _rt(db)
+    state = _state(db, FakeFactory(), rt)
+
+    async with rt.lock:  # 模拟微信轮/推送报告轮在跑
+        t = asyncio.create_task(
+            web_agent.delete_session(StubRequest(state), 7))
+        await asyncio.sleep(0.05)
+        assert not t.done(), "锁被占时删除兜底必须等待"
+        assert rt.session_id == 7, "锁内不得重建/换 agent"
+    result = await t
+    assert result["ok"] is True
+    assert rt.session_id != 7
