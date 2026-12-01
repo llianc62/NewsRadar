@@ -23,6 +23,7 @@ from storage.postgres import PostgreSQL
 from web.app import create_app
 from news.crawler import Crawler
 from agent.factory import AgentFactory, load_base_prompt
+from agent.main_session import MainSessionRuntime, ensure_main
 from agent.mcp.supervisor import MCPSupervisor
 from daemon import TaskScheduler
 
@@ -40,6 +41,7 @@ class NewsRadarDaemon:
             timezone=self.config["app"]["timezone"])
         self._uvicorn_server = None
         self._agent_factory = None
+        self._main_rt = None
         self._weixin_task = None
         self._supervisor = MCPSupervisor(self.config.get("mcp_server", {}))
 
@@ -137,6 +139,12 @@ class NewsRadarDaemon:
         agent_factory = await self._build_agent_factory(mcp_cfg, base_prompt)
         self._agent_factory = agent_factory
 
+        # 主会话运行时：常驻主 agent + 跨端轮次锁，注入 web/微信/推送三端
+        self._main_rt = MainSessionRuntime(db=self.db,
+                                           agent_factory=agent_factory)
+        await ensure_main(self._main_rt)
+        print(f"[Startup] Main session ready (id={self._main_rt.session_id})")
+
         # Optional personal WeChat channel. It uses the same AgentFactory and
         # PostgreSQL-backed sessions as the web chat.
         weixin_cfg = self.config.get("weixin", {})
@@ -162,7 +170,8 @@ class NewsRadarDaemon:
                          agent_config=self.config,
                          tool_registry=agent_factory.registry,
                          agent_factory=agent_factory,
-                         base_prompt=base_prompt)
+                         base_prompt=base_prompt,
+                         main_rt=self._main_rt)
         web_task = asyncio.create_task(self._serve_web(app), name="web")
 
         # 5. 注册周期任务 + 起 worker/timer

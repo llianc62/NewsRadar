@@ -1,0 +1,377 @@
+"""web/agent.py 主会话化单元测试 — 跨端锁/归档升主/恢复驱逐/兜底重建。
+
+直接调用内部函数 + stub request（不走 TestClient），fake db/agent/rt。
+"""
+import asyncio
+import dataclasses
+
+import pytest
+from fastapi import Response
+
+import web.agent as web_agent
+from web.agent import (
+    ChatSession,
+    ChatTask,
+    _drive,
+    _evict_other_resumed,
+    _finish_pending_destroy,
+    _start_chat,
+    _switch_agent,
+    destroy_session,
+    get_session,
+)
+
+from agent.main_session import REPORT_PREFIX, MainSessionRuntime
+
+
+# ── Fakes ────────────────────────────────────────────────────────
+
+class FakeExecutor:
+    _approval_callback = None
+
+
+class FakeAgent:
+    def __init__(self, name="agent", reply="ok"):
+        self.name = name
+        self.reply = reply
+        self.executor = FakeExecutor()
+        self.activated = []
+        self.frozen = 0
+        self.running_mode = "normal"
+        self.chat_calls = []
+
+    async def activate(self, session_id):
+        self.activated.append(session_id)
+
+    async def freeze(self):
+        self.frozen += 1
+
+    def get_conversation(self):
+        return []
+
+    async def chat_stream(self, message, *, session_id, model_name):
+        self.chat_calls.append((message, session_id, model_name))
+        for token in self.reply:
+            yield token
+
+
+class FakeFactory:
+    def __init__(self):
+        self.built = []
+
+    def build(self, defn):
+        agent = FakeAgent(f"built-{len(self.built)}")
+        self.built.append(agent)
+        return agent
+
+
+class FakeDB:
+    def __init__(self, main=None):
+        self.main = main
+        self.saved = []
+        self.created = []
+        self.set_main_calls = []
+        self.title_updates = []
+        self.deleted = []
+
+    def get_main_session(self):
+        return self.main
+
+    def create_agent_session(self, title="新会话"):
+        sid = 100 + len(self.created)
+        self.created.append((sid, title))
+        return sid
+
+    def set_main_session(self, sid):
+        self.set_main_calls.append(sid)
+        self.main = {"id": sid, "title": "主会话"}
+
+    def update_session_title(self, sid, title):
+        self.title_updates.append((sid, title))
+
+    def delete_agent_session(self, sid):
+        self.deleted.append(sid)
+        if self.main and self.main.get("id") == sid:
+            self.main = None
+        return True
+
+    def get_first_user_message(self, sid, exclude_prefix=""):
+        return None
+
+    def save_agent_message(self, sid, role, content, agent_id="0",
+                           model_version=""):
+        self.saved.append((sid, role, content, agent_id))
+
+    def get_agent_sessions(self, limit=20, offset=0):
+        return [{"id": 7, "title": "主会话", "message_count": 0,
+                 "created_at": "t", "updated_at": "t"},
+                {"id": 8, "title": "旧", "message_count": 0,
+                 "created_at": "t", "updated_at": "t"}]
+
+    def get_agent_messages(self, sid, limit=None):
+        return []
+
+    def get_agent_definition(self, defn_id):
+        return None
+
+
+class StubState:
+    def __init__(self, db, factory, rt):
+        self.db = db
+        self.agent_factory = factory
+        self.main_rt = rt
+
+
+class StubApp:
+    def __init__(self, state):
+        self.state = state
+
+
+class StubRequest:
+    def __init__(self, state):
+        self.app = StubApp(state)
+
+
+def _rt(db, factory=None):
+    rt = MainSessionRuntime(db=db, agent_factory=factory or FakeFactory())
+    rt.session_id = 7
+    rt.agent = FakeAgent("main-agent")
+    db.main = {"id": 7, "title": "主会话"}
+    return rt
+
+
+def _state(db=None, factory=None, rt=None):
+    db = db or FakeDB()
+    return StubState(db, factory or FakeFactory(), rt)
+
+
+@pytest.fixture(autouse=True)
+def _clean_sessions(monkeypatch):
+    monkeypatch.setattr(web_agent, "_sessions", {})
+    yield
+
+
+# ── _start_chat: 主会话用 rt.agent + 锁内 user 落库 ────────────────
+
+@pytest.mark.asyncio
+async def test_main_session_uses_rt_agent():
+    db = FakeDB()
+    factory = FakeFactory()
+    rt = _rt(db, factory)
+    state = _state(db, factory, rt)
+    sess = get_session(7, db=db)
+    ct = await _start_chat(sess, "hi", model_name="quick",
+                           running_mode="normal", app_state=state)
+    assert sess.current_agent is rt.agent
+    assert factory.built == []  # 不自建
+    assert rt.agent.activated == []  # 常驻实例不再 activate
+    await ct.task
+    assert db.saved == [(7, "user", "hi", web_agent.DEFAULT_ASSISTANT_ID)]
+    assert rt.agent.chat_calls[0][1] == "7"
+
+
+@pytest.mark.asyncio
+async def test_start_chat_waits_for_main_lock():
+    """推送轮持锁时 web 消息排队等锁，user 落库不重复且发生在锁内。"""
+    db = FakeDB()
+    rt = _rt(db)
+    state = _state(db, FakeFactory(), rt)
+    sess = get_session(7, db=db)
+
+    async with rt.lock:  # 模拟推送报告轮在跑
+        ct = await _start_chat(sess, "queued", model_name="quick",
+                               running_mode="normal", app_state=state)
+        await asyncio.sleep(0.05)
+        assert db.saved == [], "锁被占时 user 不得落库"
+        assert not ct.done
+    await ct.task
+    assert db.saved == [(7, "user", "queued", web_agent.DEFAULT_ASSISTANT_ID)]
+    assert ct.done
+
+
+@pytest.mark.asyncio
+async def test_start_chat_realigns_stale_current_agent():
+    """主 agent 归档重建后，旧引用必须被对齐回 rt.agent。"""
+    db = FakeDB()
+    rt = _rt(db)
+    state = _state(db, FakeFactory(), rt)
+    sess = get_session(7, db=db)
+    sess.current_agent = FakeAgent("stale")  # 旧实例残留
+    ct = await _start_chat(sess, "hi", model_name="quick",
+                           running_mode="normal", app_state=state)
+    assert sess.current_agent is rt.agent
+    await ct.task
+
+
+@pytest.mark.asyncio
+async def test_non_main_session_evicts_others():
+    """恢复会话新消息 → 其它非主恢复会话空闲运行时被销毁（LRU=1）。"""
+    db = FakeDB()
+    rt = _rt(db)
+    state = _state(db, FakeFactory(), rt)
+    keep = get_session(8, db=db)      # 即将发消息的归档会话
+    idle = get_session(9, db=db)      # 另一个归档会话（空闲）
+    main = get_session(7, db=db)      # 主会话不驱逐
+    _evict_other_resumed(state, 8)
+    assert 9 not in web_agent._sessions
+    assert 7 in web_agent._sessions  # 主会话常驻不驱逐
+
+
+@pytest.mark.asyncio
+async def test_evict_running_session_waits_for_turn():
+    """在跑轮不取消：驱逐标记 pending_destroy，轮完成后清。"""
+    db = FakeDB()
+    rt = _rt(db)
+    state = _state(db, FakeFactory(), rt)
+    sess = get_session(9, db=db)
+    release = asyncio.Event()
+
+    class _SlowAgent(FakeAgent):
+        async def chat_stream(self, message, *, session_id, model_name):
+            yield "o"
+            await release.wait()
+            yield "k"
+
+    ct = ChatTask(session_id=9)
+    ct.task = asyncio.create_task(_drive(sess, ct, _SlowAgent(), "hi", 9,
+                                          "quick"))
+    sess.chat_task = ct
+    await asyncio.sleep(0.02)  # 让轮启动并挂在 release 上
+
+    _evict_other_resumed(state, 8)
+    assert 9 in web_agent._sessions, "在跑轮不取消"
+    assert sess.pending_destroy is True
+
+    release.set()
+    await ct.task
+    assert 9 not in web_agent._sessions, "轮完成后清理运行时"
+
+
+# ── _switch_agent: 主会话锁内切换 + 切回默认同步主 agent ──────────
+
+@pytest.mark.asyncio
+async def test_switch_agent_waits_for_main_lock():
+    db = FakeDB()
+    rt = _rt(db)
+    state = _state(db, FakeFactory(), rt)
+    sess = get_session(7, db=db)
+
+    async with rt.lock:
+        t = asyncio.create_task(_switch_agent(sess, "", state))
+        await asyncio.sleep(0.05)
+        assert not t.done(), "锁被占时切换必须等待"
+    key = await t
+    assert key == "chat"
+    assert sess.current_agent is rt.agent
+
+
+@pytest.mark.asyncio
+async def test_switch_back_default_reactivates_main_agent():
+    """切回默认必须 activate(主会话) 同步主 agent。"""
+    db = FakeDB()
+    rt = _rt(db)
+    state = _state(db, FakeFactory(), rt)
+    sess = get_session(7, db=db)
+    sess.current_agent = FakeAgent("role-agent")
+    sess.current_key = "agent:role"
+
+    await _switch_agent(sess, "", state)
+    assert sess.current_agent is rt.agent
+    assert rt.agent.activated == ["7"]
+
+
+@pytest.mark.asyncio
+async def test_switch_main_to_role_uses_lock_and_same_session():
+    db = FakeDB()
+    factory = FakeFactory()
+    rt = _rt(db, factory)
+
+    class _DefnDB(FakeDB):
+        def get_agent_definition(self, defn_id):
+            from agent.data import AgentDefinition
+            return AgentDefinition(id=defn_id, name="角色",
+                                   system_prompt="x", tools=[],
+                                   knowledge_id=None, memory_type="short")
+
+    state = StubState(_DefnDB(), factory, rt)
+    sess = get_session(7, db=state.db)
+    key = await _switch_agent(sess, "role-1", state)
+    assert key == "agent:role-1"
+    assert sess.current_agent.activated == ["7"], "角色轮同主会话"
+
+
+# ── 路由: create_session 归档 / delete 兜底 / list is_main ─────────
+
+@pytest.mark.asyncio
+async def test_create_session_archives_old_main():
+    db = FakeDB()
+    factory = FakeFactory()
+    old_agent = FakeAgent("old-main")
+    rt = _rt(db, factory)
+    rt.agent = old_agent
+    state = _state(db, factory, rt)
+    web_agent._sessions[7] = ChatSession(session_id=7, db=db)  # 旧 web 运行时
+
+    resp = Response()
+    result = await web_agent.create_session(StubRequest(state), resp)
+    new_id = result["id"]
+    assert db.title_updates == [(7, "已归档")]
+    assert db.set_main_calls == [new_id]
+    assert rt.session_id == new_id
+    assert rt.agent is not old_agent, "主 agent 必须重建绑定新会话"
+    assert rt.agent.activated == [str(new_id)]
+    assert 7 not in web_agent._sessions, "旧主会话 web 运行时必须销毁"
+
+
+@pytest.mark.asyncio
+async def test_archive_waits_for_running_turn():
+    """推送轮持锁时新建会话归档等锁，不与在跑轮并发 activate。"""
+    db = FakeDB()
+    rt = _rt(db)
+    state = _state(db, FakeFactory(), rt)
+    resp = Response()
+
+    async with rt.lock:
+        t = asyncio.create_task(
+            web_agent.create_session(StubRequest(state), resp))
+        await asyncio.sleep(0.05)
+        assert not t.done(), "归档切换必须等锁"
+        assert db.set_main_calls == []
+    result = await t
+    assert db.set_main_calls == [result["id"]]
+
+
+@pytest.mark.asyncio
+async def test_delete_main_rebuilds_immediately():
+    db = FakeDB()
+    rt = _rt(db)
+    state = _state(db, FakeFactory(), rt)
+    web_agent._sessions[7] = ChatSession(session_id=7, db=db)
+
+    await web_agent.delete_session(StubRequest(state), 7)
+    assert 7 in db.deleted
+    assert rt.session_id != 7, "删除主会话后必须立即重建"
+    assert db.set_main_calls[-1] == rt.session_id
+    assert 7 not in web_agent._sessions
+
+
+@pytest.mark.asyncio
+async def test_delete_non_main_keeps_main():
+    db = FakeDB()
+    rt = _rt(db)
+    state = _state(db, FakeFactory(), rt)
+    sid_before = rt.session_id
+    await web_agent.delete_session(StubRequest(state), 42)
+    assert rt.session_id == sid_before
+    assert db.set_main_calls == []
+
+
+@pytest.mark.asyncio
+async def test_list_sessions_returns_is_main():
+    db = FakeDB()
+    rt = _rt(db)
+    state = _state(db, FakeFactory(), rt)
+    result = await web_agent.list_sessions(StubRequest(state), page=1,
+                                           page_size=20)
+    flags = {s["id"]: s.get("is_main") for s in result["sessions"]}
+    assert flags == {7: True, 8: False}
