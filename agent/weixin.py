@@ -465,7 +465,7 @@ def _split_message(text: str, max_chars: int) -> list[str]:
     return chunks
 
 
-class WeixinBridge:
+class WeixinChannel:
     """Poll iLink and dispatch allowlisted text messages to NewsRadar's Agent."""
 
     def __init__(self, config: dict, db, agent_factory, agent_config: dict):

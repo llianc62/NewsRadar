@@ -67,10 +67,10 @@ class NewsRadarDaemon:
                           stop_event=self._scheduler.stop_event)
         return await self._scheduler.run_blocking(crawler, crawler.sync_cycle)
 
-    def _register_weixin_notify(self, bridge) -> None:
+    def _register_weixin_notify(self, channel) -> None:
         """weixin.notifier 启用时注册 WeixinNotify 定点推送任务。
 
-        接线：bridge.notify_text（含分片）注入 WeixinNewsNotifier，
+        接线：channel.notify_text（含分片）注入 WeixinNewsNotifier，
         scheduler 以 times 模式定时；工作日判断在 job 内。
         手动触发走 ``scheduler.trigger("WeixinNotify")``。
         """
@@ -81,7 +81,7 @@ class NewsRadarDaemon:
         from news.notifier import WeixinNewsNotifier
 
         weixin_notifier = WeixinNewsNotifier(self.config, self.db,
-                                             bridge.notify_text,
+                                             channel.notify_text,
                                              self._agent_factory)
         self._scheduler.register("WeixinNotify", weixin_notifier.run,
                                  times=weixin_notifier_cfg["times"])
@@ -149,16 +149,16 @@ class NewsRadarDaemon:
         # PostgreSQL-backed sessions as the web chat.
         weixin_cfg = self.config.get("weixin", {})
         if weixin_cfg.get("enabled"):
-            from agent.weixin import WeixinBridge
+            from agent.weixin import WeixinChannel
 
-            bridge = WeixinBridge(
+            channel = WeixinChannel(
                 weixin_cfg,
                 self.db,
                 agent_factory,
                 self.config["agent"],
             )
-            self._weixin_task = asyncio.create_task(bridge.run(), name="weixin")
-            self._register_weixin_notify(bridge)
+            self._weixin_task = asyncio.create_task(channel.run(), name="weixin")
+            self._register_weixin_notify(channel)
 
         # 4. 创建 Web 应用（注册 Agent 路由）
         s3_config = self.config.get("storage", {}).get("resource", {})
