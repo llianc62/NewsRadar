@@ -715,7 +715,8 @@ class WeixinBridge:
                     await old_agent.freeze()
                 if defn_id:
                     cached = self._agents.get(f"{sender_id}|{defn_id}")
-                    agent = await self._build_role_agent(sender_id, defn_id)
+                    agent, defn_id = await self._build_role_agent(
+                        sender_id, defn_id)
                     if cached is agent:
                         await agent.activate(str(rt.session_id))
                 else:
@@ -735,21 +736,25 @@ class WeixinBridge:
         self._current[sender_id] = defn_id
 
     async def _build_role_agent(self, sender_id: str, defn_id: str):
-        """主会话模式:per-(sender, defn) 角色缓存;角色已删回退主 agent。"""
+        """主会话模式:per-(sender, defn) 角色缓存 → ``(agent, defn_id)``。
+
+        角色已删时回退主 agent 且 defn_id 归空——回退判定只在这里做，
+        调用方按返回值落 ``_current``，避免把失效 defn_id 写回路由表
+        （否则后续每轮重复查库、重复告警）。
+        """
         rt = self._main_rt
         key = f"{sender_id}|{defn_id}"
         agent = self._agents.get(key)
         if agent is not None:
-            return agent
+            return agent, defn_id
         defn = await asyncio.to_thread(self.db.get_agent_definition, defn_id)
         if defn is None:
             logger.warning("微信角色 %s 已不存在，回退默认助手", defn_id)
-            self._current[sender_id] = ""
-            return rt.agent
+            return rt.agent, ""
         agent = self.agent_factory.build(defn)
         await agent.activate(str(rt.session_id))
         self._agents[key] = agent
-        return agent
+        return agent, defn_id
 
     def _resolve_model_name(self) -> str:
         model_name = str(self.config.get("model") or "quick")
@@ -767,8 +772,12 @@ class WeixinBridge:
         """主会话模式对话轮:锁内 user 落库 → 主/角色 agent 回复 → 分片发送。"""
         rt = self._main_rt
         session_id = rt.session_id
-        agent = await self._build_role_agent(sender_id, defn_id) \
-            if defn_id else rt.agent
+        if defn_id:
+            agent, defn_id = await self._build_role_agent(sender_id, defn_id)
+            if not defn_id:
+                self._current[sender_id] = ""  # 角色已删，路由回默认
+        else:
+            agent = rt.agent
         async with rt.lock:
             await asyncio.to_thread(
                 self.db.save_agent_message,

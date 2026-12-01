@@ -515,3 +515,32 @@ async def test_switch_waits_for_running_main_turn(tmp_path: Path):
     await t
     assert rt.agent.activated == ["7"], "等锁完成后才 activate 同步主 agent"
     assert bridge._current.get(OWNER) == ""
+
+
+@pytest.mark.asyncio
+async def test_switch_to_deleted_role_routes_back_clean(tmp_path: Path):
+    """角色已删回退后 _current 归空（不写回失效 defn_id），下一轮不再查库。"""
+    db, factory = FakeDB(), FakeFactory()
+    rt = _main_rt(tmp_path, db, factory)
+    bridge = _make_main_bridge(tmp_path, db, factory, rt)
+
+    class _VanishedRoleDB(FakeDB):
+        """list 能看到（名字可解析）但按 id 查不到（已删）。"""
+        def __init__(self):
+            super().__init__()
+            self.defn_lookups = 0
+
+        def get_agent_definition(self, defn_id):
+            self.defn_lookups += 1
+            return None
+
+    db = _VanishedRoleDB()
+    db.definitions = [_buffett()]
+    bridge.db = db
+    await bridge._handle_message(_msg("/agent 巴菲特"))
+    assert bridge._current.get(OWNER) == "", "回退后不得写回失效 defn_id"
+
+    await bridge._handle_message(_msg("你好"))
+    assert db.defn_lookups == 1, "下一轮不得重复查失效角色"
+    assert db.saved[-1] == (7, "user", "你好", DEFAULT_ASSISTANT_ID)
+    assert bridge.client.sent[-1]["text"] == "主回复"
