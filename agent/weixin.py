@@ -703,22 +703,25 @@ class WeixinBridge:
         """
         rt = self._main_rt
         if rt is not None:
-            old_id = self._current.get(sender_id, self._default_defn_id)
-            if old_id:
-                old_agent = self._agents.get(f"{sender_id}|{old_id}")
-            else:
-                old_agent = rt.agent
-            if old_agent is not None:
-                await old_agent.freeze()
-            if defn_id:
-                cached = self._agents.get(f"{sender_id}|{defn_id}")
-                agent = await self._build_role_agent(sender_id, defn_id)
-                if cached is agent:
-                    await agent.activate(str(rt.session_id))
-            else:
-                # 切回默认必须 activate 同步主 agent（对齐 web 语义）
-                await rt.agent.activate(str(rt.session_id))
-            self._current[sender_id] = defn_id
+            # 锁内切换（对齐 web _switch_agent）：activate 会重置记忆水位，
+            # 若默认/推送轮正在主 agent 上跑，锁外执行会造成 assistant 重复落库
+            async with rt.lock:
+                old_id = self._current.get(sender_id, self._default_defn_id)
+                if old_id:
+                    old_agent = self._agents.get(f"{sender_id}|{old_id}")
+                else:
+                    old_agent = rt.agent
+                if old_agent is not None:
+                    await old_agent.freeze()
+                if defn_id:
+                    cached = self._agents.get(f"{sender_id}|{defn_id}")
+                    agent = await self._build_role_agent(sender_id, defn_id)
+                    if cached is agent:
+                        await agent.activate(str(rt.session_id))
+                else:
+                    # 切回默认必须 activate 同步主 agent（对齐 web 语义）
+                    await rt.agent.activate(str(rt.session_id))
+                self._current[sender_id] = defn_id
             return
 
         old_id = self._current.get(sender_id, self._default_defn_id)

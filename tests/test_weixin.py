@@ -495,3 +495,23 @@ async def test_switch_back_default_reactivates_main_agent(tmp_path: Path):
     await bridge._handle_message(_msg("/agent 默认"))
     assert bridge._current.get(OWNER) == ""
     assert "7" in rt.agent.activated, "切回默认必须 activate 同步主 agent"
+
+
+@pytest.mark.asyncio
+async def test_switch_waits_for_running_main_turn(tmp_path: Path):
+    """/agent 切换（含切回默认的 activate）必须在 rt.lock 内——推送/默认轮在跑时等锁。"""
+    db, factory = FakeDB(), FakeFactory()
+    rt = _main_rt(tmp_path, db, factory)
+    bridge = _make_main_bridge(tmp_path, db, factory, rt)
+    db.definitions = [_buffett()]
+    await bridge._handle_message(_msg("/agent 巴菲特"))
+    assert "7" not in rt.agent.activated  # 切到角色不碰主 agent
+
+    async with rt.lock:  # 模拟推送报告轮/默认轮正在主 agent 上流式跑
+        t = asyncio.create_task(bridge._handle_message(_msg("/agent 默认")))
+        await asyncio.sleep(0.05)
+        assert not t.done(), "锁被占时切换必须等待"
+        assert rt.agent.activated == [], "锁内不得 activate 重置水位"
+    await t
+    assert rt.agent.activated == ["7"], "等锁完成后才 activate 同步主 agent"
+    assert bridge._current.get(OWNER) == ""
