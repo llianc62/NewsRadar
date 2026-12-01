@@ -675,16 +675,6 @@
   cursor: pointer;
 }
 
-.session-main-badge {
-  flex-shrink: 0;
-  padding: 1px 6px;
-  border-radius: 999px;
-  font-size: 11px;
-  font-weight: 600;
-  line-height: 1.5;
-  color: var(--accent, #ff6a3d);
-  background: var(--accent-light, #fff5f0);
-}
 
 .session-menu-btn {
   flex-shrink: 0;

@@ -49,6 +49,7 @@ class FakeDB:
         self.created = []
         self.set_main_calls = []
         self.title_updates = []
+        self.deleted = []
 
     def get_main_session(self):
         return self.main
@@ -64,6 +65,12 @@ class FakeDB:
 
     def update_session_title(self, sid, title):
         self.title_updates.append((sid, title))
+
+    def delete_agent_session(self, sid):
+        self.deleted.append(sid)
+        if self.main and self.main.get("id") == sid:
+            self.main = None
+        return True
 
     def get_first_user_message(self, sid, exclude_prefix=""):
         for s, role, content in self.messages:
@@ -149,6 +156,19 @@ async def test_archive_full_flow():
     assert factory.default_agent.activated == ["9"]
 
 
+@pytest.mark.asyncio
+async def test_archive_deletes_empty_old_session():
+    """旧主会话无任何消息 → 直接删除，不产生"已归档"壳子。"""
+    db = FakeDB(main={"id": 7, "title": "主会话"})
+    factory = FakeFactory()
+    factory.default_session_id = 7
+    factory.default_agent = FakeAgent("old")
+    await archive_default_agent(factory, db, 9)
+    assert db.deleted == [7]
+    assert db.title_updates == [], "空会话不改写 title"
+    assert factory.default_session_id == 9
+
+
 def test_archive_title_skips_report_prefix():
     db = FakeDB(messages=[
         (7, "user", REPORT_PREFIX + "早报 · 11-30 09:00 – 12-01 09:00 · 5 条"),
@@ -166,8 +186,7 @@ def test_archive_title_all_reports_falls_back():
     assert archive_title(db, 7) == first[:30]
 
 
-def test_archive_title_empty_messages():
-    assert archive_title(FakeDB(messages=[]), 7) == "已归档"
+
 
 
 def test_report_prefix_constant():

@@ -298,11 +298,18 @@ async def ensure_default_agent(factory, db) -> int:
 
 
 async def archive_default_agent(factory, db, new_session_id: int) -> None:
-    """旧主会话归档（title 按最早真人消息）→ 新会话升主 → 默认助手重建绑定。"""
+    """旧主会话归档 → 新会话升主 → 默认助手重建绑定。
+
+    旧主会话**无任何消息**（首条 user 消息都取不到）时直接删除——
+    删除就是删除，不产生"已归档"壳子；有消息则 title 改写保留。
+    """
     old_id = factory.default_session_id
     if old_id:
-        await asyncio.to_thread(
-            db.update_session_title, old_id, archive_title(db, old_id))
+        if db.get_first_user_message(old_id) is None:
+            await asyncio.to_thread(db.delete_agent_session, old_id)
+        else:
+            await asyncio.to_thread(
+                db.update_session_title, old_id, archive_title(db, old_id))
     await asyncio.to_thread(db.set_main_session, new_session_id)
     factory.default_session_id = new_session_id
     await rebuild_default_agent(factory)
@@ -310,11 +317,10 @@ async def archive_default_agent(factory, db, new_session_id: int) -> None:
 
 def archive_title(db, session_id: int) -> str:
     """归档 title：最早一条非报告 user 消息截 30 字；全报告退化为首条
-    报告截断；无消息 → ``"已归档"``。代码生成，不调 LLM。"""
+    报告截断。代码生成，不调 LLM。调用方保证会话有消息（空会话在
+    归档流程中直接删除，不走到这里）。"""
     first = db.get_first_user_message(session_id,
                                       exclude_prefix=REPORT_PREFIX)
     if not first:
         first = db.get_first_user_message(session_id)
-    if not first:
-        return "已归档"
     return first[:_ARCHIVE_TITLE_LEN]
