@@ -35,7 +35,9 @@ class NewsRadarDaemon:
     def __init__(self, config_path: str = "config/config.yaml"):
         self.config = load_config(config_path)
         self.db = PostgreSQL(self.config["postgresql"])
-        self._scheduler = TaskScheduler()
+        # times 模式定点时刻按 app.timezone 计（interval 模式不涉及时区）
+        self._scheduler = TaskScheduler(
+            timezone=self.config["app"]["timezone"])
         self._uvicorn_server = None
         self._agent_factory = None
         self._weixin_task = None
