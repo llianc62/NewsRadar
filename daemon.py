@@ -22,9 +22,6 @@ from typing import Any, Callable
 
 _DRAIN_TIMEOUT = 5  # 关闭时等运行中 job 落完 persist 的上界（秒）
 
-# times 模式的时钟时区（与 config app.timezone 对齐；本机即上海时区）
-_SCHEDULER_TIMEZONE = "Asia/Shanghai"
-
 
 def _parse_times(times: list[str]) -> list[time]:
     """解析去重排序后的 HH:MM 列表（乱序/重复输入安全）。"""
@@ -60,11 +57,14 @@ class TaskScheduler:
         await scheduler.shutdown()
     """
 
-    def __init__(self):
+    def __init__(self, timezone: str | None = None):
         # 关闭信号（threading.Event 供线程侧检查；asyncio Event 唤醒
         # timer/worker 的 sleep）。signal_stop() 一并置位。
         self.stop_event = threading.Event()
         self._shutdown_event = asyncio.Event()
+
+        # times 模式的定点时刻时区（None = 本机时区）
+        self._timezone = timezone
 
         # Background executor — we control its lifecycle
         self._executor = ThreadPoolExecutor(max_workers=4)
@@ -96,6 +96,9 @@ class TaskScheduler:
         if (interval_min is None) == (times is None):
             raise ValueError(
                 f"register({name!r}): interval_min 与 times 必须二选一")
+        if times is not None and not times:
+            raise ValueError(
+                f"register({name!r}): times 不能为空（不注册任务请直接不调）")
         self._jobs[name] = {
             "queue": asyncio.Queue(),
             "lock": asyncio.Lock(),
@@ -211,7 +214,10 @@ class TaskScheduler:
             from utils import get_configured_time
 
             while not self._shutdown_event.is_set():
-                now = get_configured_time(_SCHEDULER_TIMEZONE)
+                if self._timezone:
+                    now = get_configured_time(self._timezone)
+                else:
+                    now = datetime.now().astimezone()
                 nxt = next_trigger(now, entry["times"])
                 await self._sleep_or_shutdown((nxt - now).total_seconds())
                 if not self._shutdown_event.is_set() \

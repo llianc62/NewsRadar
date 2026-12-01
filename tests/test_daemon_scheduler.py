@@ -111,6 +111,13 @@ def test_register_rejects_neither_interval_nor_times():
         s.register("x", _noop_job)
 
 
+def test_register_rejects_empty_times():
+    """空 times 会让 timer 任务在 next_trigger 里炸掉，注册期拒绝。"""
+    s = TaskScheduler()
+    with pytest.raises(ValueError, match="times"):
+        s.register("x", _noop_job, times=[])
+
+
 def test_next_trigger_today_later():
     now = datetime(2026, 12, 1, 8, 0)
     assert next_trigger(now, ["09:00", "12:00", "20:00"]) \
