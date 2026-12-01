@@ -671,6 +671,18 @@ class PostgreSQL:
                         END IF;
                     END $$;
                 """)
+                # 主会话标记：同一时刻至多一行 is_main=true（set_main_session 单 UPDATE 归一）
+                cur.execute("""
+                    DO $$
+                    BEGIN
+                        IF NOT EXISTS (
+                            SELECT 1 FROM information_schema.columns
+                            WHERE table_name='agent_sessions' AND column_name='is_main'
+                        ) THEN
+                            ALTER TABLE agent_sessions ADD COLUMN is_main boolean DEFAULT false;
+                        END IF;
+                    END $$;
+                """)
                 # ── 新闻源（已废弃，数据来自 config.yaml） ──────────────
             conn.commit()
             print("[DB] Agent schema initialized")
@@ -728,6 +740,70 @@ class PostgreSQL:
                 deleted = cur.rowcount > 0
             conn.commit()
             return deleted
+        finally:
+            self._pool.putconn(conn)
+
+    # ── 主会话标记 ──────────────────────────────────────────────────
+
+    def get_main_session(self) -> Optional[Dict]:
+        """返回主会话 ``{id, title}``；无主会话返回 None。"""
+        conn = self._pool.getconn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT id, title FROM agent_sessions WHERE is_main LIMIT 1")
+                row = cur.fetchone()
+            return {"id": row[0], "title": row[1]} if row else None
+        finally:
+            self._pool.putconn(conn)
+
+    def set_main_session(self, session_id: int) -> None:
+        """置主会话。单 UPDATE 全表归一：``is_main = (id = %s)``。"""
+        conn = self._pool.getconn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE agent_sessions SET is_main = (id = %s)",
+                    (session_id,),
+                )
+            conn.commit()
+        finally:
+            self._pool.putconn(conn)
+
+    def update_session_title(self, session_id: int, title: str) -> bool:
+        """改写会话标题。返回是否命中存在的行。"""
+        conn = self._pool.getconn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE agent_sessions SET title = %s WHERE id = %s",
+                    (title, session_id),
+                )
+                updated = cur.rowcount > 0
+            conn.commit()
+            return updated
+        finally:
+            self._pool.putconn(conn)
+
+    def get_first_user_message(self, session_id: int,
+                              exclude_prefix: str = "") -> Optional[str]:
+        """最早一条 user 消息 content（ORDER BY id ASC）。
+
+        *exclude_prefix* 非空时排除以该前缀开头的消息（如报告指令）。
+        """
+        sql = ("SELECT content FROM agent_messages"
+               " WHERE session_id = %s AND role = 'user'")
+        params: list = [session_id]
+        if exclude_prefix:
+            sql += " AND content NOT LIKE %s"
+            params.append(exclude_prefix + "%")
+        sql += " ORDER BY id ASC LIMIT 1"
+        conn = self._pool.getconn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(sql, tuple(params))
+                row = cur.fetchone()
+            return row[0] if row else None
         finally:
             self._pool.putconn(conn)
 
@@ -1586,6 +1662,53 @@ class PostgreSQL:
                         ORDER BY {order_clause}
                         LIMIT %s OFFSET %s""",
                     params + [limit, offset],
+                )
+                return cur.fetchall()
+
+    def get_news_in_window(
+        self, start: str, end: str, limit: int = 30,
+        *, source_id_blacklist: Optional[List[str]] = None,
+        include_distilled: bool = True,
+    ) -> List[Dict[str, Any]]:
+        """时间窗口内的新闻（通用读路径，微信定时推送等调用方共用）。
+
+        时间列取 ``COALESCE(crawled_at, created_at)``，窗口为
+        ``[start, end)``；按热度倒序（created_at 决胜）。
+        *source_id_blacklist* 在 LIMIT **之前**过滤（下推 SQL，被过滤
+        源不占名额）；空列表不拼子句。*include_distilled* 时 LEFT JOIN
+        新鲜提炼行（content_hash 水合，stale 行不泄漏），附加
+        ``distill_summary / event_type / key_facts`` 三列；无提炼行的
+        条目照常返回（提炼字段为 NULL）。
+        """
+        conditions = [
+            "COALESCE(crawled_at, created_at) >= %s",
+            "COALESCE(crawled_at, created_at) < %s",
+        ]
+        params: List[Any] = [start, end]
+        if source_id_blacklist:
+            conditions.append("NOT (source_id = ANY(%s))")
+            params.append(list(source_id_blacklist))
+
+        distilled_cols = (", d.summary AS distill_summary"
+                          ", d.event_type, d.key_facts"
+                          ) if include_distilled else ""
+        join = _DISTILLED_FRESH_LEFT if include_distilled else ""
+
+        with self.get_conn() as conn:
+            with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                cur.execute(
+                    f"""SELECT a.id, a.title, a.source_id, a.source_name,
+                               a.source_type, a.tier, a.priority, a.url,
+                               a.mobile_url, a.summary, a.tags, a.heat_score,
+                               a.sentiment_score, a.crawled_from,
+                               a.is_analyzed, a.published_at, a.created_at
+                               {distilled_cols}
+                        FROM news_articles a
+                        {join}
+                        WHERE {' AND '.join(conditions)}
+                        ORDER BY heat_score DESC NULLS LAST, created_at DESC NULLS LAST
+                        LIMIT %s""",
+                    params + [limit],
                 )
                 return cur.fetchall()
 

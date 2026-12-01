@@ -210,3 +210,86 @@ class TestMergeS3Shards:
         db = Sqlite(data_dir=str(tmp_path / "output"))
         assert db.get_all(self.DATE) == []
         db.cleanup()
+
+
+class TestSpecialGroupsPinning:
+    """run_notifier 按 special 组把 grouped 重排（特别关注置顶邮件）。"""
+
+    def test_run_notifier_orders_special_first(self):
+        mock_db = MagicMock()
+        mock_db.get_all.return_value = [{"title": "茅台涨", "source_id": "x"}]
+
+        word_groups = [
+            {"name": "科技", "display_name": "科技", "words": ["芯片"],
+             "regexes": [], "filter_words": [], "required_words": [],
+             "max_count": 0, "special": False},
+            {"name": "持仓", "display_name": "持仓", "words": ["茅台"],
+             "regexes": [], "filter_words": [], "required_words": [],
+             "max_count": 0, "special": True},
+        ]
+        grouped_in = {"科技": [{"title": "芯片涨"}],
+                      "__unmatched__": [{"title": "其他"}],
+                      "持仓": [{"title": "茅台涨"}]}
+
+        with patch("storage.sqlite.Sqlite", return_value=mock_db), \
+             patch("news.notifier.S3Client") as mock_s3_cls, \
+             patch("news.keywords.load_frequency_words",
+                   return_value=(word_groups, [], [])), \
+             patch("news.keywords.match_and_group", return_value=grouped_in), \
+             patch("news.notifier.build_html_report",
+                   return_value="<html></html>") as mock_build, \
+             patch("news.notifier.save_html_report"), \
+             patch("news.notifier.send_email"), \
+             patch("utils.format_date_today", return_value="2026-06-27"), \
+             patch("utils.format_time_now", return_value="08:30"), \
+             patch("os.path.exists", return_value=True):
+
+            mock_s3 = mock_s3_cls.init_by_config.return_value
+            mock_s3.object_exists.return_value = False
+            mock_s3.list_objects.return_value = []
+
+            run_notifier({"app": {"timezone": "Asia/Shanghai"},
+                          "storage": {"local": {"data_path": "/tmp"},
+                                      "cloud": {}},
+                          "notification": {"email": {}}})
+
+        grouped_arg = mock_build.call_args[0][0]
+        names = list(grouped_arg.keys())
+        assert names[0] == "持仓", f"特别关注应置顶, got {names}"
+        assert "科技" in names and "__unmatched__" in names
+        # 条目不丢
+        assert grouped_arg["持仓"] == [{"title": "茅台涨"}]
+
+    def test_no_special_zone_email_unchanged(self):
+        """无 special 组时不重排——grouped 原序传给模板（现状行为）。"""
+        mock_db = MagicMock()
+        mock_db.get_all.return_value = [{"title": "x"}]
+        grouped_in = {"甲": [1], "__unmatched__": [2], "乙": [3]}
+        word_groups = [{"name": "甲", "display_name": "甲", "words": ["a"],
+                        "regexes": [], "filter_words": [],
+                        "required_words": [], "max_count": 0,
+                        "special": False}]
+
+        with patch("storage.sqlite.Sqlite", return_value=mock_db), \
+             patch("news.notifier.S3Client") as mock_s3_cls, \
+             patch("news.keywords.load_frequency_words",
+                   return_value=(word_groups, [], [])), \
+             patch("news.keywords.match_and_group", return_value=grouped_in), \
+             patch("news.notifier.build_html_report",
+                   return_value="<html></html>") as mock_build, \
+             patch("news.notifier.save_html_report"), \
+             patch("news.notifier.send_email"), \
+             patch("utils.format_date_today", return_value="2026-06-27"), \
+             patch("utils.format_time_now", return_value="08:30"), \
+             patch("os.path.exists", return_value=True):
+
+            mock_s3 = mock_s3_cls.init_by_config.return_value
+            mock_s3.object_exists.return_value = False
+            mock_s3.list_objects.return_value = []
+
+            run_notifier({"app": {"timezone": "Asia/Shanghai"},
+                          "storage": {"local": {"data_path": "/tmp"},
+                                      "cloud": {}},
+                          "notification": {"email": {}}})
+
+        assert list(mock_build.call_args[0][0].keys()) == list(grouped_in.keys())

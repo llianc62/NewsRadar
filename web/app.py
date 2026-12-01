@@ -43,6 +43,9 @@ def create_app(db, s3_config: dict, scheduler=None, crawler=None,
         agent_config: Optional full config dict. When present and contains
                 ``models``, agent routes are registered.
 
+    web 侧主会话（默认助手常驻包活）状态经 ``app.state.agent_factory``
+    的 default_agent / default_session_id / default_lock 属性读取。
+
     Returns:
         Configured FastAPI application.
     """

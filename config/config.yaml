@@ -403,6 +403,16 @@ weixin:
   agent_id: ""                   # 通道默认角色（agent_definitions 的 ID；空 = 默认助手）；微信内发 /agent 名字 可临时切换
   model: "quick"                 # agent.models 中的模型档位
   max_message_chars: 3000
+  # 定时新闻推送 — 工作日定点把增量新闻汇总推给扫码本人（owner）。
+  # 报告由主会话常驻 agent 生成（三段式：特别关注/增量总览/总结看法），
+  # agent 失败回退纯标题列表；需 weixin.enabled 同时为 true；
+  # 手动触发一次走 scheduler.trigger("WeixinNotify")。
+  notifier:
+    enabled: false               # 开关（true 时 times/model 会被校验）
+    times: ["09:00", "12:00", "20:00"]  # 每日触发时刻（HH:MM），空列表 = 不注册任务
+    weekdays_only: true          # false 则每天推（不识别法定节假日）
+    model: "distill"             # 报告轮的 agent.models 档位（model_name）
+    max_items: 30                # 送入报告的条数上限（窗口内按热度降序截断，SQL 内完成）
 
 # 知识库（Phase 3，pgvector 语义检索）- 支撑角色扮演 agent 的专业知识来源。
 # 需先换 docker-compose 镜像为 pgvector/pgvector:pg16，并配 embedding API key。

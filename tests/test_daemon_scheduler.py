@@ -5,11 +5,12 @@
 """
 import asyncio
 import threading
+from datetime import datetime
 from unittest.mock import MagicMock
 
 import pytest
 
-from daemon import TaskScheduler
+from daemon import TaskScheduler, next_trigger
 
 
 async def _noop_job():
@@ -94,6 +95,65 @@ async def test_timer_skips_put_when_lock_held():
         s._shutdown_event.set()  # 让 _timer 只跑一轮就退出
         await s._timer("Crawl", entry)
     assert entry["queue"].empty(), "lock 持有中 timer 不得再 put"
+
+
+# ── times 定点模式 ──────────────────────────────────────────────
+
+def test_register_rejects_both_interval_and_times():
+    s = TaskScheduler()
+    with pytest.raises(ValueError):
+        s.register("x", _noop_job, interval_min=60, times=["09:00"])
+
+
+def test_register_rejects_neither_interval_nor_times():
+    s = TaskScheduler()
+    with pytest.raises(ValueError):
+        s.register("x", _noop_job)
+
+
+def test_register_rejects_empty_times():
+    """空 times 会让 timer 任务在 next_trigger 里炸掉，注册期拒绝。"""
+    s = TaskScheduler()
+    with pytest.raises(ValueError, match="times"):
+        s.register("x", _noop_job, times=[])
+
+
+def test_next_trigger_today_later():
+    now = datetime(2026, 12, 1, 8, 0)
+    assert next_trigger(now, ["09:00", "12:00", "20:00"]) \
+        == datetime(2026, 12, 1, 9, 0)
+
+
+def test_next_trigger_today_all_passed():
+    now = datetime(2026, 12, 1, 21, 0)
+    assert next_trigger(now, ["09:00", "12:00", "20:00"]) \
+        == datetime(2026, 12, 2, 9, 0)
+
+
+def test_next_trigger_sorts_times():
+    """乱序/重复输入与有序去重结果一致。"""
+    now = datetime(2026, 12, 1, 10, 0)
+    assert next_trigger(now, ["20:00", "09:00", "12:00", "12:00"]) \
+        == next_trigger(now, ["09:00", "12:00", "20:00"]) \
+        == datetime(2026, 12, 1, 12, 0)
+
+
+def test_next_trigger_exact_now_moves_on():
+    """恰在触发时刻醒来时应取下一个点，不得同点重复触发。"""
+    now = datetime(2026, 12, 1, 9, 0)
+    assert next_trigger(now, ["09:00", "12:00", "20:00"]) \
+        == datetime(2026, 12, 1, 12, 0)
+
+
+def test_next_trigger_keeps_tzinfo():
+    """传入 tz-aware now 时返回同 tzinfo 的时刻（delta 计算不炸）。"""
+    from utils import get_configured_time
+
+    now = get_configured_time("Asia/Shanghai").replace(hour=8, minute=0,
+                                                       second=0, microsecond=0)
+    nxt = next_trigger(now, ["09:00"])
+    assert nxt.tzinfo == now.tzinfo
+    assert (nxt - now).total_seconds() == 3600
 
 
 # ── shutdown ────────────────────────────────────────────────────

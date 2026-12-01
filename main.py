@@ -22,6 +22,7 @@ from config import load_config
 from storage.postgres import PostgreSQL
 from web.app import create_app
 from news.crawler import Crawler
+from agent.agent import ensure_default_agent
 from agent.factory import AgentFactory, load_base_prompt
 from agent.mcp.supervisor import MCPSupervisor
 from daemon import TaskScheduler
@@ -35,7 +36,9 @@ class NewsRadarDaemon:
     def __init__(self, config_path: str = "config/config.yaml"):
         self.config = load_config(config_path)
         self.db = PostgreSQL(self.config["postgresql"])
-        self._scheduler = TaskScheduler()
+        # times 模式定点时刻按 app.timezone 计（interval 模式不涉及时区）
+        self._scheduler = TaskScheduler(
+            timezone=self.config["app"]["timezone"])
         self._uvicorn_server = None
         self._agent_factory = None
         self._weixin_task = None
@@ -63,6 +66,27 @@ class NewsRadarDaemon:
         crawler = Crawler(self.config, pg_db=self.db,
                           stop_event=self._scheduler.stop_event)
         return await self._scheduler.run_blocking(crawler, crawler.sync_cycle)
+
+    def _register_weixin_notify(self, channel) -> None:
+        """weixin.notifier 启用时注册 WeixinNotify 定点推送任务。
+
+        接线：channel.notify_text（含分片）注入 WeixinNewsNotifier，
+        scheduler 以 times 模式定时；工作日判断在 job 内。
+        手动触发走 ``scheduler.trigger("WeixinNotify")``。
+        """
+        weixin_notifier_cfg = self.config.get("weixin", {}).get("notifier", {})
+        if not (weixin_notifier_cfg.get("enabled")
+                and weixin_notifier_cfg.get("times")):
+            return
+        from news.notifier import WeixinNewsNotifier
+
+        weixin_notifier = WeixinNewsNotifier(self.config, self.db,
+                                             channel.notify_text,
+                                             self._agent_factory)
+        self._scheduler.register("WeixinNotify", weixin_notifier.run,
+                                 times=weixin_notifier_cfg["times"])
+        print(f"[Startup] Weixin notifier scheduled at "
+              f"{', '.join(weixin_notifier_cfg['times'])}")
 
     # ── Agent factory ────────────────────────────────────────────
 
@@ -115,19 +139,26 @@ class NewsRadarDaemon:
         agent_factory = await self._build_agent_factory(mcp_cfg, base_prompt)
         self._agent_factory = agent_factory
 
+        # 默认助手常驻包活：factory.default_agent/default_session_id/
+        # default_lock 三端共享（web/微信/推送都持有 factory，单一事实源）
+        await ensure_default_agent(agent_factory, self.db)
+        print(f"[Startup] Default agent ready "
+              f"(session={agent_factory.default_session_id})")
+
         # Optional personal WeChat channel. It uses the same AgentFactory and
         # PostgreSQL-backed sessions as the web chat.
         weixin_cfg = self.config.get("weixin", {})
         if weixin_cfg.get("enabled"):
-            from agent.weixin import WeixinBridge
+            from agent.weixin import WeixinChannel
 
-            bridge = WeixinBridge(
+            channel = WeixinChannel(
                 weixin_cfg,
                 self.db,
                 agent_factory,
                 self.config["agent"],
             )
-            self._weixin_task = asyncio.create_task(bridge.run(), name="weixin")
+            self._weixin_task = asyncio.create_task(channel.run(), name="weixin")
+            self._register_weixin_notify(channel)
 
         # 4. 创建 Web 应用（注册 Agent 路由）
         s3_config = self.config.get("storage", {}).get("resource", {})

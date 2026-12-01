@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from typing import TYPE_CHECKING
 
@@ -239,3 +240,87 @@ class DefaultAgent:
         finally:
             self._ctx_summary = ctx._summary
             self._ctx_summarized_turns = ctx._summarized_turns
+
+
+# ═════════════════════════════════════════════════════════════════
+# 默认助手常驻包活（主会话）生命周期
+# ═════════════════════════════════════════════════════════════════
+
+# 推送报告指令落库的固定前缀：归档 title 生成时排除带前缀消息，
+# 报告轮与真人消息靠它区分。
+REPORT_PREFIX = "【定时报告】"
+
+_ARCHIVE_TITLE_LEN = 30
+
+
+def create_default_agent(factory) -> "DefaultAgent":
+    """经 AgentFactory 构建默认助手实例（factory.build 是唯一构造入口）。"""
+    from .factory import default_assistant_definition
+
+    return factory.build(default_assistant_definition())
+
+
+async def rebuild_default_agent(factory) -> None:
+    """重建常驻默认助手：freeze 旧实例（容错）→ build → activate(主会话)。
+
+    主会话行变化（归档升主/删除重建）时调用换新实例，
+    不改 :meth:`DefaultAgent.activate` 语义（新实例摘要水位天然归零）。
+    """
+    old = getattr(factory, "default_agent", None)
+    if old is not None:
+        try:
+            await old.freeze()
+        except Exception:
+            pass  # freeze 只是兜底保存,失败不阻断重建
+    agent = create_default_agent(factory)
+    await agent.activate(str(factory.default_session_id))
+    factory.default_agent = agent
+
+
+async def ensure_default_agent(factory, db) -> int:
+    """定位或创建主会话，必要时重建默认助手。返回主会话 id。
+
+    兜底语义统一：任何需要主会话的时刻发现没有就建一个。
+    psycopg2 阻塞调用走 ``to_thread``（连接池紧张时不卡事件循环）。
+    """
+    main = await asyncio.to_thread(db.get_main_session)
+    if main is None:
+        session_id = await asyncio.to_thread(
+            db.create_agent_session, "主会话")
+        await asyncio.to_thread(db.set_main_session, session_id)
+    else:
+        session_id = int(main["id"])
+    changed = session_id != factory.default_session_id
+    factory.default_session_id = session_id
+    if factory.default_agent is None or changed:
+        await rebuild_default_agent(factory)
+    return session_id
+
+
+async def archive_default_agent(factory, db, new_session_id: int) -> None:
+    """旧主会话归档 → 新会话升主 → 默认助手重建绑定。
+
+    旧主会话**无任何消息**（首条 user 消息都取不到）时直接删除——
+    删除就是删除，不产生"已归档"壳子；有消息则 title 改写保留。
+    """
+    old_id = factory.default_session_id
+    if old_id:
+        if db.get_first_user_message(old_id) is None:
+            await asyncio.to_thread(db.delete_agent_session, old_id)
+        else:
+            await asyncio.to_thread(
+                db.update_session_title, old_id, archive_title(db, old_id))
+    await asyncio.to_thread(db.set_main_session, new_session_id)
+    factory.default_session_id = new_session_id
+    await rebuild_default_agent(factory)
+
+
+def archive_title(db, session_id: int) -> str:
+    """归档 title：最早一条非报告 user 消息截 30 字；全报告退化为首条
+    报告截断。代码生成，不调 LLM。调用方保证会话有消息（空会话在
+    归档流程中直接删除，不走到这里）。"""
+    first = db.get_first_user_message(session_id,
+                                      exclude_prefix=REPORT_PREFIX)
+    if not first:
+        first = db.get_first_user_message(session_id)
+    return first[:_ARCHIVE_TITLE_LEN]
