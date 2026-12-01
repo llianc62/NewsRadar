@@ -131,6 +131,11 @@ class AgentFactory:
         # web 层经 app.state.agent_factory.memory_extractor 消费
         self.memory_extractor = MemoryExtractor(
             db, models_config, embedding=self._embedding_client)
+        # 默认助手常驻包活（daemon 启动 ensure_default_agent 后挂载）：
+        # web/微信/推送三端都持有 factory，经这三个属性共享——单一事实源
+        self.default_agent: DefaultAgent | None = None
+        self.default_session_id: int = 0
+        self.default_lock: asyncio.Lock = asyncio.Lock()
 
     def _build_embedding_client(self):
         """按 ``KNOWLEDGE_EMBEDDING_*`` 构造 embedding 客户端；未配置返回 None。"""

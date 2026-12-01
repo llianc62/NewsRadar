@@ -1,15 +1,15 @@
-"""agent/main_session.py 单元测试 — 主会话运行时（fake db / fake factory）。"""
+"""agent/agent.py 默认助手常驻包活生命周期单元测试（fake db / fake factory）。"""
 import asyncio
 
 import pytest
 
-from agent.main_session import (
+from agent.agent import (
     REPORT_PREFIX,
-    MainSessionRuntime,
-    archive_main,
+    archive_default_agent,
     archive_title,
-    ensure_main,
-    rebuild_agent,
+    create_default_agent,
+    ensure_default_agent,
+    rebuild_default_agent,
 )
 
 
@@ -32,6 +32,9 @@ class FakeAgent:
 class FakeFactory:
     def __init__(self):
         self.built = []
+        self.default_agent = None
+        self.default_session_id = 0
+        self.default_lock = asyncio.Lock()
 
     def build(self, defn):
         agent = FakeAgent(f"agent-{len(self.built)}")
@@ -72,79 +75,78 @@ class FakeDB:
         return None
 
 
-def _rt(db, factory=None):
-    return MainSessionRuntime(db=db, agent_factory=factory or FakeFactory())
+# ── create_default_agent ────────────────────────────────────────
+
+def test_create_default_agent_uses_factory():
+    factory = FakeFactory()
+    agent = create_default_agent(factory)
+    assert factory.built[0][1] is agent
+    assert factory.built[0][0]  # 默认助手 defn id（固定 uuid5）
 
 
-# ── ensure_main ─────────────────────────────────────────────────
+# ── ensure_default_agent ────────────────────────────────────────
 
 @pytest.mark.asyncio
-async def test_ensure_main_creates_when_missing():
-    db = FakeDB(main=None)
-    rt = _rt(db)
-    sid = await ensure_main(rt)
+async def test_ensure_creates_when_missing():
+    db, factory = FakeDB(main=None), FakeFactory()
+    sid = await ensure_default_agent(factory, db)
     assert db.created == [(sid, "主会话")]
     assert db.set_main_calls == [sid]
-    assert rt.session_id == sid
-    assert rt.agent is not None
-    assert rt.agent.activated == [str(sid)]
+    assert factory.default_session_id == sid
+    assert factory.default_agent is not None
+    assert factory.default_agent.activated == [str(sid)]
 
 
 @pytest.mark.asyncio
-async def test_ensure_main_reuses_existing():
-    db = FakeDB(main={"id": 7, "title": "主会话"})
-    rt = _rt(db)
-    sid = await ensure_main(rt)
+async def test_ensure_reuses_existing():
+    db, factory = FakeDB(main={"id": 7, "title": "主会话"}), FakeFactory()
+    sid = await ensure_default_agent(factory, db)
     assert sid == 7
     assert db.created == [] and db.set_main_calls == []
-    assert rt.session_id == 7
-    assert rt.agent.activated == ["7"]
+    assert factory.default_session_id == 7
+    assert factory.default_agent.activated == ["7"]
 
 
 @pytest.mark.asyncio
-async def test_ensure_main_skips_rebuild_when_unchanged():
-    """agent 已挂且 session 未变 → 不重建（常驻语义）。"""
-    db = FakeDB(main={"id": 7, "title": "主会话"})
-    rt = _rt(db)
+async def test_ensure_skips_rebuild_when_unchanged():
+    """常驻实例已挂且 session 未变 → 不重建（包活语义）。"""
+    db, factory = FakeDB(main={"id": 7, "title": "主会话"}), FakeFactory()
     old = FakeAgent("old")
-    rt.session_id, rt.agent = 7, old
-    await ensure_main(rt)
-    assert rt.agent is old
+    factory.default_session_id, factory.default_agent = 7, old
+    await ensure_default_agent(factory, db)
+    assert factory.default_agent is old
     assert old.frozen == 0
 
 
-# ── rebuild_agent ───────────────────────────────────────────────
+# ── rebuild_default_agent ───────────────────────────────────────
 
 @pytest.mark.asyncio
-async def test_rebuild_agent_freezes_old_and_activates_new():
-    db = FakeDB()
-    factory = FakeFactory()
-    rt = _rt(db, factory)
+async def test_rebuild_freezes_old_and_activates_new():
+    db, factory = FakeDB(), FakeFactory()
     old = FakeAgent("old")
     old.freeze_error = RuntimeError("freeze 失败降级")
-    rt.session_id, rt.agent = 7, old
-    await rebuild_agent(rt)
+    factory.default_session_id, factory.default_agent = 7, old
+    await rebuild_default_agent(factory)
     assert old.frozen == 0  # freeze 抛错被吞，不阻断重建
-    assert rt.agent is not old
-    assert rt.agent.activated == ["7"]
-    assert factory.built[0][0]  # 默认助手 defn id
+    assert factory.default_agent is not old
+    assert factory.default_agent.activated == ["7"]
 
 
-# ── archive_main / archive_title ────────────────────────────────
+# ── archive_default_agent / archive_title ──────────────────────
 
 @pytest.mark.asyncio
-async def test_archive_main_full_flow():
+async def test_archive_full_flow():
     db = FakeDB(main={"id": 7, "title": "主会话"},
                 messages=[(7, "user", "聊聊最近的AI新闻")])
-    rt = _rt(db)
-    rt.session_id = 7
-    old_agent = rt.agent = FakeAgent("old")
-    await archive_main(rt, 9)
+    factory = FakeFactory()
+    factory.default_session_id = 7
+    factory.default_agent = FakeAgent("old")
+    await archive_default_agent(factory, db, 9)
     assert db.title_updates == [(7, "聊聊最近的AI新闻")]
     assert db.set_main_calls == [9]
-    assert rt.session_id == 9
-    assert rt.agent is not old_agent
-    assert rt.agent.activated == ["9"]
+    assert factory.default_session_id == 9
+    assert factory.default_agent is factory.built[0][1], "必须重建绑定新实例"
+    assert factory.default_agent.activated == ["9"]
 
 
 def test_archive_title_skips_report_prefix():
@@ -165,8 +167,7 @@ def test_archive_title_all_reports_falls_back():
 
 
 def test_archive_title_empty_messages():
-    db = FakeDB(messages=[])
-    assert archive_title(db, 7) == "已归档"
+    assert archive_title(FakeDB(messages=[]), 7) == "已归档"
 
 
 def test_report_prefix_constant():

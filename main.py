@@ -22,8 +22,8 @@ from config import load_config
 from storage.postgres import PostgreSQL
 from web.app import create_app
 from news.crawler import Crawler
+from agent.agent import ensure_default_agent
 from agent.factory import AgentFactory, load_base_prompt
-from agent.main_session import MainSessionRuntime, ensure_main
 from agent.mcp.supervisor import MCPSupervisor
 from daemon import TaskScheduler
 
@@ -41,7 +41,6 @@ class NewsRadarDaemon:
             timezone=self.config["app"]["timezone"])
         self._uvicorn_server = None
         self._agent_factory = None
-        self._main_rt = None
         self._weixin_task = None
         self._supervisor = MCPSupervisor(self.config.get("mcp_server", {}))
 
@@ -83,7 +82,7 @@ class NewsRadarDaemon:
 
         weixin_notifier = WeixinNewsNotifier(self.config, self.db,
                                              bridge.notify_text,
-                                             self._main_rt)
+                                             self._agent_factory)
         self._scheduler.register("WeixinNotify", weixin_notifier.run,
                                  times=weixin_notifier_cfg["times"])
         print(f"[Startup] Weixin notifier scheduled at "
@@ -140,11 +139,11 @@ class NewsRadarDaemon:
         agent_factory = await self._build_agent_factory(mcp_cfg, base_prompt)
         self._agent_factory = agent_factory
 
-        # 主会话运行时：常驻主 agent + 跨端轮次锁，注入 web/微信/推送三端
-        self._main_rt = MainSessionRuntime(db=self.db,
-                                           agent_factory=agent_factory)
-        await ensure_main(self._main_rt)
-        print(f"[Startup] Main session ready (id={self._main_rt.session_id})")
+        # 默认助手常驻包活：factory.default_agent/default_session_id/
+        # default_lock 三端共享（web/微信/推送都持有 factory，单一事实源）
+        await ensure_default_agent(agent_factory, self.db)
+        print(f"[Startup] Default agent ready "
+              f"(session={agent_factory.default_session_id})")
 
         # Optional personal WeChat channel. It uses the same AgentFactory and
         # PostgreSQL-backed sessions as the web chat.
@@ -157,7 +156,6 @@ class NewsRadarDaemon:
                 self.db,
                 agent_factory,
                 self.config["agent"],
-                main_rt=self._main_rt,
             )
             self._weixin_task = asyncio.create_task(bridge.run(), name="weixin")
             self._register_weixin_notify(bridge)
@@ -172,8 +170,7 @@ class NewsRadarDaemon:
                          agent_config=self.config,
                          tool_registry=agent_factory.registry,
                          agent_factory=agent_factory,
-                         base_prompt=base_prompt,
-                         main_rt=self._main_rt)
+                         base_prompt=base_prompt)
         web_task = asyncio.create_task(self._serve_web(app), name="web")
 
         # 5. 注册周期任务 + 起 worker/timer
