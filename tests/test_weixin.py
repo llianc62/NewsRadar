@@ -402,3 +402,96 @@ async def test_notify_text_no_client_raises(tmp_path: Path):
     bridge.client = None
     with pytest.raises(IlinkError, match="未就绪"):
         await bridge.notify_text("hi")
+
+
+# ── 主会话接入（main_rt 注入） ─────────────────────────────────
+
+class FakeMainAgent:
+    """常驻主 agent 替身：记录 chat_stream 调用与 activate。"""
+
+    def __init__(self):
+        self.activated = []
+        self.frozen = 0
+        self.chat_calls = []
+        self.running_mode = "normal"
+        self.executor = type("E", (), {"_approval_callback": None})()
+
+    async def activate(self, session_id):
+        self.activated.append(session_id)
+
+    async def freeze(self):
+        self.frozen += 1
+
+    async def chat_stream(self, text, *, session_id, model_name):
+        self.chat_calls.append((text, session_id, model_name))
+        for token in "主回复":
+            yield token
+
+
+def _main_rt(tmp_path, db, factory, agent=None):
+    from agent.main_session import MainSessionRuntime
+
+    rt = MainSessionRuntime(db=db, agent_factory=factory)
+    rt.session_id = 7
+    rt.agent = agent or FakeMainAgent()
+    return rt
+
+
+def _make_main_bridge(tmp_path, db, factory, rt):
+    bridge = _make_bridge(tmp_path, db, factory)
+    bridge._main_rt = rt
+    return bridge
+
+
+@pytest.mark.asyncio
+async def test_default_turn_uses_main_session(tmp_path: Path):
+    db, factory = FakeDB(), FakeFactory()
+    rt = _main_rt(tmp_path, db, factory)
+    bridge = _make_main_bridge(tmp_path, db, factory, rt)
+    await bridge._handle_message(_msg("今天有什么热点"))
+    # user 落主会话 + 主 agent 执行（session = rt.session_id）
+    assert db.saved == [(7, "user", "今天有什么热点", DEFAULT_ASSISTANT_ID)]
+    assert rt.agent.chat_calls == [("今天有什么热点", "7", "quick")]
+    assert bridge.client.sent[0]["recipient"] == OWNER
+
+
+@pytest.mark.asyncio
+async def test_default_turn_waits_for_main_lock(tmp_path: Path):
+    db, factory = FakeDB(), FakeFactory()
+    rt = _main_rt(tmp_path, db, factory)
+    bridge = _make_main_bridge(tmp_path, db, factory, rt)
+    async with rt.lock:
+        t = asyncio.create_task(
+            bridge._handle_message(_msg("排队消息")))
+        await asyncio.sleep(0.05)
+        assert db.saved == [], "锁被占时微信轮必须排队"
+    await t
+    assert db.saved == [(7, "user", "排队消息", DEFAULT_ASSISTANT_ID)]
+
+
+@pytest.mark.asyncio
+async def test_role_turn_same_session(tmp_path: Path):
+    """/agent 切角色后仍写主会话（角色轮用 per-role 缓存）。"""
+    db, factory = FakeDB(), FakeFactory()
+    rt = _main_rt(tmp_path, db, factory)
+    bridge = _make_main_bridge(tmp_path, db, factory, rt)
+    db.definitions = [_buffett()]
+    await bridge._handle_message(_msg("/agent 巴菲特"))
+    await bridge._handle_message(_msg("你好"))
+    assert db.saved[-1] == (7, "user", "你好", _buffett().id)
+    role = factory.agents.get(_buffett().id)
+    assert role is not None
+    assert role.activated == ["7"]
+
+
+@pytest.mark.asyncio
+async def test_switch_back_default_reactivates_main_agent(tmp_path: Path):
+    db, factory = FakeDB(), FakeFactory()
+    rt = _main_rt(tmp_path, db, factory)
+    bridge = _make_main_bridge(tmp_path, db, factory, rt)
+    db.definitions = [_buffett()]
+    await bridge._handle_message(_msg("/agent 巴菲特"))
+    assert bridge._current.get(OWNER) == _buffett().id
+    await bridge._handle_message(_msg("/agent 默认"))
+    assert bridge._current.get(OWNER) == ""
+    assert "7" in rt.agent.activated, "切回默认必须 activate 同步主 agent"
