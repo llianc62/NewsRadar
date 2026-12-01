@@ -417,3 +417,64 @@ class TestGetAgentSessionsByAgent:
         pg_agent.get_agent_sessions_by_agent("agent-001", limit=10, offset=5)
         sql, params = capture_sql(mock_cursor)
         assert params == ("agent-001", 10, 5)
+
+# ── 主会话标记（agent_sessions.is_main） ──────────────────────────
+
+class TestMainSession:
+    """主会话查询/置位/改题/首条 user 消息 — SQL 形状断言。"""
+
+    def test_get_main_session_sql(self, pg_agent):
+        pg_agent._pool.getconn.return_value.cursor.return_value.__enter__.return_value.fetchone.return_value = [7, "主会话"]
+        result = pg_agent.get_main_session()
+        assert result == {"id": 7, "title": "主会话"}
+        cur = pg_agent._pool.getconn.return_value.cursor.return_value.__enter__.return_value
+        sql, params = capture_sql(cur)
+        assert "WHERE is_main" in sql
+        assert "LIMIT 1" in sql
+        assert params == ()
+
+    def test_get_main_session_none(self, pg_agent):
+        assert pg_agent.get_main_session() is None
+
+    def test_set_main_session_single_update(self, pg_agent):
+        pg_agent.set_main_session(9)
+        cur = pg_agent._pool.getconn.return_value.cursor.return_value.__enter__.return_value
+        sql, params = capture_sql(cur)
+        assert sql.count("UPDATE") == 1
+        assert "SET is_main = (id = %s)" in sql
+        assert params == (9,)
+
+    def test_update_session_title(self, pg_agent):
+        cur = pg_agent._pool.getconn.return_value.cursor.return_value.__enter__.return_value
+        cur.rowcount = 1
+        assert pg_agent.update_session_title(7, "新标题") is True
+        sql, params = capture_sql(cur)
+        assert "UPDATE agent_sessions" in sql
+        assert "SET title = %s" in sql
+        assert params == ("新标题", 7)
+
+    def test_update_session_title_missing(self, pg_agent):
+        cur = pg_agent._pool.getconn.return_value.cursor.return_value.__enter__.return_value
+        cur.rowcount = 0
+        assert pg_agent.update_session_title(404, "x") is False
+
+    def test_first_user_message_asc(self, pg_agent):
+        cur = pg_agent._pool.getconn.return_value.cursor.return_value.__enter__.return_value
+        cur.fetchone.return_value = ["最早的消息"]
+        assert pg_agent.get_first_user_message(7) == "最早的消息"
+        sql, params = capture_sql(cur)
+        assert "role = 'user'" in sql
+        assert "ORDER BY id ASC" in sql
+        assert "NOT LIKE" not in sql
+        assert params == (7,)
+
+    def test_first_user_message_excludes_prefix(self, pg_agent):
+        cur = pg_agent._pool.getconn.return_value.cursor.return_value.__enter__.return_value
+        cur.fetchone.return_value = ["真人消息"]
+        assert pg_agent.get_first_user_message(7, exclude_prefix="【定时报告】") == "真人消息"
+        sql, params = capture_sql(cur)
+        assert "content NOT LIKE %s" in sql
+        assert params == (7, "【定时报告】%")
+
+    def test_first_user_message_none(self, pg_agent):
+        assert pg_agent.get_first_user_message(7) is None
