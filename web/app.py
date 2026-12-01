@@ -30,7 +30,7 @@ STATIC_DIR = WEB_DIR / "static"
 def create_app(db, s3_config: dict, scheduler=None, crawler=None,
                agent_config=None,
                tool_registry=None, agent_factory=None,
-               base_prompt: str = "", main_rt=None):
+               base_prompt: str = ""):
     """Create and configure the FastAPI application.
 
     Args:
@@ -42,8 +42,9 @@ def create_app(db, s3_config: dict, scheduler=None, crawler=None,
                 refetch API.
         agent_config: Optional full config dict. When present and contains
                 ``models``, agent routes are registered.
-        main_rt: Optional :class:`agent.main_session.MainSessionRuntime` —
-                主会话运行时（web 默认角色/锁/归档走它）。
+
+    web 侧主会话（默认助手常驻包活）状态经 ``app.state.agent_factory``
+    的 default_agent / default_session_id / default_lock 属性读取。
 
     Returns:
         Configured FastAPI application.
@@ -109,8 +110,6 @@ def create_app(db, s3_config: dict, scheduler=None, crawler=None,
         app.state.agent_factory = agent_factory
     if base_prompt:
         app.state.base_prompt = base_prompt
-    if main_rt is not None:
-        app.state.main_rt = main_rt
 
     # ── Register agent routes (always) ──
     from web.agent import router as agent_router

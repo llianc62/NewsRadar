@@ -9,7 +9,7 @@ from datetime import datetime
 import pytest
 
 import news.notifier as notifier_mod
-from agent.main_session import REPORT_PREFIX, MainSessionRuntime
+from agent.agent import REPORT_PREFIX
 from news.notifier import WeixinNewsNotifier, notify_window
 
 # 2026-11-30 周一；11-27 周五；11-28 周六；11-29 周日
@@ -124,15 +124,14 @@ class FakeMainAgent:
 
 
 class FakeFactory:
+    def __init__(self, agent):
+        self.default_agent = agent
+        self.default_session_id = 7
+        self.default_lock = __import__("asyncio").Lock()
+        self.memory_extractor = None
+
     def build(self, defn):
         return FakeMainAgent()
-
-
-def _rt(db, agent):
-    rt = MainSessionRuntime(db=db, agent_factory=FakeFactory())
-    rt.session_id = 7
-    rt.agent = agent
-    return rt
 
 
 def _config(times=None, weekdays_only=True, black_list=(), max_items=30,
@@ -172,8 +171,8 @@ def _freeze_now(monkeypatch, dt):
 
 
 def _notifier(db, send, config=None, agent=None):
-    rt = _rt(db, agent or FakeMainAgent(reply="报告正文"))
-    return WeixinNewsNotifier(config or _config(), db, send, rt), rt
+    factory = FakeFactory(agent or FakeMainAgent(reply="报告正文"))
+    return WeixinNewsNotifier(config or _config(), db, send, factory), factory
 
 
 @pytest.mark.asyncio
@@ -239,8 +238,8 @@ async def test_push_and_chat_serialize(monkeypatch):
     """web/推送并发：推送轮持锁排队，串行进主会话。"""
     _freeze_now(monkeypatch, MONDAY.replace(hour=12))
     db, send = FakeDB([_item()]), FakeSend()
-    notifier, rt = _notifier(db, send)
-    async with rt.lock:
+    notifier, factory = _notifier(db, send)
+    async with factory.default_lock:
         t = asyncio.create_task(notifier.run())
         await asyncio.sleep(0.05)
         assert db.saved == [], "锁被占时推送轮必须排队"

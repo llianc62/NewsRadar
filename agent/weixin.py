@@ -468,14 +468,11 @@ def _split_message(text: str, max_chars: int) -> list[str]:
 class WeixinBridge:
     """Poll iLink and dispatch allowlisted text messages to NewsRadar's Agent."""
 
-    def __init__(self, config: dict, db, agent_factory, agent_config: dict,
-                 main_rt=None):
+    def __init__(self, config: dict, db, agent_factory, agent_config: dict):
         self.config = config
         self.db = db
         self.agent_factory = agent_factory
         self.agent_config = agent_config
-        # 主会话运行时（daemon 注入）；None = 旧 per-sender 会话路径（过渡容错）
-        self._main_rt = main_rt
         self.account_file = account_path(config["account_file"])
         self.account: dict[str, Any] | None = None
         self.client: IlinkClient | None = None
@@ -701,16 +698,16 @@ class WeixinBridge:
         (同 web _switch_agent 语义);同 session 不换会话。
         主会话模式:切回默认 = activate 常驻主 agent。
         """
-        rt = self._main_rt
-        if rt is not None:
+        default_agent = getattr(self.agent_factory, "default_agent", None)
+        if default_agent is not None:
             # 锁内切换（对齐 web _switch_agent）：activate 会重置记忆水位，
-            # 若默认/推送轮正在主 agent 上跑，锁外执行会造成 assistant 重复落库
-            async with rt.lock:
+            # 若默认/推送轮正在常驻助手跑，锁外执行会造成 assistant 重复落库
+            async with self.agent_factory.default_lock:
                 old_id = self._current.get(sender_id, self._default_defn_id)
                 if old_id:
                     old_agent = self._agents.get(f"{sender_id}|{old_id}")
                 else:
-                    old_agent = rt.agent
+                    old_agent = default_agent
                 if old_agent is not None:
                     await old_agent.freeze()
                 if defn_id:
@@ -718,10 +715,12 @@ class WeixinBridge:
                     agent, defn_id = await self._build_role_agent(
                         sender_id, defn_id)
                     if cached is agent:
-                        await agent.activate(str(rt.session_id))
+                        await agent.activate(
+                            str(self.agent_factory.default_session_id))
                 else:
-                    # 切回默认必须 activate 同步主 agent（对齐 web 语义）
-                    await rt.agent.activate(str(rt.session_id))
+                    # 切回默认必须 activate 同步常驻助手（对齐 web 语义）
+                    await default_agent.activate(
+                        str(self.agent_factory.default_session_id))
                 self._current[sender_id] = defn_id
             return
 
@@ -738,11 +737,10 @@ class WeixinBridge:
     async def _build_role_agent(self, sender_id: str, defn_id: str):
         """主会话模式:per-(sender, defn) 角色缓存 → ``(agent, defn_id)``。
 
-        角色已删时回退主 agent 且 defn_id 归空——回退判定只在这里做，
+        角色已删时回退常驻默认助手且 defn_id 归空——回退判定只在这里做，
         调用方按返回值落 ``_current``，避免把失效 defn_id 写回路由表
         （否则后续每轮重复查库、重复告警）。
         """
-        rt = self._main_rt
         key = f"{sender_id}|{defn_id}"
         agent = self._agents.get(key)
         if agent is not None:
@@ -750,9 +748,9 @@ class WeixinBridge:
         defn = await asyncio.to_thread(self.db.get_agent_definition, defn_id)
         if defn is None:
             logger.warning("微信角色 %s 已不存在，回退默认助手", defn_id)
-            return rt.agent, ""
+            return self.agent_factory.default_agent, ""
         agent = self.agent_factory.build(defn)
-        await agent.activate(str(rt.session_id))
+        await agent.activate(str(self.agent_factory.default_session_id))
         self._agents[key] = agent
         return agent, defn_id
 
@@ -770,15 +768,14 @@ class WeixinBridge:
     async def _main_turn(self, sender_id: str, defn_id: str,
                           text: str, context_token: str) -> None:
         """主会话模式对话轮:锁内落库+收流,锁外分片发送(网络不占锁)。"""
-        rt = self._main_rt
-        session_id = rt.session_id
+        session_id = self.agent_factory.default_session_id
         if defn_id:
             agent, defn_id = await self._build_role_agent(sender_id, defn_id)
             if not defn_id:
                 self._current[sender_id] = ""  # 角色已删，路由回默认
         else:
-            agent = rt.agent
-        async with rt.lock:
+            agent = self.agent_factory.default_agent
+        async with self.agent_factory.default_lock:
             await asyncio.to_thread(
                 self.db.save_agent_message,
                 session_id,
@@ -859,7 +856,7 @@ class WeixinBridge:
             return
 
         defn_id = self._current.get(sender_id, self._default_defn_id)
-        if self._main_rt is not None:
+        if getattr(self.agent_factory, "default_agent", None) is not None:
             # 主会话模式:默认/角色轮都写主会话,持跨端锁
             await self._main_turn(sender_id, defn_id, text, context_token)
             return

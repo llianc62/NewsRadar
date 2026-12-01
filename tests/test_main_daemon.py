@@ -186,13 +186,11 @@ def _append_order(order, label):
 def _push_daemon(weixin_cfg):
     from daemon import TaskScheduler
     from main import NewsRadarDaemon
-    from agent.main_session import MainSessionRuntime
 
     daemon = object.__new__(NewsRadarDaemon)
     daemon.db = MagicMock()
     daemon._scheduler = TaskScheduler()
-    daemon._main_rt = MainSessionRuntime(db=daemon.db,
-                                         agent_factory=MagicMock())
+    daemon._agent_factory = MagicMock()
     daemon.config = {
         "app": {"timezone": "Asia/Shanghai"},
         "notification": {"black_list": []},

@@ -547,7 +547,7 @@ def _build_report_prompt(items: List[dict], special_lines: List[str],
                           start: datetime, end: datetime,
                           max_chars: int) -> str:
     """报告指令：REPORT_PREFIX + 报告头 + 三段式要求 + 原料清单。"""
-    from agent.main_session import REPORT_PREFIX
+    from agent.agent import REPORT_PREFIX
 
     header = _report_header(start, end, len(items))
     sections: List[str] = []
@@ -581,20 +581,21 @@ class WeixinNewsNotifier:
         config: 完整 daemon config（weixin.notifier / app.timezone /
             notification.{black_list,frequency_words} / weixin.max_message_chars）。
         db: PostgreSQL 实例（daemon 已持有）。
-        send: ``async (text: str) -> None``，bridge.notify_text（分片在内）。
-        main_rt: 主会话运行时（报告轮 = 主会话里的一轮 agent 对话）。
+        send: ``async (text: str) -> None``，微信通道 notify_text（分片在内）。
+        agent_factory: 经其 default_agent/default_session_id/default_lock
+            定位常驻默认助手与主会话（报告轮 = 主会话里的一轮 agent 对话）。
     """
 
     def __init__(self, config: dict, db,
-                 send: Callable[[str], Awaitable[None]], main_rt):
+                 send: Callable[[str], Awaitable[None]], agent_factory):
         self._config = config
         self._db = db
         self._send = send
-        self._rt = main_rt
+        self._factory = agent_factory
 
     async def run(self) -> dict:
+        from agent.agent import ensure_default_agent
         from agent.factory import DEFAULT_ASSISTANT_ID
-        from agent.main_session import ensure_main
         from agent.weixin import _plain_text
 
         notifier = self._config["weixin"]["notifier"]
@@ -626,25 +627,25 @@ class WeixinNewsNotifier:
         prompt = _build_report_prompt(
             items, _special_word_lines(freq_path), start, end, max_chars)
 
-        rt = self._rt
-        async with rt.lock:
-            await ensure_main(rt)  # 兜底：发现无主会话即建
+        factory = self._factory
+        async with factory.default_lock:
+            await ensure_default_agent(factory, self._db)  # 兜底：发现无主会话即建
+            default_agent = factory.default_agent
             await asyncio.to_thread(
-                self._db.save_agent_message, rt.session_id, "user", prompt,
-                agent_id=DEFAULT_ASSISTANT_ID)
+                self._db.save_agent_message, factory.default_session_id,
+                "user", prompt, agent_id=DEFAULT_ASSISTANT_ID)
             # 报告轮与微信对话同语义：无审批 UI，normal 模式拒绝需审批工具
-            rt.agent.running_mode = "normal"
+            default_agent.running_mode = "normal"
             parts: list[str] = []
-            async for token in rt.agent.chat_stream(
-                    prompt, session_id=str(rt.session_id),
+            async for token in default_agent.chat_stream(
+                    prompt, session_id=str(factory.default_session_id),
                     model_name=notifier["model"]):
                 parts.append(token)
             merged = "".join(parts).strip()
 
-        extractor = getattr(getattr(rt, "agent_factory", None),
-                            "memory_extractor", None)
+        extractor = getattr(factory, "memory_extractor", None)
         if extractor is not None:
-            extractor.poke("weixin", rt.session_id)
+            extractor.poke("weixin", factory.default_session_id)
 
         if not merged or merged.startswith(_EXECUTOR_ERROR_PREFIX):
             # executor 吞异常：错误文本不落会话（指令已留），降级列表直发

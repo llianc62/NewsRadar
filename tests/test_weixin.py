@@ -404,7 +404,7 @@ async def test_notify_text_no_client_raises(tmp_path: Path):
         await bridge.notify_text("hi")
 
 
-# ── 主会话接入（main_rt 注入） ─────────────────────────────────
+# ── 主会话接入（factory.default_agent 挂载） ─────────────────────
 
 class FakeMainAgent:
     """常驻主 agent 替身：记录 chat_stream 调用与 activate。"""
@@ -428,39 +428,38 @@ class FakeMainAgent:
             yield token
 
 
-def _main_rt(tmp_path, db, factory, agent=None):
-    from agent.main_session import MainSessionRuntime
+def _wire_default_agent(factory, agent=None):
+    """把常驻默认助手挂到 factory（主会话 id=7）。"""
+    import asyncio as _asyncio
 
-    rt = MainSessionRuntime(db=db, agent_factory=factory)
-    rt.session_id = 7
-    rt.agent = agent or FakeMainAgent()
-    return rt
+    factory.default_agent = agent or FakeMainAgent()
+    factory.default_session_id = 7
+    factory.default_lock = _asyncio.Lock()
+    return factory
 
 
-def _make_main_bridge(tmp_path, db, factory, rt):
-    bridge = _make_bridge(tmp_path, db, factory)
-    bridge._main_rt = rt
-    return bridge
+def _make_default_bridge(tmp_path, db, factory):
+    return _make_bridge(tmp_path, db, factory)
 
 
 @pytest.mark.asyncio
 async def test_default_turn_uses_main_session(tmp_path: Path):
     db, factory = FakeDB(), FakeFactory()
-    rt = _main_rt(tmp_path, db, factory)
-    bridge = _make_main_bridge(tmp_path, db, factory, rt)
+    _wire_default_agent(factory)
+    bridge = _make_default_bridge(tmp_path, db, factory)
     await bridge._handle_message(_msg("今天有什么热点"))
-    # user 落主会话 + 主 agent 执行（session = rt.session_id）
+    # user 落主会话 + 常驻默认助手执行（session = 主会话 id）
     assert db.saved == [(7, "user", "今天有什么热点", DEFAULT_ASSISTANT_ID)]
-    assert rt.agent.chat_calls == [("今天有什么热点", "7", "quick")]
+    assert factory.default_agent.chat_calls == [("今天有什么热点", "7", "quick")]
     assert bridge.client.sent[0]["recipient"] == OWNER
 
 
 @pytest.mark.asyncio
 async def test_default_turn_waits_for_main_lock(tmp_path: Path):
     db, factory = FakeDB(), FakeFactory()
-    rt = _main_rt(tmp_path, db, factory)
-    bridge = _make_main_bridge(tmp_path, db, factory, rt)
-    async with rt.lock:
+    _wire_default_agent(factory)
+    bridge = _make_default_bridge(tmp_path, db, factory)
+    async with factory.default_lock:
         t = asyncio.create_task(
             bridge._handle_message(_msg("排队消息")))
         await asyncio.sleep(0.05)
@@ -473,8 +472,8 @@ async def test_default_turn_waits_for_main_lock(tmp_path: Path):
 async def test_role_turn_same_session(tmp_path: Path):
     """/agent 切角色后仍写主会话（角色轮用 per-role 缓存）。"""
     db, factory = FakeDB(), FakeFactory()
-    rt = _main_rt(tmp_path, db, factory)
-    bridge = _make_main_bridge(tmp_path, db, factory, rt)
+    _wire_default_agent(factory)
+    bridge = _make_default_bridge(tmp_path, db, factory)
     db.definitions = [_buffett()]
     await bridge._handle_message(_msg("/agent 巴菲特"))
     await bridge._handle_message(_msg("你好"))
@@ -487,33 +486,35 @@ async def test_role_turn_same_session(tmp_path: Path):
 @pytest.mark.asyncio
 async def test_switch_back_default_reactivates_main_agent(tmp_path: Path):
     db, factory = FakeDB(), FakeFactory()
-    rt = _main_rt(tmp_path, db, factory)
-    bridge = _make_main_bridge(tmp_path, db, factory, rt)
+    _wire_default_agent(factory)
+    bridge = _make_default_bridge(tmp_path, db, factory)
     db.definitions = [_buffett()]
     await bridge._handle_message(_msg("/agent 巴菲特"))
     assert bridge._current.get(OWNER) == _buffett().id
     await bridge._handle_message(_msg("/agent 默认"))
     assert bridge._current.get(OWNER) == ""
-    assert "7" in rt.agent.activated, "切回默认必须 activate 同步主 agent"
+    assert "7" in factory.default_agent.activated, \
+        "切回默认必须 activate 同步常驻助手"
 
 
 @pytest.mark.asyncio
 async def test_switch_waits_for_running_main_turn(tmp_path: Path):
-    """/agent 切换（含切回默认的 activate）必须在 rt.lock 内——推送/默认轮在跑时等锁。"""
+    """/agent 切换（含切回默认的 activate）必须在跨端锁内——推送/默认轮在跑时等锁。"""
     db, factory = FakeDB(), FakeFactory()
-    rt = _main_rt(tmp_path, db, factory)
-    bridge = _make_main_bridge(tmp_path, db, factory, rt)
+    _wire_default_agent(factory)
+    bridge = _make_default_bridge(tmp_path, db, factory)
     db.definitions = [_buffett()]
     await bridge._handle_message(_msg("/agent 巴菲特"))
-    assert "7" not in rt.agent.activated  # 切到角色不碰主 agent
+    assert "7" not in factory.default_agent.activated  # 切到角色不碰常驻助手
 
-    async with rt.lock:  # 模拟推送报告轮/默认轮正在主 agent 上流式跑
+    async with factory.default_lock:  # 模拟推送/默认轮在常驻助手上流式跑
         t = asyncio.create_task(bridge._handle_message(_msg("/agent 默认")))
         await asyncio.sleep(0.05)
         assert not t.done(), "锁被占时切换必须等待"
-        assert rt.agent.activated == [], "锁内不得 activate 重置水位"
+        assert factory.default_agent.activated == [], "锁内不得 activate 重置水位"
     await t
-    assert rt.agent.activated == ["7"], "等锁完成后才 activate 同步主 agent"
+    assert factory.default_agent.activated == ["7"], \
+        "等锁完成后才 activate 同步常驻助手"
     assert bridge._current.get(OWNER) == ""
 
 
@@ -521,8 +522,8 @@ async def test_switch_waits_for_running_main_turn(tmp_path: Path):
 async def test_switch_to_deleted_role_routes_back_clean(tmp_path: Path):
     """角色已删回退后 _current 归空（不写回失效 defn_id），下一轮不再查库。"""
     db, factory = FakeDB(), FakeFactory()
-    rt = _main_rt(tmp_path, db, factory)
-    bridge = _make_main_bridge(tmp_path, db, factory, rt)
+    _wire_default_agent(factory)
+    bridge = _make_default_bridge(tmp_path, db, factory)
 
     class _VanishedRoleDB(FakeDB):
         """list 能看到（名字可解析）但按 id 查不到（已删）。"""
@@ -550,17 +551,17 @@ async def test_switch_to_deleted_role_routes_back_clean(tmp_path: Path):
 async def test_main_turn_sends_outside_lock(tmp_path: Path):
     """锁内只收流；网络发送（每片 15s 超时）必须在锁外，不阻塞 web/推送轮。"""
     db, factory = FakeDB(), FakeFactory()
-    rt = _main_rt(tmp_path, db, factory)
-    bridge = _make_main_bridge(tmp_path, db, factory, rt)
+    _wire_default_agent(factory)
+    bridge = _make_default_bridge(tmp_path, db, factory)
 
     lock_states: list[bool] = []
     orig_send = bridge.client.send_text
 
     async def spy_send(**kwargs):
-        lock_states.append(rt.lock.locked())
+        lock_states.append(factory.default_lock.locked())
         await orig_send(**kwargs)
 
     bridge.client.send_text = spy_send
     await bridge._handle_message(_msg("你好"))
     assert bridge.client.sent, "应有回复发送"
-    assert not any(lock_states), "send_text 不得在 rt.lock 内执行"
+    assert not any(lock_states), "send_text 不得在跨端锁内执行"
