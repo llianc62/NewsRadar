@@ -468,11 +468,14 @@ def _split_message(text: str, max_chars: int) -> list[str]:
 class WeixinBridge:
     """Poll iLink and dispatch allowlisted text messages to NewsRadar's Agent."""
 
-    def __init__(self, config: dict, db, agent_factory, agent_config: dict):
+    def __init__(self, config: dict, db, agent_factory, agent_config: dict,
+                 main_rt=None):
         self.config = config
         self.db = db
         self.agent_factory = agent_factory
         self.agent_config = agent_config
+        # 主会话运行时（daemon 注入）；None = 旧 per-sender 会话路径（过渡容错）
+        self._main_rt = main_rt
         self.account_file = account_path(config["account_file"])
         self.account: dict[str, Any] | None = None
         self.client: IlinkClient | None = None
@@ -696,7 +699,28 @@ class WeixinBridge:
 
         切回缓存 agent 时 ctx 缺其他角色期间的轮次,必须 activate
         (同 web _switch_agent 语义);同 session 不换会话。
+        主会话模式:切回默认 = activate 常驻主 agent。
         """
+        rt = self._main_rt
+        if rt is not None:
+            old_id = self._current.get(sender_id, self._default_defn_id)
+            if old_id:
+                old_agent = self._agents.get(f"{sender_id}|{old_id}")
+            else:
+                old_agent = rt.agent
+            if old_agent is not None:
+                await old_agent.freeze()
+            if defn_id:
+                cached = self._agents.get(f"{sender_id}|{defn_id}")
+                agent = await self._build_role_agent(sender_id, defn_id)
+                if cached is agent:
+                    await agent.activate(str(rt.session_id))
+            else:
+                # 切回默认必须 activate 同步主 agent（对齐 web 语义）
+                await rt.agent.activate(str(rt.session_id))
+            self._current[sender_id] = defn_id
+            return
+
         old_id = self._current.get(sender_id, self._default_defn_id)
         old_agent = self._agents.get(f"{sender_id}|{old_id}")
         if old_agent is not None:
@@ -706,6 +730,69 @@ class WeixinBridge:
         if cached is agent:
             await agent.activate(str(session_id))
         self._current[sender_id] = defn_id
+
+    async def _build_role_agent(self, sender_id: str, defn_id: str):
+        """主会话模式:per-(sender, defn) 角色缓存;角色已删回退主 agent。"""
+        rt = self._main_rt
+        key = f"{sender_id}|{defn_id}"
+        agent = self._agents.get(key)
+        if agent is not None:
+            return agent
+        defn = await asyncio.to_thread(self.db.get_agent_definition, defn_id)
+        if defn is None:
+            logger.warning("微信角色 %s 已不存在，回退默认助手", defn_id)
+            self._current[sender_id] = ""
+            return rt.agent
+        agent = self.agent_factory.build(defn)
+        await agent.activate(str(rt.session_id))
+        self._agents[key] = agent
+        return agent
+
+    def _resolve_model_name(self) -> str:
+        model_name = str(self.config.get("model") or "quick")
+        configured_models = self.agent_config.get("models", {})
+        if model_name not in configured_models:
+            model_name = (
+                "quick"
+                if "quick" in configured_models
+                else next(iter(configured_models))
+            )
+        return model_name
+
+    async def _main_turn(self, sender_id: str, defn_id: str,
+                          text: str, context_token: str) -> None:
+        """主会话模式对话轮:锁内 user 落库 → 主/角色 agent 回复 → 分片发送。"""
+        rt = self._main_rt
+        session_id = rt.session_id
+        agent = await self._build_role_agent(sender_id, defn_id) \
+            if defn_id else rt.agent
+        async with rt.lock:
+            await asyncio.to_thread(
+                self.db.save_agent_message,
+                session_id,
+                "user",
+                text,
+                agent_id=defn_id or DEFAULT_ASSISTANT_ID,
+            )
+            # Tool calls requiring human approval are rejected by the existing
+            # normal-mode policy because no approval UI exists in this channel.
+            agent.running_mode = "normal"
+            parts: list[str] = []
+            async for token in agent.chat_stream(
+                text,
+                session_id=str(session_id),
+                model_name=self._resolve_model_name(),
+            ):
+                parts.append(token)
+            reply = _plain_text("".join(parts)) or "我暂时没有生成可发送的回复。"
+            max_chars = max(200, int(self.config.get("max_message_chars", 3000)))
+            for chunk in _split_message(reply, max_chars):
+                await self.client.send_text(
+                    recipient=sender_id, text=chunk, context_token=context_token,
+                )
+        extractor = getattr(self.agent_factory, "memory_extractor", None)
+        if extractor is not None:
+            extractor.poke("weixin", session_id)
 
     async def _handle_agent_command(self, sender_id: str, arg: str) -> str:
         """``/agent`` 命令路由(代码判定,不进 LLM)。"""
@@ -759,6 +846,11 @@ class WeixinBridge:
             return
 
         defn_id = self._current.get(sender_id, self._default_defn_id)
+        if self._main_rt is not None:
+            # 主会话模式:默认/角色轮都写主会话,持跨端锁
+            await self._main_turn(sender_id, defn_id, text, context_token)
+            return
+
         agent, session_id, defn_id = await self._build_agent(
             sender_id, defn_id, title_hint=text
         )

@@ -156,6 +156,7 @@ class NewsRadarDaemon:
                 self.db,
                 agent_factory,
                 self.config["agent"],
+                main_rt=self._main_rt,
             )
             self._weixin_task = asyncio.create_task(bridge.run(), name="weixin")
             self._register_weixin_notify(bridge)
