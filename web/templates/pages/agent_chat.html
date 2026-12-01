@@ -581,6 +581,8 @@
     var html = agentCardHtml('', '默认助手', '通用 NewsRadar 助手', true);
     agentNames = {};
     data.agents.forEach(function(a) {
+      // 跳过 agent/factory.py DEFAULT_ASSISTANT_ID 种子行(上方硬编码卡片已代表它);factory 改该值需同步
+      if (a.id === 'eaf22076-6734-5973-9e3f-e6d21d87e009') return;
       html += agentCardHtml(a.id, a.name, a.description, false);
       agentNames[a.id] = a.name;
     });
