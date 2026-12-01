@@ -529,6 +529,22 @@ class WeixinBridge:
             if self.client is not None:
                 await self.client.close()
 
+    async def push_text(self, text: str) -> None:
+        """主动推送文本给主人（owner_user_id），供定时推送 job 使用。
+
+        通道未就绪（未登录/未轮询）抛 :class:`IlinkError`，由调用方
+        （WeixinPushNotifier.run）捕获记日志；分片沿用私聊回复的
+        ``_split_message`` 语义。
+        """
+        owner = ""
+        if self.account is not None:
+            owner = str(self.account.get("owner_user_id") or "")
+        if self.client is None or not owner:
+            raise IlinkError("微信通道未就绪（未登录或账号缺失）")
+        max_chars = max(200, int(self.config.get("max_message_chars", 3000)))
+        for chunk in _split_message(text, max_chars):
+            await self.client.send_text(recipient=owner, text=chunk)
+
     async def _restore_interrupted_message(self) -> None:
         """Avoid automatically replaying an agent turn interrupted by a crash."""
         assert self.account is not None

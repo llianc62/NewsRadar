@@ -64,6 +64,25 @@ class NewsRadarDaemon:
                           stop_event=self._scheduler.stop_event)
         return await self._scheduler.run_blocking(crawler, crawler.sync_cycle)
 
+    def _register_weixin_push(self, bridge) -> None:
+        """weixin.notifier 启用时注册 WeixinPush 定点推送任务。
+
+        接线：bridge.push_text（含分片）注入 WeixinPushNotifier，
+        scheduler 以 times 模式定时；工作日判断在 job 内。
+        手动触发走 ``scheduler.trigger("WeixinPush")``。
+        """
+        notifier = self.config.get("weixin", {}).get("notifier", {})
+        if not (notifier.get("enabled") and notifier.get("times")):
+            return
+        from news.push import WeixinPushNotifier
+
+        push_notifier = WeixinPushNotifier(self.config, self.db,
+                                           bridge.push_text)
+        self._scheduler.register("WeixinPush", push_notifier.run,
+                                 times=notifier["times"])
+        print(f"[Startup] Weixin push scheduled at "
+              f"{', '.join(notifier['times'])}")
+
     # ── Agent factory ────────────────────────────────────────────
 
     async def _build_agent_factory(self, mcp_cfg: dict, base_prompt: str) -> AgentFactory:
@@ -128,6 +147,7 @@ class NewsRadarDaemon:
                 self.config["agent"],
             )
             self._weixin_task = asyncio.create_task(bridge.run(), name="weixin")
+            self._register_weixin_push(bridge)
 
         # 4. 创建 Web 应用（注册 Agent 路由）
         s3_config = self.config.get("storage", {}).get("resource", {})
