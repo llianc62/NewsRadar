@@ -22,6 +22,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from agent.agent import DefaultAgent
 from agent.data import AgentDefinition, AgentKnowledge
 from agent.factory import DEFAULT_ASSISTANT_ID, default_assistant_definition
+from agent.main_session import archive_main, ensure_main
 from web.config import render_template
 
 router = APIRouter()
@@ -104,6 +105,7 @@ class ChatSession:
     Agent 跟随 session 生命周期：session 不删除则 agent 不清理。
     ``current_agent`` 为当前执行体(切换时换人);``chat_task`` 为本轮任务
     (防重入:同时最多一轮)。``db`` 仅两用:user 落库 + 历史兜底读取。
+    ``pending_destroy``:恢复会话在跑轮被驱逐时的待清标记（轮完成回调清）。
     """
     session_id: int
     db: Any = None
@@ -111,6 +113,7 @@ class ChatSession:
     current_agent: Any = None
     current_key: str = ""
     chat_task: ChatTask | None = None
+    pending_destroy: bool = False
 
     def get_agent(self, key: str, build_fn: Callable[[], Any]) -> Any:
         """命中缓存返回，未命中静默构建并缓存。"""
@@ -182,6 +185,35 @@ def _get_extractor(app_state):
     return getattr(getattr(app_state, "agent_factory", None), "memory_extractor", None)
 
 
+def _main_rt(app_state):
+    """app.state → MainSessionRuntime；未注入（旧测试/降级）返回 None。"""
+    return getattr(app_state, "main_rt", None)
+
+
+def _finish_pending_destroy(sess: ChatSession, ct: ChatTask) -> None:
+    """轮完成钩子：驱逐时在跑的恢复会话在此清运行时（不取消轮）。"""
+    if sess.pending_destroy and sess.chat_task is ct:
+        sess.pending_destroy = False
+        _sessions.pop(sess.session_id, None)
+        sess.destroy()
+
+
+def _evict_other_resumed(app_state, keep_session_id: int) -> None:
+    """新消息进归档会话时按 LRU=1 驱逐其它非主恢复会话的运行时。
+
+    空闲立即销毁；在跑轮不取消（同"WS 断开不取消任务"语义），
+    标记 pending_destroy 由轮完成钩子清理。主会话常驻不驱逐。
+    """
+    rt = _main_rt(app_state)
+    for sid, s in list(_sessions.items()):
+        if sid == keep_session_id or (rt is not None and sid == rt.session_id):
+            continue
+        if s.chat_task and not s.chat_task.done:
+            s.pending_destroy = True
+        else:
+            destroy_session(sid)
+
+
 async def _drive(
     sess: ChatSession,
     ct: ChatTask,
@@ -189,14 +221,42 @@ async def _drive(
     message: str,
     session_id: int,
     model_name: str,
+    *,
+    main_lock: asyncio.Lock | None = None,
+    save_user: bool = False,
+    running_mode: str = "normal",
 ) -> None:
     """泵 agent.chat_stream -- buffer 累积 + 广播给订阅者。
 
-    先累积后广播(同一同步步骤)保证 _forward 快照不重不漏。
-    assistant 落库由 agent 内部 _finalize;CancelledError(用户 stop)
-    -> stopped=True + broadcast done(stopped) + return 不 re-raise
-    (executor 的 finally 已把流出 partial append 进 ctx 并 _finalize)。
+    主会话时在任务内取 ``main_lock``（不阻塞 WS 收包）并把 user 落库
+    挪进锁内（防 activate 类写操作与落库劈叉）。其余语义同前:
+    先累积后广播;assistant 落库由 agent 内部 _finalize。
     """
+    try:
+        if main_lock is not None:
+            async with main_lock:
+                if save_user:
+                    await asyncio.to_thread(_save_user_message, sess, message)
+                agent.running_mode = running_mode
+                await _pump_stream(sess, ct, agent, message, session_id,
+                                   model_name)
+        else:
+            agent.running_mode = running_mode
+            await _pump_stream(sess, ct, agent, message, session_id,
+                               model_name)
+    finally:
+        _finish_pending_destroy(sess, ct)
+
+
+async def _pump_stream(
+    sess: ChatSession,
+    ct: ChatTask,
+    agent,
+    message: str,
+    session_id: int,
+    model_name: str,
+) -> None:
+    """收流主体 -- 与锁策略无关。"""
     try:
         async for token in agent.chat_stream(
             message, session_id=str(session_id), model_name=model_name
@@ -266,6 +326,23 @@ def _build_chat_agent(app_state) -> DefaultAgent:
     return app_state.agent_factory.build(default_assistant_definition())
 
 
+def _save_user_message(sess: ChatSession, message: str) -> None:
+    """接口层落库 user（同步，调用方决定时机：主会话在锁内）。失败降级。"""
+    if sess.db is None:
+        return
+    try:
+        key = sess.current_key or "chat"
+        # 默认助手已转正为固定 ID 的角色;存量 "0" 行仅历史遗留
+        agent_id = (
+            key[len("agent:"):] if key.startswith("agent:")
+            else DEFAULT_ASSISTANT_ID
+        )
+        sess.db.save_agent_message(sess.session_id, "user", message,
+                                   agent_id=agent_id)
+    except Exception as e:
+        print(f"[Agent] user 消息落库失败(降级): {e}")
+
+
 async def _start_chat(
     sess: ChatSession,
     message: str,
@@ -276,45 +353,49 @@ async def _start_chat(
 ) -> ChatTask:
     """启动一次对话任务 -- 防重入 + 复用/惰性构建 current_agent + user 落库。
 
-    若该 session 已有进行中任务，直接返回它（前端续推）。
-    chat 路径零 agent 判断:直接用 current_agent(无则惰性构建默认 agent 并
-    activate)。user 消息由接口层接收即落库(不进 agent);assistant 归 agent
-    的 _finalize。切换走显式 switch 消息(``_switch_agent``)。
+    主会话（``sess.session_id == rt.session_id``）：agent 固定为常驻主
+    agent（旧引用强制对齐），user 落库挪进锁内的 ``_drive`` 任务——
+    推送/归档等持锁写操作期间新消息排队等待，不阻塞 WS 收包。
+    非主会话：先驱逐其它恢复会话（LRU=1），行为与现状一致。
     """
     if sess.chat_task and not sess.chat_task.done:
         return sess.chat_task  # 防重入
 
-    if sess.current_agent is None:
-        agent = _build_chat_agent(app_state)
-        await agent.activate(str(sess.session_id))
-        sess.agents["chat"] = agent
-        sess.current_agent = agent
-        sess.current_key = "chat"
+    rt = _main_rt(app_state)
+    is_main = rt is not None and sess.session_id == rt.session_id
+
+    if is_main:
+        agent = rt.agent
+        if sess.current_agent is not agent:
+            # 主 agent 重建后旧引用失效——强制对齐（不做 activate，
+            # 常驻实例 ctx 已是主会话）
+            sess.agents["chat"] = agent
+            sess.current_agent = agent
+            sess.current_key = "chat"
     else:
-        agent = sess.current_agent
+        if rt is not None:
+            _evict_other_resumed(app_state, sess.session_id)
+        if sess.current_agent is None:
+            agent = _build_chat_agent(app_state)
+            await agent.activate(str(sess.session_id))
+            sess.agents["chat"] = agent
+            sess.current_agent = agent
+            sess.current_key = "chat"
 
-    # 接口层落库 user(接收即存;失败降级不阻断对话)
-    if sess.db is not None:
-        try:
-            key = sess.current_key or "chat"
-            # 默认助手已转正为固定 ID 的角色;存量 "0" 行仅历史遗留
-            agent_id = (
-                key[len("agent:"):] if key.startswith("agent:")
-                else DEFAULT_ASSISTANT_ID
-            )
-            await asyncio.to_thread(
-                sess.db.save_agent_message, sess.session_id, "user", message,
-                agent_id=agent_id)
-        except Exception as e:
-            print(f"[Agent] user 消息落库失败(降级): {e}")
+    agent = sess.current_agent
 
-    agent.running_mode = running_mode
+    if not is_main:
+        # 非主会话：接口层落库 user（接收即存）
+        await asyncio.to_thread(_save_user_message, sess, message)
+
     ct = ChatTask(session_id=sess.session_id)
     agent.executor._approval_callback = ct.request_approval
 
-    ct.task = asyncio.create_task(
-        _drive(sess, ct, agent, message, sess.session_id, model_name)
-    )
+    ct.task = asyncio.create_task(_drive(
+        sess, ct, agent, message, sess.session_id, model_name,
+        main_lock=rt.lock if is_main else None,
+        save_user=is_main, running_mode=running_mode,
+    ))
     sess.chat_task = ct
     return ct
 
@@ -322,37 +403,55 @@ async def _start_chat(
 async def _switch_agent(sess: ChatSession, agent_id: str, app_state) -> str:
     """切换执行体(点击触发,只在轮间):freeze 旧 -> build/复用 -> activate 新。
 
-    freeze 手动保存旧 agent 状态(幂等,通常 no-op);activate 重载最近
-    window_size 条历史 -> 切回已缓存 agent 不再 ctx 陈旧。生成中拒绝。
+    主会话时在 ``rt.lock`` 内切换（与推送轮/归档互斥）；切回默认必须
+    ``activate(主会话)`` 同步常驻主 agent（对齐 bridge 语义）。
+    生成中拒绝。
     """
     if sess.chat_task and not sess.chat_task.done:
         raise RuntimeError("生成中,无法切换智能体")
 
+    rt = _main_rt(app_state)
+    is_main = rt is not None and sess.session_id == rt.session_id
+
     key = f"agent:{agent_id}" if agent_id else "chat"
-    if sess.current_agent is not None:
-        await sess.current_agent.freeze()
+    async with (rt.lock if is_main else _null_lock()):
+        if sess.current_agent is not None:
+            await sess.current_agent.freeze()
 
-    if key in sess.agents:
-        agent = sess.agents[key]
-    elif agent_id:
-        factory = getattr(app_state, "agent_factory", None)
-        db = getattr(app_state, "db", None)
-        defn = db.get_agent_definition(agent_id) if db else None
-        if not defn or not factory:
-            raise ValueError(f"agent {agent_id!r} 不可用")
-        agent = factory.build(defn)
-        sess.agents[key] = agent
-    else:
-        agent = _build_chat_agent(app_state)
-        sess.agents[key] = agent
+        if key in sess.agents:
+            agent = sess.agents[key]
+        elif agent_id:
+            factory = getattr(app_state, "agent_factory", None)
+            db = getattr(app_state, "db", None)
+            defn = db.get_agent_definition(agent_id) if db else None
+            if not defn or not factory:
+                raise ValueError(f"agent {agent_id!r} 不可用")
+            agent = factory.build(defn)
+            sess.agents[key] = agent
+        elif is_main:
+            agent = rt.agent  # 主会话默认位 = 常驻主 agent
+            sess.agents[key] = agent
+        else:
+            agent = _build_chat_agent(app_state)
+            sess.agents[key] = agent
 
-    await agent.activate(str(sess.session_id))
-    sess.current_agent = agent
-    sess.current_key = key
+        await agent.activate(str(sess.session_id))
+        sess.current_agent = agent
+        sess.current_key = key
     extractor = _get_extractor(app_state)
     if extractor is not None:
         extractor.poke("switch", sess.session_id)
     return key
+
+
+class _null_lock:
+    """async with 直通（非主会话路径占位）。"""
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
 
 
 # ── REST: 聊天页面 ──
@@ -370,8 +469,11 @@ async def agent_page():
 @router.get("/api/agent/sessions")
 async def list_sessions(request: Request, page: int = 1, page_size: int = 20):
     db = request.app.state.db
+    rt = _main_rt(request.app.state)
     offset = (page - 1) * page_size
     sessions = db.get_agent_sessions(limit=page_size, offset=offset)
+    for s in sessions:
+        s["is_main"] = bool(rt is not None and s["id"] == rt.session_id)
     return {"sessions": sessions}
 
 
@@ -379,8 +481,17 @@ async def list_sessions(request: Request, page: int = 1, page_size: int = 20):
 
 @router.post("/api/agent/sessions")
 async def create_session(request: Request, response: Response):
+    """新建会话 = 旧主会话归档 + 新会话升主（锁内，防与在跑轮劈叉）。"""
     db = request.app.state.db
+    rt = _main_rt(request.app.state)
     session_id = db.create_agent_session()
+    if rt is not None:
+        async with rt.lock:
+            old_id = rt.session_id
+            await archive_main(rt, session_id)
+            if old_id:
+                # 旧主会话 web 运行时清掉，防 user 落旧会话/assistant 落新会话
+                destroy_session(old_id)
     extractor = _get_extractor(request.app.state)
     if extractor is not None:
         extractor.poke("open", session_id)
@@ -398,11 +509,15 @@ async def create_session(request: Request, response: Response):
 
 @router.delete("/api/agent/sessions/{session_id}")
 async def delete_session(request: Request, session_id: int):
+    """删除会话；删的是主会话则立即兜底重建（前端刷新即见新主会话）。"""
     db = request.app.state.db
     deleted = db.delete_agent_session(session_id)
     if not deleted:
         return JSONResponse({"ok": False, "error": "会话不存在"}, status_code=404)
     destroy_session(session_id)  # 清理内存 ChatSession + 取消任务
+    rt = _main_rt(request.app.state)
+    if rt is not None and session_id == rt.session_id:
+        await ensure_main(rt)
     return {"ok": True}
 
 
