@@ -1,5 +1,7 @@
 """config.py 回归测试。"""
 
+import pytest
+
 from config import load_config
 
 
@@ -54,3 +56,87 @@ def test_weixin_channel_defaults_to_owner_only(monkeypatch):
     assert cfg["agent_id"] == ""
     assert cfg["account_file"] == "~/.newsradar/weixin/account.json"
     assert cfg["model"] == "quick"
+
+
+# ── weixin.notifier ─────────────────────────────────────────────
+
+def _write_config(tmp_path, notifier_yaml: str):
+    """最小可加载 yaml：weixin.notifier 可控，agent.models 提供一个档位。"""
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        "agent:\n"
+        "  models:\n"
+        "    distill:\n"
+        "      protocol: openai\n"
+        "      model: deepseek-v4-flash\n"
+        "      api_key: \"k\"\n"
+        f"weixin:\n"
+        f"{notifier_yaml}",
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_weixin_notifier_defaults(tmp_path, monkeypatch):
+    monkeypatch.delenv("WEIXIN_ENABLED", raising=False)
+    cfg = load_config(str(_write_config(tmp_path, "  enabled: false\n")))["weixin"]
+    assert cfg["notifier"] == {
+        "enabled": False,
+        "times": [],
+        "weekdays_only": True,
+        "model": "distill",
+        "max_items": 30,
+    }
+
+
+def test_weixin_notifier_passes_through_values(tmp_path, monkeypatch):
+    monkeypatch.delenv("WEIXIN_ENABLED", raising=False)
+    cfg = load_config(str(_write_config(tmp_path, (
+        "  enabled: false\n"
+        "  notifier:\n"
+        "    enabled: true\n"
+        "    times: [\"08:30\", \"21:00\"]\n"
+        "    weekdays_only: false\n"
+        "    model: distill\n"
+        "    max_items: 15\n"
+    ))))["weixin"]
+    assert cfg["notifier"]["times"] == ["08:30", "21:00"]
+    assert cfg["notifier"]["weekdays_only"] is False
+    assert cfg["notifier"]["max_items"] == 15
+
+
+def test_weixin_notifier_rejects_bad_time_format(tmp_path, monkeypatch):
+    monkeypatch.delenv("WEIXIN_ENABLED", raising=False)
+    path = _write_config(tmp_path, (
+        "  enabled: true\n"
+        "  notifier:\n"
+        "    enabled: true\n"
+        "    times: [\"9:00\"]\n"
+    ))
+    with pytest.raises(ValueError, match="times"):
+        load_config(str(path))
+
+
+def test_weixin_notifier_rejects_unknown_model_tier(tmp_path, monkeypatch):
+    monkeypatch.delenv("WEIXIN_ENABLED", raising=False)
+    path = _write_config(tmp_path, (
+        "  enabled: true\n"
+        "  notifier:\n"
+        "    enabled: true\n"
+        "    times: [\"09:00\"]\n"
+        "    model: 不存在档\n"
+    ))
+    with pytest.raises(ValueError, match="model"):
+        load_config(str(path))
+
+
+def test_weixin_notifier_disabled_skips_model_validation(tmp_path, monkeypatch):
+    """enabled: false 允许暂存无效 model/times（不注册任务，无副作用）。"""
+    monkeypatch.delenv("WEIXIN_ENABLED", raising=False)
+    cfg = load_config(str(_write_config(tmp_path, (
+        "  enabled: false\n"
+        "  notifier:\n"
+        "    enabled: false\n"
+        "    model: 不存在档\n"
+    ))))["weixin"]
+    assert cfg["notifier"]["model"] == "不存在档"
