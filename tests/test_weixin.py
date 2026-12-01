@@ -13,7 +13,7 @@ from agent.data import AgentDefinition
 from agent.factory import DEFAULT_ASSISTANT_ID, default_assistant_definition
 from agent.weixin import (
     IlinkClient,
-    WeixinBridge,
+    WeixinChannel,
     _client_version_header,
     _message_text,
     _parse_agent_command,
@@ -223,7 +223,7 @@ def _buffett() -> AgentDefinition:
     )
 
 
-def _make_bridge(tmp_path: Path, db, factory, *, config_extra=None):
+def _make_channel(tmp_path: Path, db, factory, *, config_extra=None):
     account_file = tmp_path / "account.json"
     account = {
         "token": "secret",
@@ -240,11 +240,11 @@ def _make_bridge(tmp_path: Path, db, factory, *, config_extra=None):
         "max_message_chars": 3000,
     }
     config.update(config_extra or {})
-    bridge = WeixinBridge(config, db, factory, {"models": {"quick": {}}})
-    bridge.account = account
-    bridge.allow_from = {OWNER}
-    bridge.client = FakeClient()
-    return bridge
+    channel = WeixinChannel(config, db, factory, {"models": {"quick": {}}})
+    channel.account = account
+    channel.allow_from = {OWNER}
+    channel.client = FakeClient()
+    return channel
 
 
 def _msg(text: str) -> dict:
@@ -270,16 +270,16 @@ def test_message_routes_to_newsradar_agent_and_sends_reply(tmp_path: Path):
     factory = FakeFactory(extractor)
 
     async def run():
-        bridge = _make_bridge(tmp_path, db, factory)
-        await bridge._handle_message(_msg("最近有什么热点"))
+        channel = _make_channel(tmp_path, db, factory)
+        await channel._handle_message(_msg("最近有什么热点"))
 
         assert db.session_titles == ["微信 · 最近有什么热点"]
-        assert bridge.client.sent == [
+        assert channel.client.sent == [
             {"recipient": OWNER, "text": "reply:默认助手", "context_token": "ctx"}
         ]
         # user 消息归属默认助手固定 ID(不再是遗留占位 "0")
         assert db.saved == [(17, "user", "最近有什么热点", DEFAULT_ASSISTANT_ID)]
-        assert bridge.account["agent_sessions"][OWNER] == 17
+        assert channel.account["agent_sessions"][OWNER] == 17
         # 每轮回复后 fire-and-forget 提炼,微信会话才能沉淀长期记忆
         assert extractor.poked == [("weixin", 17)]
 
@@ -299,12 +299,12 @@ def test_agent_command_switches_role_and_routes_messages(tmp_path: Path):
     factory = FakeFactory()
 
     async def run():
-        bridge = _make_bridge(tmp_path, db, factory)
+        channel = _make_channel(tmp_path, db, factory)
 
         # 1) 先与默认助手对话,再切换
-        await bridge._handle_message(_msg("最近有什么热点"))
-        await bridge._handle_message(_msg("/agent 巴菲特"))
-        assert bridge.client.sent[-1] == {
+        await channel._handle_message(_msg("最近有什么热点"))
+        await channel._handle_message(_msg("/agent 巴菲特"))
+        assert channel.client.sent[-1] == {
             "recipient": OWNER, "text": "已切换到 巴菲特。", "context_token": "ctx"
         }
         # 旧 agent freeze;命令本身不进 LLM(无新增 save/回复)
@@ -312,17 +312,17 @@ def test_agent_command_switches_role_and_routes_messages(tmp_path: Path):
         assert len(db.saved) == 1
 
         # 2) 后续消息走新角色,user 落库 agent_id = 角色 id
-        await bridge._handle_message(_msg("你怎么看宏观"))
+        await channel._handle_message(_msg("你怎么看宏观"))
         assert db.saved[-1] == (17, "user", "你怎么看宏观", buffett.id)
-        assert bridge.client.sent[-1]["text"] == "reply:巴菲特"
+        assert channel.client.sent[-1]["text"] == "reply:巴菲特"
 
         # 3) 切回默认助手:freeze 角色 agent,回复走缓存默认 agent
-        await bridge._handle_message(_msg("/agent 默认"))
-        assert bridge.client.sent[-1]["text"] == "已切换到默认助手。"
+        await channel._handle_message(_msg("/agent 默认"))
+        assert channel.client.sent[-1]["text"] == "已切换到默认助手。"
         assert factory.agents[buffett.id].frozen == 1
-        await bridge._handle_message(_msg("谢谢"))
+        await channel._handle_message(_msg("谢谢"))
         assert db.saved[-1] == (17, "user", "谢谢", DEFAULT_ASSISTANT_ID)
-        assert bridge.client.sent[-1]["text"] == "reply:默认助手"
+        assert channel.client.sent[-1]["text"] == "reply:默认助手"
         # 切回缓存的默认 agent 会 activate 重载(缺角色期间的轮次)
         assert factory.agents[DEFAULT_ASSISTANT_ID].activated == ["17", "17"]
 
@@ -335,14 +335,14 @@ def test_agent_command_unknown_and_listing(tmp_path: Path):
     factory = FakeFactory()
 
     async def run():
-        bridge = _make_bridge(tmp_path, db, factory)
-        await bridge._handle_message(_msg("/agent 不存在"))
-        assert bridge.client.sent[-1]["text"] == (
+        channel = _make_channel(tmp_path, db, factory)
+        await channel._handle_message(_msg("/agent 不存在"))
+        assert channel.client.sent[-1]["text"] == (
             "没有找到角色「不存在」。发送 /agent 查看可用角色。"
         )
-        await bridge._handle_message(_msg("/agent"))
+        await channel._handle_message(_msg("/agent"))
         # 列表只列自定义角色;种子默认助手不占列表(用法行里另行说明)
-        assert "可用角色：巴菲特" in bridge.client.sent[-1]["text"]
+        assert "可用角色：巴菲特" in channel.client.sent[-1]["text"]
 
     asyncio.run(run())
 
@@ -353,20 +353,20 @@ def test_configured_agent_id_sets_channel_default(tmp_path: Path):
     factory = FakeFactory()
 
     async def run():
-        bridge = _make_bridge(
+        channel = _make_channel(
             tmp_path, db, factory, config_extra={"agent_id": buffett.id})
-        await bridge._handle_message(_msg("你好"))
+        await channel._handle_message(_msg("你好"))
         # 配置的通道默认角色直接生效,无需 /agent 命令
         assert db.saved[-1] == (17, "user", "你好", buffett.id)
-        assert bridge.client.sent[-1]["text"] == "reply:巴菲特"
+        assert channel.client.sent[-1]["text"] == "reply:巴菲特"
         # 配置角色被删 + 缓存冷启动(如重启):回退默认助手,
         # 且 _current 落定空串,后续轮次不再重复查库重复告警
         db.definitions = []
-        bridge._agents.pop(f"{OWNER}|{buffett.id}")
-        await bridge._handle_message(_msg("还在吗"))
+        channel._agents.pop(f"{OWNER}|{buffett.id}")
+        await channel._handle_message(_msg("还在吗"))
         assert db.saved[-1][3] == DEFAULT_ASSISTANT_ID
-        assert bridge._current[OWNER] == ""
-        assert bridge.client.sent[-1]["text"] == "reply:默认助手"
+        assert channel._current[OWNER] == ""
+        assert channel.client.sent[-1]["text"] == "reply:默认助手"
 
     asyncio.run(run())
 
@@ -378,19 +378,19 @@ async def test_notify_text_splits_long_messages(tmp_path: Path):
     """超长文本分片发送：7000 字 / 上限 3000 → 3 次 send_text。"""
     from agent.weixin import IlinkError  # noqa: F401 — 确认可导入
 
-    bridge = _make_bridge(tmp_path, FakeDB(), FakeFactory())
-    await bridge.notify_text("行\n" * 3500)  # 7000 chars
-    assert len(bridge.client.sent) == 3
-    assert all(len(c["text"]) <= 3000 for c in bridge.client.sent)
+    channel = _make_channel(tmp_path, FakeDB(), FakeFactory())
+    await channel.notify_text("行\n" * 3500)  # 7000 chars
+    assert len(channel.client.sent) == 3
+    assert all(len(c["text"]) <= 3000 for c in channel.client.sent)
 
 
 @pytest.mark.asyncio
 async def test_notify_text_sends_to_owner(tmp_path: Path):
-    bridge = _make_bridge(tmp_path, FakeDB(), FakeFactory())
-    await bridge.notify_text("早报 · 3 条")
-    assert len(bridge.client.sent) == 1
-    assert bridge.client.sent[0]["recipient"] == OWNER
-    assert bridge.client.sent[0]["text"] == "早报 · 3 条"
+    channel = _make_channel(tmp_path, FakeDB(), FakeFactory())
+    await channel.notify_text("早报 · 3 条")
+    assert len(channel.client.sent) == 1
+    assert channel.client.sent[0]["recipient"] == OWNER
+    assert channel.client.sent[0]["text"] == "早报 · 3 条"
 
 
 @pytest.mark.asyncio
@@ -398,10 +398,10 @@ async def test_notify_text_no_client_raises(tmp_path: Path):
     """通道未就绪（未登录）必须抛 IlinkError，由 job 捕获记日志。"""
     from agent.weixin import IlinkError
 
-    bridge = _make_bridge(tmp_path, FakeDB(), FakeFactory())
-    bridge.client = None
+    channel = _make_channel(tmp_path, FakeDB(), FakeFactory())
+    channel.client = None
     with pytest.raises(IlinkError, match="未就绪"):
-        await bridge.notify_text("hi")
+        await channel.notify_text("hi")
 
 
 # ── 主会话接入（factory.default_agent 挂载） ─────────────────────
@@ -438,30 +438,30 @@ def _wire_default_agent(factory, agent=None):
     return factory
 
 
-def _make_default_bridge(tmp_path, db, factory):
-    return _make_bridge(tmp_path, db, factory)
+def _make_default_channel(tmp_path, db, factory):
+    return _make_channel(tmp_path, db, factory)
 
 
 @pytest.mark.asyncio
 async def test_default_turn_uses_main_session(tmp_path: Path):
     db, factory = FakeDB(), FakeFactory()
     _wire_default_agent(factory)
-    bridge = _make_default_bridge(tmp_path, db, factory)
-    await bridge._handle_message(_msg("今天有什么热点"))
+    channel = _make_default_channel(tmp_path, db, factory)
+    await channel._handle_message(_msg("今天有什么热点"))
     # user 落主会话 + 常驻默认助手执行（session = 主会话 id）
     assert db.saved == [(7, "user", "今天有什么热点", DEFAULT_ASSISTANT_ID)]
     assert factory.default_agent.chat_calls == [("今天有什么热点", "7", "quick")]
-    assert bridge.client.sent[0]["recipient"] == OWNER
+    assert channel.client.sent[0]["recipient"] == OWNER
 
 
 @pytest.mark.asyncio
 async def test_default_turn_waits_for_main_lock(tmp_path: Path):
     db, factory = FakeDB(), FakeFactory()
     _wire_default_agent(factory)
-    bridge = _make_default_bridge(tmp_path, db, factory)
+    channel = _make_default_channel(tmp_path, db, factory)
     async with factory.default_lock:
         t = asyncio.create_task(
-            bridge._handle_message(_msg("排队消息")))
+            channel._handle_message(_msg("排队消息")))
         await asyncio.sleep(0.05)
         assert db.saved == [], "锁被占时微信轮必须排队"
     await t
@@ -473,10 +473,10 @@ async def test_role_turn_same_session(tmp_path: Path):
     """/agent 切角色后仍写主会话（角色轮用 per-role 缓存）。"""
     db, factory = FakeDB(), FakeFactory()
     _wire_default_agent(factory)
-    bridge = _make_default_bridge(tmp_path, db, factory)
+    channel = _make_default_channel(tmp_path, db, factory)
     db.definitions = [_buffett()]
-    await bridge._handle_message(_msg("/agent 巴菲特"))
-    await bridge._handle_message(_msg("你好"))
+    await channel._handle_message(_msg("/agent 巴菲特"))
+    await channel._handle_message(_msg("你好"))
     assert db.saved[-1] == (7, "user", "你好", _buffett().id)
     role = factory.agents.get(_buffett().id)
     assert role is not None
@@ -487,12 +487,12 @@ async def test_role_turn_same_session(tmp_path: Path):
 async def test_switch_back_default_reactivates_main_agent(tmp_path: Path):
     db, factory = FakeDB(), FakeFactory()
     _wire_default_agent(factory)
-    bridge = _make_default_bridge(tmp_path, db, factory)
+    channel = _make_default_channel(tmp_path, db, factory)
     db.definitions = [_buffett()]
-    await bridge._handle_message(_msg("/agent 巴菲特"))
-    assert bridge._current.get(OWNER) == _buffett().id
-    await bridge._handle_message(_msg("/agent 默认"))
-    assert bridge._current.get(OWNER) == ""
+    await channel._handle_message(_msg("/agent 巴菲特"))
+    assert channel._current.get(OWNER) == _buffett().id
+    await channel._handle_message(_msg("/agent 默认"))
+    assert channel._current.get(OWNER) == ""
     assert "7" in factory.default_agent.activated, \
         "切回默认必须 activate 同步常驻助手"
 
@@ -502,20 +502,20 @@ async def test_switch_waits_for_running_main_turn(tmp_path: Path):
     """/agent 切换（含切回默认的 activate）必须在跨端锁内——推送/默认轮在跑时等锁。"""
     db, factory = FakeDB(), FakeFactory()
     _wire_default_agent(factory)
-    bridge = _make_default_bridge(tmp_path, db, factory)
+    channel = _make_default_channel(tmp_path, db, factory)
     db.definitions = [_buffett()]
-    await bridge._handle_message(_msg("/agent 巴菲特"))
+    await channel._handle_message(_msg("/agent 巴菲特"))
     assert "7" not in factory.default_agent.activated  # 切到角色不碰常驻助手
 
     async with factory.default_lock:  # 模拟推送/默认轮在常驻助手上流式跑
-        t = asyncio.create_task(bridge._handle_message(_msg("/agent 默认")))
+        t = asyncio.create_task(channel._handle_message(_msg("/agent 默认")))
         await asyncio.sleep(0.05)
         assert not t.done(), "锁被占时切换必须等待"
         assert factory.default_agent.activated == [], "锁内不得 activate 重置水位"
     await t
     assert factory.default_agent.activated == ["7"], \
         "等锁完成后才 activate 同步常驻助手"
-    assert bridge._current.get(OWNER) == ""
+    assert channel._current.get(OWNER) == ""
 
 
 @pytest.mark.asyncio
@@ -523,7 +523,7 @@ async def test_switch_to_deleted_role_routes_back_clean(tmp_path: Path):
     """角色已删回退后 _current 归空（不写回失效 defn_id），下一轮不再查库。"""
     db, factory = FakeDB(), FakeFactory()
     _wire_default_agent(factory)
-    bridge = _make_default_bridge(tmp_path, db, factory)
+    channel = _make_default_channel(tmp_path, db, factory)
 
     class _VanishedRoleDB(FakeDB):
         """list 能看到（名字可解析）但按 id 查不到（已删）。"""
@@ -537,14 +537,14 @@ async def test_switch_to_deleted_role_routes_back_clean(tmp_path: Path):
 
     db = _VanishedRoleDB()
     db.definitions = [_buffett()]
-    bridge.db = db
-    await bridge._handle_message(_msg("/agent 巴菲特"))
-    assert bridge._current.get(OWNER) == "", "回退后不得写回失效 defn_id"
+    channel.db = db
+    await channel._handle_message(_msg("/agent 巴菲特"))
+    assert channel._current.get(OWNER) == "", "回退后不得写回失效 defn_id"
 
-    await bridge._handle_message(_msg("你好"))
+    await channel._handle_message(_msg("你好"))
     assert db.defn_lookups == 1, "下一轮不得重复查失效角色"
     assert db.saved[-1] == (7, "user", "你好", DEFAULT_ASSISTANT_ID)
-    assert bridge.client.sent[-1]["text"] == "主回复"
+    assert channel.client.sent[-1]["text"] == "主回复"
 
 
 @pytest.mark.asyncio
@@ -552,16 +552,16 @@ async def test_main_turn_sends_outside_lock(tmp_path: Path):
     """锁内只收流；网络发送（每片 15s 超时）必须在锁外，不阻塞 web/推送轮。"""
     db, factory = FakeDB(), FakeFactory()
     _wire_default_agent(factory)
-    bridge = _make_default_bridge(tmp_path, db, factory)
+    channel = _make_default_channel(tmp_path, db, factory)
 
     lock_states: list[bool] = []
-    orig_send = bridge.client.send_text
+    orig_send = channel.client.send_text
 
     async def spy_send(**kwargs):
         lock_states.append(factory.default_lock.locked())
         await orig_send(**kwargs)
 
-    bridge.client.send_text = spy_send
-    await bridge._handle_message(_msg("你好"))
-    assert bridge.client.sent, "应有回复发送"
+    channel.client.send_text = spy_send
+    await channel._handle_message(_msg("你好"))
+    assert channel.client.sent, "应有回复发送"
     assert not any(lock_states), "send_text 不得在跨端锁内执行"
