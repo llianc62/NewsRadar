@@ -242,6 +242,25 @@ def _iso_to_db_format(iso_str: str | None, target_tz: str = "Asia/Shanghai") -> 
 # ── Rules (filters applied sequentially before keyword matching) ─────
 
 
+def _pin_special_first(
+    grouped: Dict[str, List[Dict]],
+    word_groups: List[Dict],
+) -> Dict[str, List[Dict]]:
+    """把 special（特别关注）组重排到 grouped 首位，其余保持原序。
+
+    邮件模板按 dict 顺序遍历，重排即置顶；无 special 组时原样返回。
+    """
+    special_names = {
+        g.get("display_name", g.get("name"))
+        for g in word_groups if g.get("special")
+    }
+    if not special_names:
+        return grouped
+    special = {k: v for k, v in grouped.items() if k in special_names}
+    rest = {k: v for k, v in grouped.items() if k not in special_names}
+    return {**special, **rest}
+
+
 def rules_blacklist(items: list[dict], black_list: list[str]) -> list[dict]:
     """按 source_id 黑名单过滤新闻。
 
@@ -405,9 +424,11 @@ def run_notifier(
         grouped = match_and_group(items, word_groups, global_filters, max_per)
         print(f"Matched groups: {list(grouped.keys())}")
     else:
+        word_groups = []
         grouped = {"全部新闻": items}
 
-    # Build HTML report
+    # Build HTML report — 特别关注组置顶
+    grouped = _pin_special_first(grouped, word_groups)
     html = build_html_report(grouped, report_date, report_time, len(items))
 
     # Save to output directory

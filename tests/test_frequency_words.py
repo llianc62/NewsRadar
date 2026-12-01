@@ -575,3 +575,62 @@ def _make_group(name: str, words=None, regexes=None,
         g["required_words"] = required_words
     g["max_count"] = max_count
     return g
+
+
+# ── [SPECIAL_GROUPS] 特别关注区 ─────────────────────────────────
+
+class TestSpecialGroups:
+    def test_special_groups_parsed_and_flagged(self):
+        path = _write_config(
+            "[GLOBAL_FILTER]\n震惊\n\n"
+            "[SPECIAL_GROUPS]\n[持仓股]\n茅台\n\n[美联储]\n加息\n\n"
+            "[WORD_GROUPS]\n[科技]\n芯片\n"
+        )
+        groups, _, _ = load_frequency_words(str(path))
+        by_name = {g["name"]: g for g in groups}
+        assert by_name["持仓股"]["special"] is True
+        assert by_name["美联储"]["special"] is True
+        assert by_name["科技"]["special"] is False
+        # 区段标记本身不产生组
+        assert "SPECIAL_GROUPS" not in by_name and "WORD_GROUPS" not in by_name
+
+    def test_no_special_zone_defaults_false(self):
+        path = _write_config("[GLOBAL_FILTER]\n震惊\n\n[华为]\n华为\n鸿蒙\n")
+        groups, _, _ = load_frequency_words(str(path))
+        assert all(g["special"] is False for g in groups)
+
+    def test_special_groups_between_sections(self):
+        """区段顺序错落时状态机按最近标记切换。"""
+        path = _write_config(
+            "[SPECIAL_GROUPS]\n盯盘\n\n"
+            "[WORD_GROUPS]\n普通词\n\n"
+            "[SPECIAL_GROUPS]\n再盯\n"
+        )
+        groups, _, _ = load_frequency_words(str(path))
+        special = {g["name"] for g in groups if g["special"]}
+        normal = {g["name"] for g in groups if not g["special"]}
+        assert special == {"盯盘", "再盯"}
+        assert normal == {"普通词"}
+
+    def test_anonymous_group_inherits_special(self):
+        path = _write_config("[SPECIAL_GROUPS]\n茅台\n\n[WORD_GROUPS]\n芯片\n")
+        groups, _, _ = load_frequency_words(str(path))
+        by_special = {g["special"] for g in groups}
+        assert by_special == {True, False}
+
+    def test_global_filter_still_applies_to_special(self):
+        """[GLOBAL_FILTER] 对特别关注同样生效（match_and_group 不动）。"""
+        path = _write_config(
+            "[GLOBAL_FILTER]\n震惊\n\n[SPECIAL_GROUPS]\n茅台\n\n"
+            "[WORD_GROUPS]\n芯片\n"
+        )
+        groups, _, global_filters = load_frequency_words(str(path))
+        grouped = match_and_group(
+            [{"title": "茅台股价震惊市场"}, {"title": "茅台创新高"},
+             {"title": "芯片涨价"}],
+            groups, global_filters)
+        titles = {k: [i["title"] for i in v] for k, v in grouped.items()}
+        assert "茅台创新高" in titles.get("茅台", [])
+        # 全局过滤命中的条目不进任何词组（落 __unmatched__，邮件侧被排除）
+        assert "茅台股价震惊市场" not in titles.get("茅台", [])
+        assert "茅台股价震惊市场" in titles.get("__unmatched__", [])
