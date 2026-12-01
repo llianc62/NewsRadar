@@ -79,10 +79,11 @@ class NewsRadarDaemon:
         if not (weixin_notifier_cfg.get("enabled")
                 and weixin_notifier_cfg.get("times")):
             return
-        from news.weixin import WeixinNewsNotifier
+        from news.notifier import WeixinNewsNotifier
 
         weixin_notifier = WeixinNewsNotifier(self.config, self.db,
-                                             bridge.notify_text)
+                                             bridge.notify_text,
+                                             self._main_rt)
         self._scheduler.register("WeixinNotify", weixin_notifier.run,
                                  times=weixin_notifier_cfg["times"])
         print(f"[Startup] Weixin notifier scheduled at "
