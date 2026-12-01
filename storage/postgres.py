@@ -1589,6 +1589,36 @@ class PostgreSQL:
                 )
                 return cur.fetchall()
 
+    def get_news_in_window(
+        self, start: str, end: str, limit: int = 30
+    ) -> List[Dict[str, Any]]:
+        """增量窗口内的新闻（微信定时推送数据源）。
+
+        时间列取 ``COALESCE(crawled_at, created_at)``，窗口为
+        ``[start, end)``；按热度倒序（created_at 决胜）。LEFT JOIN
+        新鲜提炼行（content_hash 水合），给 LLM 汇总更好的原料；
+        无提炼行的条目照常返回（提炼字段为 NULL）。
+        """
+        with self.get_conn() as conn:
+            with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                cur.execute(
+                    f"""SELECT a.id, a.title, a.source_id, a.source_name,
+                               a.source_type, a.tier, a.priority, a.url,
+                               a.mobile_url, a.summary, a.tags, a.heat_score,
+                               a.sentiment_score, a.crawled_from,
+                               a.is_analyzed, a.published_at, a.created_at,
+                               d.summary AS distill_summary,
+                               d.event_type, d.key_facts
+                        FROM news_articles a
+                        {_DISTILLED_FRESH_LEFT}
+                        WHERE COALESCE(crawled_at, created_at) >= %s
+                          AND COALESCE(crawled_at, created_at) < %s
+                        ORDER BY heat_score DESC NULLS LAST, created_at DESC NULLS LAST
+                        LIMIT %s""",
+                    (start, end, limit),
+                )
+                return cur.fetchall()
+
     def search_news(
         self,
         query: str,

@@ -284,3 +284,59 @@ class TestGetLatestCloudSyncDate:
         db.get_latest_cloud_sync_date()
         sql, _ = capture_sql(mock_cursor)
         assert "crawled_from = 'cloud'" in sql
+
+
+class TestGetNewsInWindow:
+    """增量窗口查询 — 微信定时推送的数据源。"""
+
+    def test_returns_list(self, db, mock_cursor):
+        mock_cursor.fetchall.return_value = []
+        result = db.get_news_in_window("2026-12-01 09:00:00",
+                                       "2026-12-01 12:00:00")
+        assert isinstance(result, list)
+
+    def test_window_boundary_conditions(self, db, mock_cursor):
+        """窗口为 [start, end)：COALESCE 时间列 + 双侧比较 + 参数顺序。"""
+        mock_cursor.fetchall.return_value = []
+        db.get_news_in_window("2026-12-01 09:00:00", "2026-12-01 12:00:00")
+        sql, params = capture_sql(mock_cursor)
+        assert "COALESCE(crawled_at, created_at) >= %s" in sql
+        assert "COALESCE(crawled_at, created_at) < %s" in sql
+        assert params[0] == "2026-12-01 09:00:00"
+        assert params[1] == "2026-12-01 12:00:00"
+
+    def test_joins_distilled_fresh(self, db, mock_cursor):
+        """LEFT JOIN news_distilled 且要求 content_hash 水合（stale 行不进 LLM 原料）。"""
+        mock_cursor.fetchall.return_value = []
+        db.get_news_in_window("2026-12-01 09:00:00", "2026-12-01 12:00:00")
+        sql, _ = capture_sql(mock_cursor)
+        assert "LEFT JOIN news_distilled d" in sql
+        assert "d.content_hash" in sql
+
+    def test_selects_distilled_columns(self, db, mock_cursor):
+        mock_cursor.fetchall.return_value = []
+        db.get_news_in_window("2026-12-01 09:00:00", "2026-12-01 12:00:00")
+        sql, _ = capture_sql(mock_cursor)
+        assert "distill_summary" in sql
+        assert "event_type" in sql
+        assert "key_facts" in sql
+
+    def test_orders_by_heat_with_tiebreak(self, db, mock_cursor):
+        mock_cursor.fetchall.return_value = []
+        db.get_news_in_window("2026-12-01 09:00:00", "2026-12-01 12:00:00")
+        sql, _ = capture_sql(mock_cursor)
+        assert "ORDER BY heat_score DESC NULLS LAST, created_at DESC NULLS LAST" in sql
+
+    def test_limit_param(self, db, mock_cursor):
+        mock_cursor.fetchall.return_value = []
+        db.get_news_in_window("2026-12-01 09:00:00", "2026-12-01 12:00:00",
+                              limit=15)
+        sql, params = capture_sql(mock_cursor)
+        assert "LIMIT %s" in sql
+        assert params[-1] == 15
+
+    def test_default_limit_30(self, db, mock_cursor):
+        mock_cursor.fetchall.return_value = []
+        db.get_news_in_window("2026-12-01 09:00:00", "2026-12-01 12:00:00")
+        _, params = capture_sql(mock_cursor)
+        assert params[-1] == 30
