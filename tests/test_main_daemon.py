@@ -181,7 +181,7 @@ def _append_order(order, label):
         order.append(label)
     return _fn
 
-# ── WeixinPush 定时注册（weixin.notifier 接线） ────────────────
+# ── WeixinNotify 定时注册（weixin.notifier 接线） ────────────────
 
 def _push_daemon(weixin_cfg):
     from daemon import TaskScheduler
@@ -210,14 +210,14 @@ def test_weixin_push_not_registered_when_notifier_disabled():
                            "notifier": {"enabled": False,
                                         "times": ["09:00"]}})
     daemon._register_weixin_notify(_StubBridge())
-    assert not daemon._scheduler.has("WeixinPush")
+    assert not daemon._scheduler.has("WeixinNotify")
 
 
 def test_weixin_push_not_registered_when_times_empty():
     daemon = _push_daemon({"enabled": True, "max_message_chars": 3000,
                            "notifier": {"enabled": True, "times": []}})
     daemon._register_weixin_notify(_StubBridge())
-    assert not daemon._scheduler.has("WeixinPush")
+    assert not daemon._scheduler.has("WeixinNotify")
 
 
 def test_weixin_push_registered_with_times():
@@ -225,7 +225,7 @@ def test_weixin_push_registered_with_times():
                            "notifier": {"enabled": True,
                                         "times": ["09:00", "12:00", "20:00"]}})
     daemon._register_weixin_notify(_StubBridge())
-    entry = daemon._scheduler._jobs["WeixinPush"]
+    entry = daemon._scheduler._jobs["WeixinNotify"]
     assert entry["times"] == ["09:00", "12:00", "20:00"]
     assert entry["interval_min"] is None
     import asyncio
