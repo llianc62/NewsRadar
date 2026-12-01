@@ -67,11 +67,11 @@ class NewsRadarDaemon:
         return await self._scheduler.run_blocking(crawler, crawler.sync_cycle)
 
     def _register_weixin_notify(self, bridge) -> None:
-        """weixin.notifier 启用时注册 WeixinPush 定点推送任务。
+        """weixin.notifier 启用时注册 WeixinNotify 定点推送任务。
 
         接线：bridge.notify_text（含分片）注入 WeixinNewsNotifier，
         scheduler 以 times 模式定时；工作日判断在 job 内。
-        手动触发走 ``scheduler.trigger("WeixinPush")``。
+        手动触发走 ``scheduler.trigger("WeixinNotify")``。
         """
         weixin_notifier_cfg = self.config.get("weixin", {}).get("notifier", {})
         if not (weixin_notifier_cfg.get("enabled")
@@ -81,7 +81,7 @@ class NewsRadarDaemon:
 
         weixin_notifier = WeixinNewsNotifier(self.config, self.db,
                                              bridge.notify_text)
-        self._scheduler.register("WeixinPush", weixin_notifier.run,
+        self._scheduler.register("WeixinNotify", weixin_notifier.run,
                                  times=weixin_notifier_cfg["times"])
         print(f"[Startup] Weixin notifier scheduled at "
               f"{', '.join(weixin_notifier_cfg['times'])}")
