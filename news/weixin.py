@@ -1,9 +1,10 @@
 # coding=utf-8
-"""微信定时推送流水线 — 代码管窗口/过滤/排序/截断，LLM 只做汇总。
+"""news 模块的微信对接统一入口 — 以后所有微信侧功能都在这里实现。
 
-入选集合由代码确定性产出（增量窗口 + 源黑名单 + heat 排序 + max_items
-截断）；LLM 经 :class:`agent.model_hub.ModelHub` 协议分派构建，失败/超时
-回退纯标题列表，保证按时推送。失败不重试、停机不补推、零增量静默跳过。
+当前承载定时新闻推送流水线：代码管窗口/过滤/排序/截断（黑名单与
+max_items 已下推 SQL），LLM 经 :class:`agent.model_hub.ModelHub` 协议
+分派构建、只做汇总，失败/超时回退纯标题列表，保证按时推送。
+失败不重试、停机不补推、零增量静默跳过。
 """
 
 from __future__ import annotations
@@ -13,7 +14,6 @@ from datetime import datetime, time, timedelta
 from typing import Any, Awaitable, Callable, List
 
 from agent.model_hub import ModelHub
-from news.notifier import rules_blacklist
 from utils import get_configured_time
 
 _LLM_TIMEOUT_SECONDS = 60  # 对齐 distill 超时
@@ -37,11 +37,13 @@ def _parse_times(times: List[str]) -> List[time]:
     return sorted({time.fromisoformat(t) for t in times})
 
 
-def compute_window(now: datetime, times: List[str]) -> tuple[datetime, datetime]:
+def notify_window(now: datetime, times: List[str],
+                  weekdays_only: bool = True) -> tuple[datetime, datetime]:
     """增量窗口 = [起点, now)。
 
-    起点 = 日历上早于 *now* 的最近触发点（跨天回溯昨日的末点；不关心
-    该点是否真的推送过——周一 9:00 的窗口自动是 [周日 20:00, 周一 9:00)）。
+    起点 = 日历上早于 *now* 的最近触发点（不关心该点是否真的推送过）。
+    当日无更早点时逐日回溯末点；*weekdays_only* 时跳过周六/日——
+    周一 9:00 的窗口是 [周五 20:00, 周一 9:00)，周末新闻不丢。
     手动触发或 timer 晚醒只是窗口自然延到 now，语义一致。
     """
     points = _parse_times(times)
@@ -50,7 +52,11 @@ def compute_window(now: datetime, times: List[str]) -> tuple[datetime, datetime]
         candidate = datetime.combine(today.date(), point)
         if candidate < today:
             return candidate.replace(tzinfo=now.tzinfo), now
-    start = datetime.combine(today.date() - timedelta(days=1), points[-1])
+    day = today.date() - timedelta(days=1)
+    if weekdays_only:
+        while day.weekday() >= 5:
+            day -= timedelta(days=1)
+    start = datetime.combine(day, points[-1])
     return start.replace(tzinfo=now.tzinfo), now
 
 
@@ -90,7 +96,7 @@ def _content_text(content: Any) -> str:
     return str(content)
 
 
-class WeixinPushNotifier:
+class WeixinNewsNotifier:
     """微信定时推送 job 体（scheduler 契约：零参 async，返回 success/summary）。
 
     Args:
@@ -115,16 +121,17 @@ class WeixinPushNotifier:
         if notifier["weekdays_only"] and now.weekday() >= 5:
             return {"success": True, "summary": "周末跳过推送"}
 
-        start, end = compute_window(now, notifier["times"])
+        start, end = notify_window(now, notifier["times"],
+                                   notifier["weekdays_only"])
+        # 黑名单与 max_items 截断都下推 SQL：LIMIT 之后过滤会缺额不回填
         items = await asyncio.to_thread(
             self._db.get_news_in_window,
             start.strftime("%Y-%m-%d %H:%M:%S"),
             end.strftime("%Y-%m-%d %H:%M:%S"),
             notifier["max_items"],
+            source_id_blacklist=self._config["notification"].get(
+                "black_list", []),
         )
-        items = rules_blacklist(
-            items, self._config["notification"].get("black_list", []))
-        items = items[:notifier["max_items"]]
         if not items:
             return {"success": True, "summary": "窗口内无新增新闻"}
 
@@ -135,7 +142,7 @@ class WeixinPushNotifier:
             body = await self._summarize(items, notifier["model"], max_chars)
             text = f"{header}\n{body}"
         except Exception as exc:  # noqa: BLE001 - LLM 失败必须按时推送
-            print(f"[WeixinPush] LLM 汇总失败，回退纯列表: {exc}")
+            print(f"[WeixinNotify] LLM 汇总失败，回退纯列表: {exc}")
             text = _fallback_list(items, header)
         if len(text) > max_chars:
             text = text[:max_chars]
@@ -143,7 +150,7 @@ class WeixinPushNotifier:
         try:
             await self._send(text)
         except Exception as exc:  # noqa: BLE001 - 发送失败不重试不冒泡
-            print(f"[WeixinPush] 发送失败（不重试）: {exc}")
+            print(f"[WeixinNotify] 发送失败（不重试）: {exc}")
             return {"success": False, "summary": f"发送失败: {exc}"[:200]}
         return {"success": True,
                 "summary": f"已推送 {len(items)} 条（{header}）"}

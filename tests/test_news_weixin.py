@@ -1,4 +1,4 @@
-"""news/push.py 单元测试 — 微信定时推送流水线。
+"""news/weixin.py 单元测试 — 微信定时推送流水线。
 
 fake db / fake send / mock ModelHub，不起真库真模型。
 """
@@ -7,47 +7,54 @@ from datetime import datetime
 
 import pytest
 
-import news.push as push
-from news.push import WeixinPushNotifier, compute_window
+import news.weixin as weixin_news
+from news.weixin import WeixinNewsNotifier, notify_window
 
-# 2026-11-30 周一；11-28 周六；11-29 周日
+# 2026-11-30 周一；11-27 周五；11-28 周六；11-29 周日
 MONDAY = datetime(2026, 11, 30)
 TIMES = ["09:00", "12:00", "20:00"]
 
 
-# ── compute_window（纯函数） ─────────────────────────────────────
+# ── notify_window（纯函数） ──────────────────────────────────────
 
-def test_compute_window_noon():
+def test_notify_window_noon():
     now = MONDAY.replace(hour=12, minute=0)
-    start, end = compute_window(now, TIMES)
+    start, end = notify_window(now, TIMES)
     assert (start, end) == (MONDAY.replace(hour=9), now)
 
 
-def test_compute_window_monday_morning():
-    """周一 9:00 → 跨周末日历回溯到周日 20:00。"""
+def test_notify_window_monday_morning():
+    """周一 9:00 → 回溯跳过周末，起点为周五 20:00（周末新闻不丢）。"""
     now = MONDAY.replace(hour=9)
-    start, end = compute_window(now, TIMES)
-    assert start == datetime(2026, 11, 29, 20, 0)
+    start, end = notify_window(now, TIMES)
+    assert start == datetime(2026, 11, 27, 20, 0)
     assert end == now
 
 
-def test_compute_window_mid_morning():
+def test_notify_window_mid_morning():
     """手动触发落在非触发时刻（10:30）→ [09:00, 10:30)。"""
     now = MONDAY.replace(hour=10, minute=30)
-    start, end = compute_window(now, TIMES)
+    start, end = notify_window(now, TIMES)
     assert start == MONDAY.replace(hour=9)
 
 
-def test_compute_window_before_first_point():
+def test_notify_window_before_first_point():
     now = MONDAY.replace(hour=8)
-    start, end = compute_window(now, TIMES)
-    assert start == datetime(2026, 11, 29, 20, 0)
+    start, end = notify_window(now, TIMES)
+    assert start == datetime(2026, 11, 27, 20, 0)
 
 
-def test_compute_window_sorts_times():
+def test_notify_window_sorts_times():
     now = MONDAY.replace(hour=10, minute=30)
-    assert compute_window(now, ["20:00", "09:00", "12:00"]) \
-        == compute_window(now, TIMES)
+    assert notify_window(now, ["20:00", "09:00", "12:00"]) \
+        == notify_window(now, TIMES)
+
+
+def test_notify_window_weekdays_only_false_keeps_weekend():
+    """weekdays_only=False：周一 9:00 照日历回溯到周日 20:00。"""
+    now = MONDAY.replace(hour=9)
+    start, _ = notify_window(now, TIMES, weekdays_only=False)
+    assert start == datetime(2026, 11, 29, 20, 0)
 
 
 # ── 流水线（fake 依赖） ──────────────────────────────────────────
@@ -57,9 +64,12 @@ class FakeDB:
         self.items = items
         self.calls = []
 
-    def get_news_in_window(self, start, end, limit=30):
-        self.calls.append((start, end, limit))
-        return self.items
+    def get_news_in_window(self, start, end, limit=30,
+                           source_id_blacklist=None):
+        self.calls.append((start, end, limit, list(source_id_blacklist or [])))
+        # 与 SQL 同语义：黑名单在截断之前过滤
+        return [it for it in self.items
+                if it.get("source_id") not in (source_id_blacklist or [])]
 
 
 class FakeSend:
@@ -129,14 +139,14 @@ def _item(i=1, source_id="cls", source_name="财联社", heat=80, **over):
 
 
 def _notifier(db, send, config=None, client=None):
-    n = WeixinPushNotifier(config or _config(), db, send)
+    n = WeixinNewsNotifier(config or _config(), db, send)
     if client is not None:
         n._hub_factory = lambda cfg: FakeHub(client)
     return n
 
 
 def _freeze_now(monkeypatch, dt):
-    monkeypatch.setattr(push, "get_configured_time", lambda tz: dt)
+    monkeypatch.setattr(weixin_news, "get_configured_time", lambda tz: dt)
 
 
 @pytest.mark.asyncio
@@ -156,7 +166,8 @@ async def test_run_zero_items_silent(monkeypatch):
     db, send = FakeDB([]), FakeSend()
     result = await _notifier(db, send).run()
     assert result["success"] is True
-    assert db.calls == [("2026-11-30 09:00:00", "2026-11-30 12:00:00", 30)]
+    assert db.calls == [("2026-11-30 09:00:00", "2026-11-30 12:00:00",
+                         30, [])]
     assert send.sent == []
 
 
@@ -196,8 +207,8 @@ async def test_run_llm_failure_falls_back(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_run_blacklist_filters_before_send(monkeypatch):
-    """黑名单在 LLM 之前过滤：people 条目不进原料。"""
+async def test_run_blacklist_pushed_down_to_db(monkeypatch):
+    """黑名单经 get_news_in_window 下推：people 不进原料，db 收到名单。"""
     _freeze_now(monkeypatch, MONDAY.replace(hour=12))
     items = [_item(1, source_id="people", source_name="人民日报"),
              _item(2, source_id="cls", source_name="财联社")]
@@ -206,6 +217,7 @@ async def test_run_blacklist_filters_before_send(monkeypatch):
     await _notifier(db, send, _config(black_list=["people"]),
                     client=client).run()
     assert len(send.sent) == 1
+    assert db.calls[0][3] == ["people"]
     prompt = client.calls[0][0]["content"]
     assert "人民日报" not in prompt
     assert "标题2" in prompt

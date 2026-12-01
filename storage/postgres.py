@@ -1590,15 +1590,34 @@ class PostgreSQL:
                 return cur.fetchall()
 
     def get_news_in_window(
-        self, start: str, end: str, limit: int = 30
+        self, start: str, end: str, limit: int = 30,
+        *, source_id_blacklist: Optional[List[str]] = None,
+        include_distilled: bool = True,
     ) -> List[Dict[str, Any]]:
-        """增量窗口内的新闻（微信定时推送数据源）。
+        """时间窗口内的新闻（通用读路径，微信定时推送等调用方共用）。
 
         时间列取 ``COALESCE(crawled_at, created_at)``，窗口为
-        ``[start, end)``；按热度倒序（created_at 决胜）。LEFT JOIN
-        新鲜提炼行（content_hash 水合），给 LLM 汇总更好的原料；
-        无提炼行的条目照常返回（提炼字段为 NULL）。
+        ``[start, end)``；按热度倒序（created_at 决胜）。
+        *source_id_blacklist* 在 LIMIT **之前**过滤（下推 SQL，被过滤
+        源不占名额）；空列表不拼子句。*include_distilled* 时 LEFT JOIN
+        新鲜提炼行（content_hash 水合，stale 行不泄漏），附加
+        ``distill_summary / event_type / key_facts`` 三列；无提炼行的
+        条目照常返回（提炼字段为 NULL）。
         """
+        conditions = [
+            "COALESCE(crawled_at, created_at) >= %s",
+            "COALESCE(crawled_at, created_at) < %s",
+        ]
+        params: List[Any] = [start, end]
+        if source_id_blacklist:
+            conditions.append("NOT (source_id = ANY(%s))")
+            params.append(list(source_id_blacklist))
+
+        distilled_cols = (", d.summary AS distill_summary"
+                          ", d.event_type, d.key_facts"
+                          ) if include_distilled else ""
+        join = _DISTILLED_FRESH_LEFT if include_distilled else ""
+
         with self.get_conn() as conn:
             with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
                 cur.execute(
@@ -1606,16 +1625,14 @@ class PostgreSQL:
                                a.source_type, a.tier, a.priority, a.url,
                                a.mobile_url, a.summary, a.tags, a.heat_score,
                                a.sentiment_score, a.crawled_from,
-                               a.is_analyzed, a.published_at, a.created_at,
-                               d.summary AS distill_summary,
-                               d.event_type, d.key_facts
+                               a.is_analyzed, a.published_at, a.created_at
+                               {distilled_cols}
                         FROM news_articles a
-                        {_DISTILLED_FRESH_LEFT}
-                        WHERE COALESCE(crawled_at, created_at) >= %s
-                          AND COALESCE(crawled_at, created_at) < %s
+                        {join}
+                        WHERE {' AND '.join(conditions)}
                         ORDER BY heat_score DESC NULLS LAST, created_at DESC NULLS LAST
                         LIMIT %s""",
-                    (start, end, limit),
+                    params + [limit],
                 )
                 return cur.fetchall()
 

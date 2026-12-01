@@ -529,11 +529,11 @@ class WeixinBridge:
             if self.client is not None:
                 await self.client.close()
 
-    async def push_text(self, text: str) -> None:
+    async def notify_text(self, text: str) -> None:
         """主动推送文本给主人（owner_user_id），供定时推送 job 使用。
 
         通道未就绪（未登录/未轮询）抛 :class:`IlinkError`，由调用方
-        （WeixinPushNotifier.run）捕获记日志；分片沿用私聊回复的
+        （WeixinNewsNotifier.run）捕获记日志；分片沿用私聊回复的
         ``_split_message`` 语义。
         """
         owner = ""
