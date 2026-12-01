@@ -454,13 +454,6 @@
           });
           item.appendChild(title);
 
-          if (s.is_main) {
-            var badge = document.createElement('span');
-            badge.className = 'session-main-badge';
-            badge.textContent = '主';
-            item.appendChild(badge);
-          }
-
           var menuBtn = document.createElement('button');
           menuBtn.className = 'session-menu-btn';
           menuBtn.innerHTML = '<svg viewBox="0 0 24 24" fill="currentColor" width="16" height="16"><circle cx="5" cy="12" r="1.5"/><circle cx="12" cy="12" r="1.5"/><circle cx="19" cy="12" r="1.5"/></svg>';

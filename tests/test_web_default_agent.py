@@ -324,12 +324,36 @@ async def test_create_session_archives_old_main():
     resp = Response()
     result = await web_agent.create_session(StubRequest(state), resp)
     new_id = result["id"]
-    assert db.title_updates == [(7, "已归档")]
+    # 新主会话固定名"主会话"（首条消息不改名——哨兵只匹配"新会话"）
+    assert db.created == [(new_id, "主会话")]
+    # 空旧主会话直接删除，不产生"已归档"壳子
+    assert db.deleted == [7]
+    assert db.title_updates == []
     assert db.set_main_calls == [new_id]
     assert factory.default_session_id == new_id
     assert factory.default_agent is not old_agent, "默认助手必须重建绑定新会话"
     assert factory.default_agent.activated == [str(new_id)]
     assert 7 not in web_agent._sessions, "旧主会话 web 运行时必须销毁"
+
+
+@pytest.mark.asyncio
+async def test_create_session_titles_nonempty_old_main():
+    """旧主会话有消息 → 照旧 title 改写保留（不删除）。"""
+    class _ChattyDB(FakeDB):
+        def get_first_user_message(self, sid, exclude_prefix=""):
+            return "聊聊最近的AI新闻"
+
+    db = _ChattyDB()
+    factory = FakeFactory()
+    _wire_default(factory, db)
+    state = _state(db, factory)
+    web_agent._sessions[7] = ChatSession(session_id=7, db=db)
+
+    resp = Response()
+    result = await web_agent.create_session(StubRequest(state), resp)
+    assert db.deleted == [], "有消息的旧主会话不删除"
+    assert db.title_updates == [(7, "聊聊最近的AI新闻")]
+    assert factory.default_session_id == result["id"]
 
 
 @pytest.mark.asyncio

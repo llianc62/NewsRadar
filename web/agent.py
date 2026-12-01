@@ -502,8 +502,13 @@ async def create_session(request: Request, response: Response):
     """新建会话 = 旧主会话归档 + 新会话升主（锁内，防与在跑轮劈叉）。"""
     db = request.app.state.db
     factory = getattr(request.app.state, "agent_factory", None)
-    session_id = db.create_agent_session()
-    if factory is not None and getattr(factory, "default_agent", None):
+    becomes_main = (factory is not None
+                    and getattr(factory, "default_agent", None))
+    # 升主的新会话固定名"主会话"（与 daemon 启动路径一致；
+    # save_agent_message 改名哨兵只匹配"新会话"，不会被首条消息改名）
+    session_id = db.create_agent_session("主会话" if becomes_main
+                                         else "新会话")
+    if becomes_main:
         async with factory.default_lock:
             old_id = factory.default_session_id
             await archive_default_agent(factory, db, session_id)
