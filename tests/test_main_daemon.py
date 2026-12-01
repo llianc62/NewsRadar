@@ -180,3 +180,54 @@ def _append_order(order, label):
     async def _fn():
         order.append(label)
     return _fn
+
+# ── WeixinNotify 定时注册（weixin.notifier 接线） ────────────────
+
+def _push_daemon(weixin_cfg):
+    from daemon import TaskScheduler
+    from main import NewsRadarDaemon
+
+    daemon = object.__new__(NewsRadarDaemon)
+    daemon.db = MagicMock()
+    daemon._scheduler = TaskScheduler()
+    daemon._agent_factory = MagicMock()
+    daemon.config = {
+        "app": {"timezone": "Asia/Shanghai"},
+        "notification": {"black_list": []},
+        "weixin": weixin_cfg,
+        "agent": {"models": {"distill": {"protocol": "openai",
+                                         "model": "m", "api_key": "k"}}},
+    }
+    return daemon
+
+
+class _StubBridge:
+    async def notify_text(self, text):
+        raise AssertionError("测试只注册，不执行")
+
+
+def test_weixin_push_not_registered_when_notifier_disabled():
+    daemon = _push_daemon({"enabled": True, "max_message_chars": 3000,
+                           "notifier": {"enabled": False,
+                                        "times": ["09:00"]}})
+    daemon._register_weixin_notify(_StubBridge())
+    assert not daemon._scheduler.has("WeixinNotify")
+
+
+def test_weixin_push_not_registered_when_times_empty():
+    daemon = _push_daemon({"enabled": True, "max_message_chars": 3000,
+                           "notifier": {"enabled": True, "times": []}})
+    daemon._register_weixin_notify(_StubBridge())
+    assert not daemon._scheduler.has("WeixinNotify")
+
+
+def test_weixin_push_registered_with_times():
+    daemon = _push_daemon({"enabled": True, "max_message_chars": 3000,
+                           "notifier": {"enabled": True,
+                                        "times": ["09:00", "12:00", "20:00"]}})
+    daemon._register_weixin_notify(_StubBridge())
+    entry = daemon._scheduler._jobs["WeixinNotify"]
+    assert entry["times"] == ["09:00", "12:00", "20:00"]
+    assert entry["interval_min"] is None
+    import asyncio
+    assert asyncio.iscoroutinefunction(entry["job"])
