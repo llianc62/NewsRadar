@@ -340,3 +340,32 @@ class TestGetNewsInWindow:
         db.get_news_in_window("2026-12-01 09:00:00", "2026-12-01 12:00:00")
         _, params = capture_sql(mock_cursor)
         assert params[-1] == 30
+
+    def test_blacklist_in_where_before_limit(self, db, mock_cursor):
+        """黑名单必须下推 SQL 且位于 ORDER BY/LIMIT 之前（不占 LIMIT 名额）。"""
+        mock_cursor.fetchall.return_value = []
+        db.get_news_in_window("2026-12-01 09:00:00", "2026-12-01 12:00:00",
+                              limit=15, source_id_blacklist=["people", "ifanr"])
+        sql, params = capture_sql(mock_cursor)
+        assert "NOT (source_id = ANY(%s))" in sql
+        assert sql.index("NOT (source_id = ANY(%s))") < sql.index("ORDER BY")
+        assert params == ["2026-12-01 09:00:00", "2026-12-01 12:00:00",
+                          ["people", "ifanr"], 15]
+
+    def test_empty_blacklist_omits_clause(self, db, mock_cursor):
+        """空黑名单不拼 ANY 子句（避免空数组的类型推断问题）。"""
+        mock_cursor.fetchall.return_value = []
+        db.get_news_in_window("2026-12-01 09:00:00", "2026-12-01 12:00:00",
+                              source_id_blacklist=[])
+        sql, params = capture_sql(mock_cursor)
+        assert "ANY(%s)" not in sql
+        assert params == ["2026-12-01 09:00:00", "2026-12-01 12:00:00", 30]
+
+    def test_include_distilled_false_omits_join(self, db, mock_cursor):
+        """include_distilled=False：通用调用方不需要提炼行时不带 JOIN/列。"""
+        mock_cursor.fetchall.return_value = []
+        db.get_news_in_window("2026-12-01 09:00:00", "2026-12-01 12:00:00",
+                              include_distilled=False)
+        sql, _ = capture_sql(mock_cursor)
+        assert "news_distilled" not in sql
+        assert "distill_summary" not in sql

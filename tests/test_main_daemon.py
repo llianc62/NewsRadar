@@ -201,7 +201,7 @@ def _push_daemon(weixin_cfg):
 
 
 class _StubBridge:
-    async def push_text(self, text):
+    async def notify_text(self, text):
         raise AssertionError("测试只注册，不执行")
 
 
@@ -209,14 +209,14 @@ def test_weixin_push_not_registered_when_notifier_disabled():
     daemon = _push_daemon({"enabled": True, "max_message_chars": 3000,
                            "notifier": {"enabled": False,
                                         "times": ["09:00"]}})
-    daemon._register_weixin_push(_StubBridge())
+    daemon._register_weixin_notify(_StubBridge())
     assert not daemon._scheduler.has("WeixinPush")
 
 
 def test_weixin_push_not_registered_when_times_empty():
     daemon = _push_daemon({"enabled": True, "max_message_chars": 3000,
                            "notifier": {"enabled": True, "times": []}})
-    daemon._register_weixin_push(_StubBridge())
+    daemon._register_weixin_notify(_StubBridge())
     assert not daemon._scheduler.has("WeixinPush")
 
 
@@ -224,7 +224,7 @@ def test_weixin_push_registered_with_times():
     daemon = _push_daemon({"enabled": True, "max_message_chars": 3000,
                            "notifier": {"enabled": True,
                                         "times": ["09:00", "12:00", "20:00"]}})
-    daemon._register_weixin_push(_StubBridge())
+    daemon._register_weixin_notify(_StubBridge())
     entry = daemon._scheduler._jobs["WeixinPush"]
     assert entry["times"] == ["09:00", "12:00", "20:00"]
     assert entry["interval_min"] is None

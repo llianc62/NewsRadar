@@ -371,34 +371,34 @@ def test_configured_agent_id_sets_channel_default(tmp_path: Path):
     asyncio.run(run())
 
 
-# ── push_text（定时推送主动发送口） ──────────────────────────────
+# ── notify_text（定时推送主动发送口） ─────────────────────────────
 
 @pytest.mark.asyncio
-async def test_push_text_splits_long_messages(tmp_path: Path):
+async def test_notify_text_splits_long_messages(tmp_path: Path):
     """超长文本分片发送：7000 字 / 上限 3000 → 3 次 send_text。"""
     from agent.weixin import IlinkError  # noqa: F401 — 确认可导入
 
     bridge = _make_bridge(tmp_path, FakeDB(), FakeFactory())
-    await bridge.push_text("行\n" * 3500)  # 7000 chars
+    await bridge.notify_text("行\n" * 3500)  # 7000 chars
     assert len(bridge.client.sent) == 3
     assert all(len(c["text"]) <= 3000 for c in bridge.client.sent)
 
 
 @pytest.mark.asyncio
-async def test_push_text_sends_to_owner(tmp_path: Path):
+async def test_notify_text_sends_to_owner(tmp_path: Path):
     bridge = _make_bridge(tmp_path, FakeDB(), FakeFactory())
-    await bridge.push_text("早报 · 3 条")
+    await bridge.notify_text("早报 · 3 条")
     assert len(bridge.client.sent) == 1
     assert bridge.client.sent[0]["recipient"] == OWNER
     assert bridge.client.sent[0]["text"] == "早报 · 3 条"
 
 
 @pytest.mark.asyncio
-async def test_push_text_no_client_raises(tmp_path: Path):
+async def test_notify_text_no_client_raises(tmp_path: Path):
     """通道未就绪（未登录）必须抛 IlinkError，由 job 捕获记日志。"""
     from agent.weixin import IlinkError
 
     bridge = _make_bridge(tmp_path, FakeDB(), FakeFactory())
     bridge.client = None
     with pytest.raises(IlinkError, match="未就绪"):
-        await bridge.push_text("hi")
+        await bridge.notify_text("hi")
