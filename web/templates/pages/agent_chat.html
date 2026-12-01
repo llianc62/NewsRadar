@@ -454,6 +454,13 @@
           });
           item.appendChild(title);
 
+          if (s.is_main) {
+            var badge = document.createElement('span');
+            badge.className = 'session-main-badge';
+            badge.textContent = '主';
+            item.appendChild(badge);
+          }
+
           var menuBtn = document.createElement('button');
           menuBtn.className = 'session-menu-btn';
           menuBtn.innerHTML = '<svg viewBox="0 0 24 24" fill="currentColor" width="16" height="16"><circle cx="5" cy="12" r="1.5"/><circle cx="12" cy="12" r="1.5"/><circle cx="19" cy="12" r="1.5"/></svg>';
@@ -620,14 +627,15 @@
   // ── 初始化 ──
   async function init() {
     try {
-      var resp = await fetch('/api/agent/sessions?page=1&page_size=1');
+      var resp = await fetch('/api/agent/sessions?page=1&page_size=20');
       var data = await resp.json();
-      if (data.sessions && data.sessions.length > 0) {
-        sessionId = data.sessions[0].id;
-        // 高亮第一个会话
-        var items = document.querySelectorAll('.session-list-item');
-        if (items.length) items[0].classList.add('active');
-        // 复用现有会话(历史由 WS snapshot 渲染)
+      var sessions = data.sessions || [];
+      // 优先打开主会话（三端共享的常驻会话），无主回退首条
+      var main = sessions.find(function(s) { return s.is_main; });
+      if (main) {
+        sessionId = main.id;
+      } else if (sessions.length > 0) {
+        sessionId = sessions[0].id;
       } else {
         await createSession();
       }
