@@ -17,8 +17,9 @@ would shadow this module under the same ``config`` name.
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 import yaml
 
@@ -340,7 +341,46 @@ def _load_weixin_config(raw: Dict) -> Dict:
         "model": _get_env_str("WEIXIN_MODEL") or weixin.get("model", "quick"),
         "max_message_chars": _get_env_int("WEIXIN_MAX_MESSAGE_CHARS")
         or weixin.get("max_message_chars", 3000),
+        "notifier": _load_weixin_notifier_config(weixin),
     }
+
+
+def _load_weixin_notifier_config(weixin: Dict) -> Dict:
+    """归一化 weixin.notifier 定时推送子段（暂无 env 覆盖）。
+
+    只做类型归一；times 格式与 model 档位校验在 load_config 主体
+    （需 agent.models，且仅在 enabled 时才拒绝无效值）。
+    """
+    notifier = weixin.get("notifier", {}) or {}
+    times = notifier.get("times", []) or []
+    if not isinstance(times, list):
+        times = [times]
+    return {
+        "enabled": bool(notifier.get("enabled", False)),
+        "times": [str(t).strip() for t in times if str(t).strip()],
+        "weekdays_only": bool(notifier.get("weekdays_only", True)),
+        "model": str(notifier.get("model", "distill") or "distill"),
+        "max_items": int(notifier.get("max_items", 30) or 30),
+    }
+
+
+_TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+
+
+def _validate_weixin_notifier(config: Dict) -> None:
+    """enabled 时校验 times 格式与 model 档位（fail fast，拒绝坏配置上 daemon）。"""
+    notifier = config["weixin"]["notifier"]
+    if not notifier["enabled"]:
+        return
+    for t in notifier["times"]:
+        if not _TIME_RE.match(t):
+            raise ValueError(
+                f"weixin.notifier.times 含非法时刻 {t!r}（须为 HH:MM，"
+                f"如 \"09:00\"）")
+    if notifier["model"] not in config["agent"]["models"]:
+        raise ValueError(
+            f"weixin.notifier.model={notifier['model']!r} 不是 agent.models "
+            f"已有档位（可选: {', '.join(config['agent']['models'])}）")
 
 
 # =========================================================================
@@ -381,6 +421,7 @@ def load_config(path: str = "config/config.yaml") -> Dict[str, Any]:
         "weixin": _load_weixin_config(raw),
     }
 
+    _validate_weixin_notifier(config)
     _print_config_sources(config)
     return config
 
