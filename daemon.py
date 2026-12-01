@@ -17,9 +17,34 @@ Channel 模式（Go-style signal + data carrier）::
 import asyncio
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, time, timedelta
 from typing import Any, Callable
 
 _DRAIN_TIMEOUT = 5  # 关闭时等运行中 job 落完 persist 的上界（秒）
+
+# times 模式的时钟时区（与 config app.timezone 对齐；本机即上海时区）
+_SCHEDULER_TIMEZONE = "Asia/Shanghai"
+
+
+def _parse_times(times: list[str]) -> list[time]:
+    """解析去重排序后的 HH:MM 列表（乱序/重复输入安全）。"""
+    parsed = sorted({time.fromisoformat(t) for t in times})
+    return parsed
+
+
+def next_trigger(now: datetime, times: list[str]) -> datetime:
+    """此刻之后 *times* 中最早的触发时刻；今天都过了取明天第一个。
+
+    与 *now* 同 tzinfo 返回（naive 进 naive 出）。
+    """
+    points = _parse_times(times)
+    naive = now.replace(tzinfo=None)
+    for day in (naive.date(), naive.date() + timedelta(days=1)):
+        for point in points:
+            candidate = datetime.combine(day, point)
+            if candidate > naive:
+                return candidate.replace(tzinfo=now.tzinfo)
+    raise ValueError("times 为空，无法计算下一触发时刻")
 
 
 class TaskScheduler:
@@ -59,14 +84,24 @@ class TaskScheduler:
 
     # ── 注册与查询 ───────────────────────────────────────────────
 
-    def register(self, name: str, job: Callable, interval_min: int) -> None:
-        """注册周期任务。*job* 为返回 dict 的 async callable，
-        启动后每 *interval_min* 分钟定时执行，也可 trigger() 手动执行。"""
+    def register(self, name: str, job: Callable,
+                 interval_min: int | None = None,
+                 times: list[str] | None = None) -> None:
+        """注册周期任务。*job* 为返回 dict 的 async callable，也可 trigger() 手动执行。
+
+        ``interval_min``（每 N 分钟）与 ``times``（每日定点 HH:MM 列表）
+        二选一，都传或都不传报 ValueError。times 模式只管时刻——工作日
+        判断等业务语义由 job 自行处理。
+        """
+        if (interval_min is None) == (times is None):
+            raise ValueError(
+                f"register({name!r}): interval_min 与 times 必须二选一")
         self._jobs[name] = {
             "queue": asyncio.Queue(),
             "lock": asyncio.Lock(),
             "job": job,
             "interval_min": interval_min,
+            "times": times,
         }
 
     def has(self, name: str) -> bool:
@@ -165,10 +200,25 @@ class TaskScheduler:
     # ── Timer ────────────────────────────────────────────────────
 
     async def _timer(self, name: str, entry: dict) -> None:
-        """每 interval_min 分钟 put None 唤醒 Worker。
+        """按注册模式定时 put None 唤醒 Worker。
 
+        interval 模式：每 N 分钟。times 模式：睡到列表中下一个定点
+        时刻（时区 ``_SCHEDULER_TIMEZONE``，不跳周末——业务判断在 job）。
         lock 持有中（上一轮还没跑完）则跳过本次 put。
         """
+        if entry.get("times") is not None:
+            print(f"[Timer/{name}] daily at {', '.join(entry['times'])}")
+            from utils import get_configured_time
+
+            while not self._shutdown_event.is_set():
+                now = get_configured_time(_SCHEDULER_TIMEZONE)
+                nxt = next_trigger(now, entry["times"])
+                await self._sleep_or_shutdown((nxt - now).total_seconds())
+                if not self._shutdown_event.is_set() \
+                        and not entry["lock"].locked():
+                    await entry["queue"].put(None)
+            return
+
         print(f"[Timer/{name}] every {entry['interval_min']} min")
         while not self._shutdown_event.is_set():
             await self._sleep_or_shutdown(entry["interval_min"] * 60)
