@@ -35,7 +35,13 @@ def _new_group(name: Optional[str]) -> Dict[str, Any]:
         "filter_words": [],
         "required_words": [],
         "max_count": 0,
+        "special": False,
     }
+
+
+# 区段标记（非词组）：[SPECIAL_GROUPS] 之后的组标记为特别关注，
+# [WORD_GROUPS] / [GLOBAL_FILTER] 切回普通词组。
+_SECTION_MARKERS = {"SPECIAL_GROUPS", "WORD_GROUPS"}
 
 
 def _group_has_content(group: Dict[str, Any]) -> bool:
@@ -69,6 +75,7 @@ def load_frequency_words(
     word_groups: List[Dict[str, Any]] = []
     global_filters: List[str] = []
     current_group: Optional[Dict[str, Any]] = None
+    current_special = False
 
     try:
         with open(filepath, "r", encoding="utf-8") as f:
@@ -92,7 +99,15 @@ def load_frequency_words(
         # ── Group header: [Group Name] ────────────────────────────
         if line.startswith("[") and line.endswith("]"):
             group_name = line[1:-1].strip()
+            if group_name in _SECTION_MARKERS:
+                # 区段标记：切换解析状态，本身不产生组
+                current_special = group_name == "SPECIAL_GROUPS"
+                current_group = None
+                continue
+            if group_name == "GLOBAL_FILTER":
+                current_special = False  # 区段边界回普通词组
             current_group = _new_group(group_name)
+            current_group["special"] = current_special
             word_groups.append(current_group)
             continue
 
@@ -105,6 +120,7 @@ def load_frequency_words(
         # ── Start anonymous group if needed ───────────────────────
         if current_group is None:
             current_group = _new_group(None)
+            current_group["special"] = current_special
             word_groups.append(current_group)
 
         # ── @N — max item count for group ─────────────────────────
