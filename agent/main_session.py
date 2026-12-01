@@ -37,11 +37,16 @@ class MainSessionRuntime:
 
 
 async def ensure_main(rt: MainSessionRuntime) -> int:
-    """定位或创建主会话，必要时重建主 agent。返回主会话 id。"""
-    main = rt.db.get_main_session()
+    """定位或创建主会话，必要时重建主 agent。返回主会话 id。
+
+    psycopg2 阻塞调用走 ``to_thread``（对齐代码库其他 DB 调用，
+    连接池紧张时不卡事件循环）。
+    """
+    main = await asyncio.to_thread(rt.db.get_main_session)
     if main is None:
-        session_id = rt.db.create_agent_session("主会话")
-        rt.db.set_main_session(session_id)
+        session_id = await asyncio.to_thread(
+            rt.db.create_agent_session, "主会话")
+        await asyncio.to_thread(rt.db.set_main_session, session_id)
     else:
         session_id = int(main["id"])
     changed = session_id != rt.session_id
