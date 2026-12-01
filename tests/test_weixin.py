@@ -544,3 +544,23 @@ async def test_switch_to_deleted_role_routes_back_clean(tmp_path: Path):
     assert db.defn_lookups == 1, "下一轮不得重复查失效角色"
     assert db.saved[-1] == (7, "user", "你好", DEFAULT_ASSISTANT_ID)
     assert bridge.client.sent[-1]["text"] == "主回复"
+
+
+@pytest.mark.asyncio
+async def test_main_turn_sends_outside_lock(tmp_path: Path):
+    """锁内只收流；网络发送（每片 15s 超时）必须在锁外，不阻塞 web/推送轮。"""
+    db, factory = FakeDB(), FakeFactory()
+    rt = _main_rt(tmp_path, db, factory)
+    bridge = _make_main_bridge(tmp_path, db, factory, rt)
+
+    lock_states: list[bool] = []
+    orig_send = bridge.client.send_text
+
+    async def spy_send(**kwargs):
+        lock_states.append(rt.lock.locked())
+        await orig_send(**kwargs)
+
+    bridge.client.send_text = spy_send
+    await bridge._handle_message(_msg("你好"))
+    assert bridge.client.sent, "应有回复发送"
+    assert not any(lock_states), "send_text 不得在 rt.lock 内执行"

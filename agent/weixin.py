@@ -769,7 +769,7 @@ class WeixinBridge:
 
     async def _main_turn(self, sender_id: str, defn_id: str,
                           text: str, context_token: str) -> None:
-        """主会话模式对话轮:锁内 user 落库 → 主/角色 agent 回复 → 分片发送。"""
+        """主会话模式对话轮:锁内落库+收流,锁外分片发送(网络不占锁)。"""
         rt = self._main_rt
         session_id = rt.session_id
         if defn_id:
@@ -796,12 +796,13 @@ class WeixinBridge:
                 model_name=self._resolve_model_name(),
             ):
                 parts.append(token)
-            reply = _plain_text("".join(parts)) or "我暂时没有生成可发送的回复。"
-            max_chars = max(200, int(self.config.get("max_message_chars", 3000)))
-            for chunk in _split_message(reply, max_chars):
-                await self.client.send_text(
-                    recipient=sender_id, text=chunk, context_token=context_token,
-                )
+        # 发送在锁外（每片网络 15s 超时,锁内会阻塞 web/推送轮;同推送轮做法）
+        reply = _plain_text("".join(parts)) or "我暂时没有生成可发送的回复。"
+        max_chars = max(200, int(self.config.get("max_message_chars", 3000)))
+        for chunk in _split_message(reply, max_chars):
+            await self.client.send_text(
+                recipient=sender_id, text=chunk, context_token=context_token,
+            )
         extractor = getattr(self.agent_factory, "memory_extractor", None)
         if extractor is not None:
             extractor.poke("weixin", session_id)
