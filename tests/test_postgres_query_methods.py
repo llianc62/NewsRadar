@@ -369,3 +369,55 @@ class TestGetNewsInWindow:
         sql, _ = capture_sql(mock_cursor)
         assert "news_distilled" not in sql
         assert "distill_summary" not in sql
+
+
+class TestHotNewsSearchDistilled:
+    """search 命中文本覆盖新鲜提炼行 summary/key_facts（仅 search 时挂 JOIN）。"""
+
+    def test_recent_news_cjk_search_joins_distilled(self, db, mock_cursor):
+        mock_cursor.fetchall.return_value = []
+        db.get_recent_news(search="量子")
+        sql, params = capture_sql(mock_cursor)
+        assert "LEFT JOIN news_distilled" in sql
+        assert "COALESCE(d.summary, '')" in sql
+        assert "COALESCE(d.key_facts::text, '')" in sql
+        assert "ILIKE" in sql  # 中文走 ILIKE 分支
+        assert "%量子%" in params
+
+    def test_recent_news_ascii_search_joins_distilled(self, db, mock_cursor):
+        mock_cursor.fetchall.return_value = []
+        db.get_recent_news(search="rally")
+        sql, _ = capture_sql(mock_cursor)
+        assert "plainto_tsquery" in sql  # 非中文走 tsvector 分支
+        assert "LEFT JOIN news_distilled" in sql
+        assert "COALESCE(d.key_facts::text, '')" in sql
+
+    def test_recent_news_no_search_no_join(self, db, mock_cursor):
+        mock_cursor.fetchall.return_value = []
+        db.get_recent_news()
+        sql, _ = capture_sql(mock_cursor)
+        assert "news_distilled" not in sql
+
+    def test_recent_news_keywords_only_prefixed_no_join(self, db, mock_cursor):
+        """keyword 分支列引用带 a. 前缀（防 JOIN 在场时 summary 歧义）。"""
+        mock_cursor.fetchall.return_value = []
+        db.get_recent_news(keywords=["稀土"])
+        sql, _ = capture_sql(mock_cursor)
+        assert "news_distilled" not in sql
+        assert "array_to_string(a.tags, ' ')) ILIKE" in sql
+
+    def test_news_count_cjk_search_joins_distilled(self, db, mock_cursor):
+        mock_cursor.fetchone.return_value = [1]
+        db.get_news_count(search="量子")
+        sql, params = capture_sql(mock_cursor)
+        assert "LEFT JOIN news_distilled" in sql
+        assert "COALESCE(d.summary, '')" in sql
+        assert "COALESCE(d.key_facts::text, '')" in sql
+        assert "ILIKE" in sql
+        assert "%量子%" in params
+
+    def test_news_count_no_search_no_join(self, db, mock_cursor):
+        mock_cursor.fetchone.return_value = [0]
+        db.get_news_count()
+        sql, _ = capture_sql(mock_cursor)
+        assert "news_distilled" not in sql
