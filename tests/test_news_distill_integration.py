@@ -448,3 +448,58 @@ class TestCrawlerDistillChain:
                     " WHERE task_type = 'distill' AND context->>'url' = %s"
                     " AND status = 'pending'", (url,))
                 assert cur.fetchone()[0] == 1
+
+
+@pytest.mark.integration
+class TestHotNewsSearchCoversDistilled:
+    """hot-news 搜索命中文本覆盖新鲜提炼行 summary/key_facts（spec:
+    docs/specs/2026-12-02-hot-news-search-distilled.md）。搜索词带唯一尾标
+    X7q 防库内其他数据串扰。
+    """
+
+    def test_cjk_word_only_in_distilled_summary(self, pg_db):
+        url = URL_PREFIX + "search-cjk-summary"
+        _insert_article(pg_db, url)  # 默认 title/summary/content 均不含该词
+        _insert_distilled(pg_db, url, "正文内容",
+                          summary="某团队实现量子纠错突破X7q")
+
+        word = "量子纠错突破X7q"
+        rows = pg_db.get_recent_news(search=word)
+        assert any(r["url"] == url for r in rows)
+        assert pg_db.get_news_count(search=word) == 1
+
+    def test_cjk_word_only_in_key_facts(self, pg_db):
+        url = URL_PREFIX + "search-cjk-facts"
+        _insert_article(pg_db, url)
+        _insert_distilled(pg_db, url, "正文内容",
+                          key_facts=["深海锂矿储量X7q创新高"])
+
+        rows = pg_db.get_recent_news(search="深海锂矿储量X7q创新高")
+        assert any(r["url"] == url for r in rows)
+
+    def test_stale_hash_distilled_not_matched(self, pg_db):
+        """refetch 后 hash 失配的提炼行不给假命中。"""
+        url = URL_PREFIX + "search-stale"
+        _insert_article(pg_db, url)
+        _insert_distilled(pg_db, url, "完全不同的正文",  # hash 失配
+                          summary="哈希失配X7q被发现")
+
+        assert pg_db.get_news_count(search="哈希失配X7q") == 0
+
+    def test_ascii_word_only_in_distilled_summary(self, pg_db):
+        url = URL_PREFIX + "search-ascii"
+        _insert_article(pg_db, url)  # 主表三字段纯中文
+        _insert_distilled(pg_db, url, "正文内容",
+                          summary="supply chain disruption reported")
+
+        rows = pg_db.get_recent_news(search="disruption")
+        assert any(r["url"] == url for r in rows)  # tsvector 分支
+
+    def test_no_distilled_row_main_title_still_matches(self, pg_db):
+        """回归：无提炼行、词只在主表标题 → 照常命中（LEFT JOIN 不破坏主路径）。"""
+        url = URL_PREFIX + "search-main-only"
+        _insert_article(pg_db, url, title="独家财报解读X7q")
+        # 不插提炼行
+
+        rows = pg_db.get_recent_news(search="独家财报解读X7q")
+        assert any(r["url"] == url for r in rows)

@@ -49,7 +49,7 @@ class TestFilterDefaults:
         db.get_recent_news(keywords=["芯片"])
         sql, params = capture_sql(mock_cursor)
         assert "ILIKE" in sql
-        assert "array_to_string(tags, ' ')" in sql
+        assert "array_to_string(a.tags, ' ')" in sql
         assert "%芯片%" in params
 
     def test_date_from_filter(self, db, mock_cursor):
@@ -81,7 +81,7 @@ class TestFilterDefaults:
         assert "category = %s" in sql
         assert "sentiment_score >= 67" in sql
         assert "ILIKE" in sql
-        assert "array_to_string(tags, ' ')" in sql
+        assert "array_to_string(a.tags, ' ')" in sql
         assert "plainto_tsquery" in sql  # "AI" 不含 CJK → FTS
         assert "published_at" in sql
         # params 包含所有过滤值
