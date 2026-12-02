@@ -63,7 +63,7 @@
       <span class="deck-filter-label">层级</span>
       <div class="tier-segments">
         {% for t in tier_labels %}
-        <a href="?page=1&date_from={{ current_date_from }}&date_to={{ current_date_to }}&page_size={{ current_page_size }}{% if t.tier > 0 %}&tier={{ t.tier }}{% endif %}{% if current_sentiment %}&sentiment={{ current_sentiment }}{% endif %}{% for kw in current_keywords %}&keyword={{ kw }}{% endfor %}"
+        <a href="?page=1&date_from={{ current_date_from }}&date_to={{ current_date_to }}&page_size={{ current_page_size }}{% if t.tier > 0 %}&tier={{ t.tier }}{% endif %}{% if current_sentiment %}&sentiment={{ current_sentiment }}{% endif %}{% for kw in current_keywords %}&keyword={{ kw }}{% endfor %}{% for s in current_sources %}&source={{ s }}{% endfor %}"
            class="tier-seg{% if (t.tier == 0 and not current_tier) or (t.tier == current_tier) %} active{% endif %}">
           <span class="tier-seg-name">{{ t.label }}</span>
           <span class="tier-seg-count">{{ t.count }} 条</span>
@@ -72,12 +72,25 @@
       </div>
     </div>
 
+    <!-- Sources -->
+    <div class="deck-filter-section">
+      <span class="deck-filter-label">新闻源</span>
+      <div class="keyword-scroll-wrap">
+        <div class="keyword-scroll">
+          {% for s in source_options %}
+          <button onclick="toggleSource('{{ s.source_id }}')"
+             class="keyword-tag{% if s.source_id in current_sources %} active{% endif %}">{{ s.source_name }} <span class="tier-seg-count">{{ s.cnt }}</span></button>
+          {% endfor %}
+        </div>
+      </div>
+    </div>
+
     <!-- Sentiment -->
     <div class="deck-filter-section">
       <span class="deck-filter-label">情绪</span>
       <div class="sentiment-toggles">
         {% for s in sentiment_toggles %}
-        <a href="?page=1&date_from={{ current_date_from }}&date_to={{ current_date_to }}&page_size={{ current_page_size }}{% if current_tier %}&tier={{ current_tier }}{% endif %}{% if s.value != current_sentiment %}&sentiment={{ s.value }}{% endif %}{% for kw in current_keywords %}&keyword={{ kw }}{% endfor %}"
+        <a href="?page=1&date_from={{ current_date_from }}&date_to={{ current_date_to }}&page_size={{ current_page_size }}{% if current_tier %}&tier={{ current_tier }}{% endif %}{% if s.value != current_sentiment %}&sentiment={{ s.value }}{% endif %}{% for kw in current_keywords %}&keyword={{ kw }}{% endfor %}{% for s in current_sources %}&source={{ s }}{% endfor %}"
            class="sent-toggle {{ s.css_class }}{% if s.value == current_sentiment %} active{% endif %}">
           <span class="sent-dot"></span> {{ s.label }} <span class="sent-count">{{ s.count }}</span>
         </a>
@@ -161,6 +174,25 @@ function toggleKeyword(tag) {
   // 重建 params
   params.delete('keyword');
   keywords.forEach(function(kw) { params.append('keyword', kw); });
+  params.set('page', '1');
+  window.location.search = params.toString();
+}
+
+// ── 新闻源多选 toggle ──
+function toggleSource(sid) {
+  var params = new URLSearchParams(window.location.search);
+  var sources = params.getAll('source');
+  var idx = sources.indexOf(sid);
+  if (idx >= 0) {
+    // 已选中 → 移除
+    sources.splice(idx, 1);
+  } else {
+    // 未选中 → 添加
+    sources.push(sid);
+  }
+  // 重建 params
+  params.delete('source');
+  sources.forEach(function(s) { params.append('source', s); });
   params.set('page', '1');
   window.location.search = params.toString();
 }
