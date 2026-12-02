@@ -194,13 +194,17 @@ class ImageProcessor:
         if self._stop_event is not None and self._stop_event.is_set():
             return None  # 关闭信号：排队中的图片不再下载
 
+        # 协议相对 URL（//i2.chinanews.com.cn/…）仅在下载时补全协议；
+        # 返回映射的 key 保持原始字符串，供调用方做正文替换。
+        fetch_url = "https:" + url if url.startswith("//") else url
+
         # Phase 1: HTTP download with retry
         extra_headers: Dict[str, str] = {}
         if referer:
             extra_headers["Referer"] = referer
 
         resp, error = http_get_with_retry(
-            self.session, url, timeout=30, label=url,
+            self.session, fetch_url, timeout=30, label=fetch_url,
             headers=extra_headers if extra_headers else None,
             stop_event=self._stop_event,
         )
