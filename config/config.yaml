@@ -17,7 +17,7 @@ crawler:
     timeout: 30
     url: "https://newsnow.busiyi.world/api/s"
     sources:
-      # ═══ T1 主流财经 (80-90) ═══
+      # ═══ T1 金融理财 (80-90) ═══
       - id: "wallstreetcn-hot"
         name: "华尔街见闻"
         tier: 1
@@ -39,11 +39,7 @@ crawler:
         tier: 1
         priority: 82
 
-      # ═══ T2 综合新闻 (60-79) ═══
-      - id: "thepaper"
-        name: "澎湃新闻"
-        tier: 3
-        priority: 58
+      # ═══ T2 官方新闻 (60-79) ═══
       # - id: "zaobao"
       #   name: "联合早报"
       #   tier: 2
@@ -52,18 +48,22 @@ crawler:
         name: "参考新闻"
         tier: 2
         priority: 73
+
+      # ═══ T3 综合热点 (40-59) ═══
+      - id: "thepaper"
+        name: "澎湃新闻"
+        tier: 3
+        priority: 58
       - id: "ifeng"
         name: "凤凰网"
         tier: 3
         priority: 56
 
-      # ═══ T3 垂直深度 (40-59) ═══
+      # ═══ T4 社区内容 (20-39) ═══
       - id: "juejin"
         name: "稀土掘金"
         tier: 4
         priority: 38
-
-      # ═══ T4 内容资讯 (20-39) ═══
       - id: "sspai"
         name: "少数派"
         tier: 4
@@ -77,7 +77,7 @@ crawler:
     enabled: true
     timeout: 30
     sources:
-      # ═══ T1 主流财经 (80-90) ═══
+      # ═══ T1 金融理财 (80-90) ═══
       - id: "csrc-news"
         name: "证监会"
         url: "https://rsshub.rssforever.com/gov/csrc/news"
@@ -107,7 +107,7 @@ crawler:
         enabled: false          # feed 已停止更新
         max_age_days: 1
 
-      # ═══ T2 综合新闻 (60-79) ═══
+      # ═══ T2 官方新闻 (60-79) ═══
       - id: "people"
         name: "人民日报"
         url: "https://rsshub.rssforever.com/people"
@@ -207,7 +207,7 @@ crawler:
         enabled: true
         max_age_days: 0
 
-      # ═══ T3 垂直深度 (40-59) ═══
+      # ═══ T3 综合热点 (40-59) ═══
       - id: "gelonghui-hot"
         name: "格隆汇"
         url: "https://rsshub.rssforever.com/gelonghui/hot-article"
@@ -272,7 +272,7 @@ crawler:
         enabled: false
         max_age_days: 1
 
-      # ═══ T4 内容资讯 (20-39) ═══
+      # ═══ T4 社区内容 (20-39) ═══
       - id: "ifanr"
         name: "爱范儿"
         url: "https://www.ifanr.com/feed"
