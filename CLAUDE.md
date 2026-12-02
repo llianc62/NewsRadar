@@ -280,7 +280,7 @@ MCP 协议实现的新闻查询服务，两种传输模式：
 - **stdio**: 子进程管道，`python -m agent.mcp.news_server` 默认模式；客户端用 `MCPClient.connect_stdio()` 连接（不支持断线自愈）
 - **SSE**: HTTP 服务，daemon 启动后由 `AgentFactory.start()` 连接并把工具注册进共享 registry；外部 Agent 可通过 `MCPClient.connect_sse()` 连接
 
-工具列表：`search_news` / `get_hot_topics` / `get_news_detail` / `analyze_sentiment` / `get_source_stats` / `search_news_semantic` / `get_entity_news` / `get_market_summary`（后三者走新闻提炼派生层，层空时降级：`search_news_semantic` 退化词面单通道返回 `mode: keyword-only`，`get_entity_news` / `get_market_summary` 返回 `available: false` + hint 改用 `search_news`）
+工具列表：`search_news` / `get_hot_topics` / `get_news_detail` / `analyze_sentiment` / `get_source_stats` / `get_entity_news` / `get_market_summary`（`search_news` 为向量+词面双通道引擎，签名 `(query, days=0, event_type="", limit=10)`，`days=0` 不限时间；embedding 不可用时降级词面单通道返回 `mode: keyword-only`。`get_entity_news` / `get_market_summary` 走新闻提炼派生层，层空时返回 `available: false` + hint 改用 `search_news`）
 
 MCP Server 在 `news_server.py` 中使用 FastMCP，全局延迟初始化 DB 连接；`init_db` **固定**用 `JiebaAnalyzer`（不随 `analyzer.backend` 走，防止 backend: agent 时 `analyze_sentiment` 工具对裸文本触发 LLM 提炼）。
 
