@@ -183,7 +183,7 @@ class TestGetStats:
         db.get_stats()
         # 第二个查询含 ORDER BY cnt DESC
         all_sql = [str(c[0][0]) for c in mock_cursor.execute.call_args_list]
-        source_query = [s for s in all_sql if "GROUP BY source_name" in s]
+        source_query = [s for s in all_sql if "GROUP BY source_id, source_name" in s]
         assert len(source_query) == 1
         assert "ORDER BY cnt DESC" in source_query[0]
 
