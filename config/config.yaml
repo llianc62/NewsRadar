@@ -194,10 +194,11 @@ crawler:
         max_age_days: 0
       - id: "samrdprc"
         name: "市场监管总局"
+        # 缺陷产品管理中心站点改版，RSSHub 所有路由已空（2026-12-03 实测无替代）
         url: "https://rsshub.rssforever.com/samrdprc/news/xfpzh/xfpgnzh"
         tier: 2
         priority: 64
-        enabled: true
+        enabled: false
         max_age_days: 0
       - id: "chinacdc"
         name: "疾控中心"
@@ -217,7 +218,7 @@ crawler:
         max_age_days: 1
       - id: "36kr-news"
         name: "36氪"
-        url: "https://rsshub.rssforever.com/36kr/news/latest"
+        url: "https://rsshub.rssforever.com/36kr/hot-list"
         tier: 3
         priority: 55
         enabled: true
@@ -252,7 +253,7 @@ crawler:
         max_age_days: 1
       - id: "jiemian-finance"
         name: "界面财经"
-        url: "https://rsshub.rssforever.com/jiemian/lists/1"
+        url: "https://rsshub.rssforever.com/jiemian/lists/800"
         tier: 3
         priority: 48
         enabled: true
