@@ -364,12 +364,12 @@ agent:
   models:
     default:
       protocol: openai
-      model: deepseek-v4-flash
+      model: deepseek-flash
       base_url: "https://api.deepseek.com"
       api_key: ""
     quick:
       protocol: openai
-      model: deepseek-v4-flash
+      model: deepseek-flash
       base_url: "https://api.deepseek.com"
       api_key: ""
     deep:
@@ -381,7 +381,7 @@ agent:
     # 离线切换零代码改动：BASE_URL 指向 Ollama、MODEL 换 qwen3:4b 即切。
     distill:
       protocol: openai
-      model: deepseek-v4-flash
+      model: deepseek-flash
       base_url: "https://api.deepseek.com"
       api_key: ""
 
@@ -398,7 +398,7 @@ mcp_server:
 # 先运行 `python -m cli weixin login` 扫码；凭证默认保存到用户目录且权限为 0600。
 # 第一版仅处理扫码账号的文字私聊；群聊和媒体暂不支持。
 weixin:
-  enabled: false
+  enabled: true
   account_file: "~/.newsradar/weixin/account.json"
   allow_from: []                 # 空列表 = 仅允许扫码登录的微信用户
   agent_id: ""                   # 通道默认角色（agent_definitions 的 ID；空 = 默认助手）；微信内发 /agent 名字 可临时切换
@@ -409,7 +409,7 @@ weixin:
   # agent 失败回退纯标题列表；需 weixin.enabled 同时为 true；
   # 手动触发一次走 scheduler.trigger("WeixinNotify")。
   notifier:
-    enabled: false               # 开关（true 时 times/model 会被校验）
+    enabled: true               # 开关（true 时 times/model 会被校验）
     times: ["09:00", "12:00", "20:00"]  # 每日触发时刻（HH:MM），空列表 = 不注册任务
     weekdays_only: true          # false 则每天推（不识别法定节假日）
     model: "distill"             # 报告轮的 agent.models 档位（model_name）

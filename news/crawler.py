@@ -575,6 +575,8 @@ class Crawler:
         with self._crawl4ai_lock:
             if self._crawl4ai_crawler is not None:
                 return
+            # crawl4ai 在 import 时读取该变量打印云服务广告，必须先于 import 设置
+            os.environ.setdefault("CRAWL4AI_NO_CLOUD_NOTICE", "1")
             from crawl4ai import AsyncWebCrawler, BrowserConfig
 
             loop = asyncio.new_event_loop()
