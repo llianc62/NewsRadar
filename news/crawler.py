@@ -997,8 +997,10 @@ class Crawler:
         HTML ``<img src="url">`` tags.
         """
         urls: List[str] = []
-        # Markdown image: ![alt](url) or ![alt](url "title")
-        urls.extend(re.findall(r'!\[.*?\]\((https?://[^\s)]+)(?:\s+"[^"]*")?\)', markdown))
+        # Markdown image: ![alt](url) or ![alt](url "title").
+        # Also matches protocol-relative URLs (//i2.chinanews.com.cn/…)
+        # which chinanews/huanqiu use for content images.
+        urls.extend(re.findall(r'!\[.*?\]\(((?:https?:)?//[^\s)]+)(?:\s+"[^"]*")?\)', markdown))
         # HTML img: <img src="url">
         urls.extend(re.findall(r'<img[^>]+src=["\']([^"\']+)["\']', markdown, re.IGNORECASE))
         return urls

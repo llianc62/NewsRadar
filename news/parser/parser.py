@@ -82,14 +82,20 @@ class HtmlParser:
         # 子类提取的元数据优先级更高
         metadata.update(extracted_meta)
 
-        # 4. readability 提取正文
-        content_html = self._readability_extract(content_html, url)
-        if not content_html:
-            return self._fallback(html, url)
+        # 4. readability 提取正文。图片主导的 node（微信长图稿，正文就是
+        # 一两张图 + 署名）文本太少，readability 必返回空壳 —— 此时对已
+        # 提取的 node 直接转 Markdown（markdownify 保留 <img>），node 也
+        # 无可用内容才回退整页 _fallback（整页兜底会剥掉所有 <img>）。
+        readable_html = self._readability_extract(content_html, url)
+        if readable_html:
+            markdown = self._to_markdown(readable_html)
+        else:
+            markdown = self._to_markdown(content_html)
+            if not self._markdown_has_content(markdown):
+                return self._fallback(html, url)
 
-        # 5. HTML → Markdown
-        markdown = self._to_markdown(content_html)
-        if not markdown or len(markdown.strip()) <= 50:
+        # 5. HTML → Markdown 后的内容校验（带图短文放宽见 _markdown_has_content）
+        if not self._markdown_has_content(markdown):
             return None
 
         # 6. Markdown 格式化
@@ -152,6 +158,22 @@ class HtmlParser:
         return html
 
     # ── Pipeline steps ─────────────────────────────────────────────
+
+    _MD_IMAGE_RE = re.compile(
+        r"!\[[^\]]*\]\([^)\s]+\)|<img[^>]+src=", re.IGNORECASE,
+    )
+
+    @classmethod
+    def _markdown_has_content(cls, markdown: str) -> bool:
+        """Markdown 是否有可用内容：文本超 50 字符，或含图片引用。
+
+        长图稿的正文就是一两张图 + 两行署名，纯文本阈值会误杀。
+        """
+        text = (markdown or "").strip()
+        if len(text) > 50:
+            return True
+        return bool(cls._MD_IMAGE_RE.search(text))
+
 
     def _extract_metadata(self, html: str, url: str) -> Dict[str, Any]:
         """用 trafilatura 从原始页面 HTML 提取元数据。"""
