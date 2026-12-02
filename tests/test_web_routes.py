@@ -75,3 +75,15 @@ def test_hot_news_source_tag_row_rendered():
     assert "toggleSource('s1')" in resp.text
     assert "toggleSource('s2')" in resp.text
     assert 'class="keyword-tag active"' in resp.text
+
+
+def test_hot_news_links_keep_source_param():
+    """源筛选已选时，层级/情绪链接与分页链接都带 source 参数（跨筛选不丢参）。"""
+    with _make_client() as client:
+        client.app.state.db.get_news_count.return_value = 45  # 渲染分页条
+        resp = client.get("/hot-news", params=[("source", "s1"), ("page", "2")])
+    assert resp.status_code == 200
+    # 层级/情绪链接（control_deck 手拼 href，无 &amp; 转义）
+    assert "&source=s1" in resp.text
+    # 分页链接（hot_news.html 用 &amp; 转义）
+    assert "&amp;source=s1" in resp.text
