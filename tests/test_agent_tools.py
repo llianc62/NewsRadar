@@ -483,16 +483,16 @@ async def test_news_server_via_stdio():
     """
     client = await MCPClient.connect_stdio("python", "-m", "agent.mcp.news_server")
 
-    # 验证工具列表
+    # 验证工具列表（search_news 已合并为唯一搜索工具，语义版下线）
     assert client.has_tool("search_news")
     assert client.has_tool("get_hot_topics")
     assert client.has_tool("get_news_detail")
     assert client.has_tool("analyze_sentiment")
     assert client.has_tool("get_source_stats")
-    assert client.has_tool("search_news_semantic")
+    assert not client.has_tool("search_news_semantic")
     assert client.has_tool("get_entity_news")
     assert client.has_tool("get_market_summary")
-    assert len(client.get_tools()) == 8
+    assert len(client.get_tools()) == 7
 
     # 验证无需 DB 的工具
     result = await client.call_tool("analyze_sentiment", {"text": "好优秀成功"})

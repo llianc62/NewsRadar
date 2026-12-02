@@ -79,8 +79,8 @@ def _ai_reasoning_content(ai: Any) -> str:
 def _flatten_items(items: list) -> str:
     """逐条展平新闻/条目列表为纯文本，供 LLM 阅读。
 
-    顶层 list 工具返回（search_news / get_source_stats）与 dict 里嵌套的
-    list（get_hot_topics 的 items）共用此逻辑，保证语义一致。
+    顶层 list 工具返回（get_source_stats）与 dict 里嵌套的
+    list（get_hot_topics / search_news 的 items）共用此逻辑，保证语义一致。
     """
     parts = [f"共 {len(items)} 条结果:\n"]
     for i, item in enumerate(items, 1):

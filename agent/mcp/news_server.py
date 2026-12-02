@@ -87,10 +87,10 @@ def init_db(config_path: str = "config/config.yaml") -> None:
 mcp = FastMCP(
     "NewsRadar MCP Server",
     instructions=(
-        "NewsRadar 新闻数据查询服务。可以搜索新闻、获取热门话题、"
-        "查看新闻详情、分析情感倾向和获取来源统计；也可以走新闻提炼层"
-        "做语义搜索、实体追踪和当日市场汇总（这些工具在提炼层为空时"
-        "会返回 available=false 或降级词面检索，此时改用 search_news）。"
+        "NewsRadar 新闻数据查询服务。search_news 用语义+关键词双通道"
+        "搜索新闻（向量服务不可用时自动降级纯词面）；也可以获取热门话题、"
+        "查看新闻详情、分析情感倾向、获取来源统计，或走新闻提炼层做"
+        "实体追踪和当日市场汇总（提炼层为空时返回 available=false）。"
     ),
     host="0.0.0.0",
     port=8001,
@@ -100,32 +100,38 @@ mcp = FastMCP(
 
 
 @mcp.tool()
-def search_news(query: str, limit: int = 10) -> list[dict]:
-    """搜索新闻，支持关键词查询。搜索全量历史数据，无时间限制。
+def search_news(query: str, days: int = 0, event_type: str = "",
+                 limit: int = 10) -> dict:
+    """搜索新闻 —— 向量+词面双通道融合，语义+关键词都能命中。
+
+    查询用自然语言即可（"大涨"能命中"放量上攻、集体飘红"）。返回
+    {"mode": "vector+keyword"|"keyword-only", "items": [...]}；向量服务
+    不可用时自动降级纯词面（mode=keyword-only）。命中但尚无 LLM 提炼行
+    的文章（提炼层为空 / 回填未补齐）同样返回——其 summary 为站点原文、
+    event_type/entities/key_facts/significance 为空；带 event_type 过滤
+    时只返回有该类提炼行的文章。
 
     Args:
-        query: 搜索关键词，匹配新闻标题和摘要
+        query: 查询语句（自然语言即可）
+        days: 时间窗口（近 N 天；默认 0=不限时间，搜全量历史）
+        event_type: 可选过滤（market|policy|funding|product|person|tech|macro|other）
         limit: 返回条数上限（默认 10，最大 50）
     """
     if _db is None or not _db.is_connected:
         raise RuntimeError("数据库未连接")
 
-    limit = min(limit, 50)
-    articles = _db.search_news(query=query, limit=limit, offset=0)
-    return [
-        {
-            "id": a.get("id"),
-            "title": a.get("title", ""),
-            "source": a.get("source_name", ""),
-            "tier": a.get("tier"),
-            "heat_score": a.get("heat_score"),
-            "sentiment_score": a.get("sentiment_score"),
-            "summary": a.get("summary", ""),
-            "url": a.get("url", ""),
-            "created_at": str(a.get("created_at", "")),
-        }
-        for a in articles
-    ]
+    limit = max(1, min(limit, 50))
+    query_vec = None
+    if _embedding is not None:
+        try:
+            query_vec = _embedding.embed([query])[0]
+        except Exception as exc:
+            print(f"[MCP Server] query embed failed, keyword-only: {exc}",
+                  file=sys.stderr)
+    return _db.search_news(
+        query=query, query_embedding=query_vec,
+        days=days, event_type=event_type, limit=limit,
+    )
 
 
 @mcp.tool()
@@ -265,41 +271,6 @@ def analyze_sentiment(text: str) -> dict:
         "label": _sentiment_label(score),
         "detail": f"正面词{pos_count}个，负面词{neg_count}个（兜底词典）",
     }
-
-
-@mcp.tool()
-def search_news_semantic(query: str, days: int = 7, event_type: str = "",
-                         limit: int = 10) -> dict:
-    """语义搜索新闻 —— 向量+词面双通道融合，返回提炼摘要与结构化字段。
-
-    比 search_news 更擅长"意思相近但字面不同"的查询（如"大涨"命中
-    "放量上攻、集体飘红"）。返回 {"mode": "vector+keyword"|"keyword-only",
-    "items": [...]}；向量服务不可用时自动降级纯词面（mode=keyword-only）。
-    命中但尚无 LLM 提炼行的文章（提炼层为空 / 回填未补齐）同样返回——
-    其 summary 为站点原文、event_type/entities/key_facts/significance
-    为空；带 event_type 过滤时只返回有该类提炼行的文章。
-
-    Args:
-        query: 查询语句（自然语言即可）
-        days: 时间窗口（近 N 天，默认 7）
-        event_type: 可选过滤（market|policy|funding|product|person|tech|macro|other）
-        limit: 返回条数上限（默认 10，最大 20）
-    """
-    if _db is None or not _db.is_connected:
-        raise RuntimeError("数据库未连接")
-
-    limit = max(1, min(limit, 20))
-    query_vec = None
-    if _embedding is not None:
-        try:
-            query_vec = _embedding.embed([query])[0]
-        except Exception as exc:
-            print(f"[MCP Server] query embed failed, keyword-only: {exc}",
-                  file=sys.stderr)
-    return _db.search_news_semantic(
-        query=query, query_embedding=query_vec,
-        days=days, event_type=event_type, limit=limit,
-    )
 
 
 @mcp.tool()

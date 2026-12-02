@@ -150,7 +150,7 @@ class TestSemanticSearch:
                         content="沪指放量上攻")
         _insert_distilled(pg_db, url, "沪指放量上攻")
 
-        result = pg_db.search_news_semantic("沪指", query_embedding=None, days=30)
+        result = pg_db.search_news("沪指", query_embedding=None, days=30)
         assert result["mode"] == "keyword-only"
         assert any(i["url"] == url for i in result["items"])
         item = next(i for i in result["items"] if i["url"] == url)
@@ -158,10 +158,32 @@ class TestSemanticSearch:
         assert item["summary"] == "LLM 摘要"
         assert item["event_type"] == "market"
 
+    def test_days_zero_searches_full_history(self, pg_db):
+        """days=0 → 不限时间：40 天前的老文章可搜；days=7 窗口内不可见。"""
+        url_old = URL_PREFIX + "sem-old"
+        with pg_db.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """INSERT INTO news_articles
+                           (title, source_id, source_name, source_type, url,
+                            published_at, crawled_at, summary, content, tags,
+                            crawled_from, heat_score, sentiment_score)
+                       VALUES (%s, 'int-test', '集成测试', 'rss', %s,
+                               NOW() - interval '40 days',
+                               NOW() - interval '40 days', %s, %s, %s,
+                               'local', 50, 50)""",
+                    ("四十年一遇的老新闻", url_old, "老摘要", "老正文关键词", []))
+        # 默认 days=0：全量命中
+        result = pg_db.search_news("老正文关键词", query_embedding=None)
+        assert any(i["url"] == url_old for i in result["items"])
+        # days=7：窗口外不可见
+        result = pg_db.search_news("老正文关键词", query_embedding=None, days=7)
+        assert all(i["url"] != url_old for i in result["items"])
+
     def test_stale_content_hash_returns_row_with_empty_distilled(self, pg_db):
         """refetch 后哈希失配 → 该行仍返回，提炼字段置空（§4.5 修订）。
 
-        词面命中绝不静默丢：聚合工具才排除失配行，search_news_semantic
+        词面命中绝不静默丢：聚合工具才排除失配行，search_news
         用 LEFT JOIN 保留主表字段。
         """
         url = URL_PREFIX + "sem-stale"
@@ -170,7 +192,7 @@ class TestSemanticSearch:
         # 提炼行基于另一个 content → 失配
         _insert_distilled(pg_db, url, "完全不同的新正文")
 
-        result = pg_db.search_news_semantic("旧正文", query_embedding=None, days=30)
+        result = pg_db.search_news("旧正文", query_embedding=None, days=30)
         item = next(i for i in result["items"] if i["url"] == url)
         assert item["event_type"] is None
         assert item["significance"] is None
@@ -187,7 +209,7 @@ class TestSemanticSearch:
                         content="沪指放量上攻", summary="站点原文摘要")
         # 不插入任何 distilled 行
 
-        result = pg_db.search_news_semantic("沪指", query_embedding=None, days=30)
+        result = pg_db.search_news("沪指", query_embedding=None, days=30)
         item = next(i for i in result["items"] if i["url"] == url)
         assert item["title"] == "沪指放量上攻"
         assert item["summary"] == "站点原文摘要"
@@ -201,7 +223,7 @@ class TestSemanticSearch:
         url = URL_PREFIX + "sem-undistilled-2"
         _insert_article(pg_db, url, title="市场文", content="市场内容")
         # 无 distilled 行
-        result = pg_db.search_news_semantic(
+        result = pg_db.search_news(
             "市场内容", query_embedding=None, days=30, event_type="market")
         assert all(i["url"] != url for i in result["items"])
 
@@ -213,7 +235,7 @@ class TestSemanticSearch:
         _insert_article(pg_db, url_policy, title="政策", content="政策内容")
         _insert_distilled(pg_db, url_policy, "政策内容", event_type="policy")
 
-        result = pg_db.search_news_semantic(
+        result = pg_db.search_news(
             "内容", query_embedding=None, days=30, event_type="policy")
         urls = [i["url"] for i in result["items"]]
         assert url_policy in urls
@@ -238,7 +260,7 @@ class TestSemanticSearch:
         _insert_distilled(pg_db, url_near, "近文")
         _insert_distilled(pg_db, url_far, "远文")
 
-        result = pg_db.search_news_semantic(
+        result = pg_db.search_news(
             "向量", query_embedding=near, days=30)
         assert result["mode"] == "vector+keyword"
         urls = [i["url"] for i in result["items"]]
