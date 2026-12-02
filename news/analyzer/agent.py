@@ -92,6 +92,8 @@ class AgentAnalyzer(Analyzer):
         self._truncate_chars = int(dcfg.get("truncate_chars", 3000))
         # JSON 校验失败重试次数（语义层；网络层由客户端 max_retries 管）
         self._json_retries = max(0, int(dcfg.get("retries", 1)))
+        # 提炼黑名单：低价值源不走 LLM，直接 jieba（省 token）
+        self._skip_sources = frozenset(dcfg.get("skip_sources") or [])
 
         self._model_name = distill_model["model"]
         self._client = OpenAIClient(
@@ -108,9 +110,21 @@ class AgentAnalyzer(Analyzer):
     def analyze_sentiment(self, items: list) -> None:
         """触发批量提炼（每篇 1 次 LLM），回填 sentiment_score + summary。
 
-        成功条目带 ``item['_distilled']``（供 analyze_keywords /
-        持久化消费）；失败条目走 jieba 兜底，主表永远有值。
+        黑名单源（``distill.skip_sources``）不调 LLM，直接 jieba 回填
+        sentiment，且**不设置** ``_distilled``（不写 news_distilled /
+        news_embeddings）。成功条目带 ``item['_distilled']``（供
+        analyze_keywords / 持久化消费）；失败条目走 jieba 兜底，
+        主表永远有值。
         """
+        skip = [it for it in items
+                if it.get("source_name") in self._skip_sources]
+        rest = [it for it in items
+                if it.get("source_name") not in self._skip_sources]
+        if skip:
+            self._jieba.analyze_sentiment(skip)
+        if not rest:
+            return
+        items = rest
         results = self.distill_batch(items)
         for item, result in zip(items, results):
             if result is None:

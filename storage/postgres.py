@@ -1813,6 +1813,7 @@ class PostgreSQL:
         date_from: Optional[str] = None,
         date_to: Optional[str] = None,
         limit: Optional[int] = None,
+        skip_sources: Optional[List[str]] = None,
     ) -> List[Dict[str, Any]]:
         """返回"有正文但无新鲜提炼行、且无 pending/failed distill 任务"的文章。
 
@@ -1825,6 +1826,8 @@ class PostgreSQL:
             days: 近 N 天窗口（daemon backfill 用，与 failure 保留期对齐）。
             date_from / date_to: YYYY-MM-DD 日期范围（CLI 存量回填用）。
             limit: 批量上限；``None`` 表示不限。
+            skip_sources: 提炼黑名单源名列表——黑名单文章不提炼，
+                必须在此排除，否则 backfill 每轮都会捡回烧 LLM。
         """
         conds = ["content IS NOT NULL", "content != ''", "COALESCE(url, '') != ''"]
         params: List[Any] = []
@@ -1837,6 +1840,9 @@ class PostgreSQL:
         if date_to:
             conds.append("created_at < %s::date + interval '1 day'")
             params.append(date_to)
+        if skip_sources:
+            conds.append("a.source_name != ALL(%s)")
+            params.append(skip_sources)
         sql = f"""
             SELECT url, source_id, source_type, source_name, title,
                    published_at, content

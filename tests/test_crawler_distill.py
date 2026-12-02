@@ -249,6 +249,24 @@ class TestBackfillDistilled:
         assert kwargs["days"] == 7
         assert kwargs["limit"] == crawler.retry_batch_size
 
+    def test_backfill_passes_skip_sources_from_config(self, crawler, mock_pg):
+        """堵口: backfill 查询必须排除黑名单源,否则省的 token 原样烧回。"""
+        crawler._config["analyzer"] = {
+            "distill": {"skip_sources": ["中国新闻网", "观察者网"]}}
+        crawler._analyzer = FakeAgentAnalyzer([])
+        mock_pg.get_missing_distilled_articles.return_value = []
+        crawler.backfill_distilled(mock_pg, days=7)
+        kwargs = mock_pg.get_missing_distilled_articles.call_args.kwargs
+        assert kwargs["skip_sources"] == ["中国新闻网", "观察者网"]
+
+    def test_backfill_without_analyzer_config_passes_empty_list(
+            self, crawler, mock_pg):
+        crawler._analyzer = FakeAgentAnalyzer([])
+        mock_pg.get_missing_distilled_articles.return_value = []
+        crawler.backfill_distilled(mock_pg, days=7)
+        kwargs = mock_pg.get_missing_distilled_articles.call_args.kwargs
+        assert kwargs["skip_sources"] == []
+
 
 # ── retry_failed_tasks 汇总 ───────────────────────────────────────
 
