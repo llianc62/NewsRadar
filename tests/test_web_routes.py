@@ -17,6 +17,10 @@ def _make_client() -> TestClient:
     db.get_stats.return_value = {
         "total_count": 0, "today_count": 0,
         "t1_count": 0, "t2_count": 0, "t3_count": 0, "t4_count": 0,
+        "by_source": [
+            {"source_id": "s1", "source_name": "源A", "cnt": 5},
+            {"source_id": "s2", "source_name": "源B", "cnt": 3},
+        ],
     }
     db.get_sentiment_counts.return_value = {
         "positive": 0, "negative": 0, "neutral": 0,
@@ -36,3 +40,27 @@ def test_hot_news_valid_date_from_returns_200():
     with _make_client() as client:
         resp = client.get("/hot-news", params={"date_from": "2026-11-30"})
     assert resp.status_code == 200
+
+
+def test_hot_news_source_filter_passed_to_db():
+    """source 多值参数透传到 db 调用（source_ids），active chip 渲染源名。"""
+    with _make_client() as client:
+        resp = client.get(
+            "/hot-news", params=[("source", "s1"), ("source", "s2")]
+        )
+    assert resp.status_code == 200
+    assert client.app.state.db.get_recent_news.call_args.kwargs["source_ids"] == ["s1", "s2"]
+    assert client.app.state.db.get_stats.call_args.kwargs["source_ids"] == ["s1", "s2"]
+    assert client.app.state.db.get_news_count.call_args.kwargs["source_ids"] == ["s1", "s2"]
+    assert client.app.state.db.get_sentiment_counts.call_args.kwargs["source_ids"] == ["s1", "s2"]
+    assert client.app.state.db.get_keyword_counts.call_args.kwargs["source_ids"] == ["s1", "s2"]
+    assert client.app.state.db.get_high_impact_count.call_args.kwargs["source_ids"] == ["s1", "s2"]
+    # active chip 用 source_name 展示已选源
+    assert "源A" in resp.text
+
+
+def test_hot_news_no_source_passes_none():
+    with _make_client() as client:
+        resp = client.get("/hot-news")
+    assert resp.status_code == 200
+    assert client.app.state.db.get_recent_news.call_args.kwargs["source_ids"] is None
