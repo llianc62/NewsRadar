@@ -62,3 +62,35 @@ class TestFallback:
         assert result is not None
         # _fallback uses _extract_title_from_html which prefers og:title over <title>
         assert "文章标题" in result["title"]
+
+
+class TestReadabilityFailureStaysInNode:
+    """readability 对图片主导的 node 失败时，解析留在 node 内，不越出整页。"""
+
+    def test_node_markdown_used_when_readability_fails(self):
+        class NodeParser(HtmlParser):
+            def _extract(self, html, url):
+                import re
+                m = re.search(r"<div id='node'>.*?</div>", html, re.DOTALL)
+                return (m.group(0), {}) if m else (html, {})
+
+        parser = NodeParser()
+        html = (
+            "<html><head><title>测试</title></head><body>"
+            "<nav>" + "整页导航噪音" * 80 + "</nav>"
+            "<div id='node'><img alt='' src='//i2.example.com/a.png'/>"
+            "<p>作者：张三</p></div>"
+            "</body></html>"
+        )
+        result = parser.parse(html)
+        assert result is not None
+        assert "//i2.example.com/a.png" in result["markdown"]
+        assert "整页导航噪音" not in result["markdown"]
+
+    def test_short_text_only_markdown_rejected(self):
+        parser = HtmlParser()
+        # 纯图片引用是内容；纯短文本不是；长文本是
+        assert parser._markdown_has_content("![](//x.com/a.png)")
+        assert parser._markdown_has_content("![图](//x.com/a.png)")
+        assert not parser._markdown_has_content("只有一句话的短文本。")
+        assert parser._markdown_has_content("这句文本足够长" * 20)
