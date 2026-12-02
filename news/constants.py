@@ -11,7 +11,7 @@ consistent.
 
 # ── Tier display (used by notifier HTML report and web templates) ──
 
-TIER_LABELS = {1: "T1·主流", 2: "T2·综合", 3: "T3·垂直", 4: "T4·资讯"}
+TIER_LABELS = {1: "金融理财", 2: "官方新闻", 3: "综合热点", 4: "社区内容"}
 
 TIER_COLORS = {
     1: "#d97706",
