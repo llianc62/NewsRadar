@@ -230,6 +230,56 @@ class TestJiebaFallback:
         assert 0 <= item["sentiment_score"] <= 100
 
 
+# ── 提炼黑名单按源分流 ───────────────────────────────────────────
+
+
+class TestSkipSources:
+    def test_blacklist_skips_llm_whitelist_distills(self):
+        """黑名单源走 jieba（无 _distilled），白名单照常提炼。"""
+        cfg = make_config()
+        cfg["analyzer"]["distill"]["skip_sources"] = ["中国新闻网"]
+        analyzer = make_analyzer(cfg, [VALID_JSON])
+        black = make_item()
+        black["source_name"] = "中国新闻网"
+        black.pop("sentiment_score")  # 证明 jieba 路径回填
+        white = make_item()
+        white["url"] = "https://example.com/news/2"
+        white["source_name"] = "财联社"
+
+        analyzer.analyze_sentiment([black, white])
+
+        assert "_distilled" not in black
+        assert isinstance(black["sentiment_score"], int)
+        assert 0 <= black["sentiment_score"] <= 100
+        assert black["summary"] == "站点原文摘要"  # jieba 不碰摘要
+        assert white["_distilled"]["sentiment"] == 72
+        assert len(analyzer._client.calls) == 1  # 只白名单调 LLM
+        assert "财联社" in analyzer._client.calls[0]
+
+    def test_all_blacklisted_makes_zero_llm_calls(self):
+        cfg = make_config()
+        cfg["analyzer"]["distill"]["skip_sources"] = ["中国新闻网"]
+        analyzer = make_analyzer(cfg, [VALID_JSON])
+        item = make_item()
+        item["source_name"] = "中国新闻网"
+        item.pop("sentiment_score")
+
+        analyzer.analyze_sentiment([item])
+
+        assert analyzer._client.calls == []
+        assert "_distilled" not in item
+        assert isinstance(item["sentiment_score"], int)
+
+    def test_no_skip_sources_config_distills_everything(self):
+        """未配置黑名单时行为与改造前完全一致。"""
+        analyzer = make_analyzer(make_config(), [VALID_JSON, VALID_JSON])
+        items = [make_item(), make_item()]
+        items[1]["url"] = "https://example.com/news/2"
+        analyzer.analyze_sentiment(items)
+        assert all("_distilled" in it for it in items)
+        assert len(analyzer._client.calls) == 2
+
+
 # ── 字段级容错（坏字段置 NULL 整行照存） ────────────────────────────
 
 
