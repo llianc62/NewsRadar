@@ -1470,9 +1470,15 @@ class Crawler:
                 "拒绝无上限全库回填")
 
         try:
+            # 堵口: 黑名单源文章永无提炼行,不排除的话每轮 backfill
+            # 都会捡回烧 LLM,fetch 路径省的 token 原样烧回。
+            skip_sources = (
+                self._config.get("analyzer", {}).get("distill", {})
+                or {}).get("skip_sources") or []
             rows = list(pg.get_missing_distilled_articles(
                 days=days, date_from=date_from, date_to=date_to,
                 limit=self.retry_batch_size if days is not None else limit,
+                skip_sources=skip_sources,
             ))
         except Exception as e:
             print(f"[Crawler] Distill backfill query error (non-fatal): {e}")

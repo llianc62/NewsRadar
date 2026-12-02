@@ -157,6 +157,29 @@ class TestGetMissingDistilledArticles:
         sql, _ = capture_sql(mock_cursor)
         assert "LIMIT" not in sql
 
+    def test_skip_sources_excluded_by_source_name(self, db, mock_cursor):
+        """堵口: 黑名单源文章无提炼行,backfill 不得每小时捡回烧 LLM。"""
+        mock_cursor.fetchall.return_value = []
+        db.get_missing_distilled_articles(
+            days=7, limit=200, skip_sources=["中国新闻网", "稀土掘金"])
+        sql, params = capture_sql(mock_cursor)
+        assert "a.source_name != ALL(%s)" in sql
+        assert params == (7, ["中国新闻网", "稀土掘金"], 200)
+
+    def test_skip_sources_none_keeps_behavior_unchanged(self, db, mock_cursor):
+        mock_cursor.fetchall.return_value = []
+        db.get_missing_distilled_articles(days=7, limit=200)
+        sql, params = capture_sql(mock_cursor)
+        assert "source_name !=" not in sql
+        assert params == (7, 200)
+
+    def test_skip_sources_empty_list_adds_no_condition(self, db, mock_cursor):
+        mock_cursor.fetchall.return_value = []
+        db.get_missing_distilled_articles(days=7, skip_sources=[])
+        sql, params = capture_sql(mock_cursor)
+        assert "source_name !=" not in sql
+        assert params == (7,)
+
 
 # ── search_news_semantic ───────────────────────────────────────────
 
