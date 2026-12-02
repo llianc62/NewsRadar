@@ -234,7 +234,7 @@ FEEDS = [
     {
         "source_id": "jiemian-finance",
         "name": "界面财经",
-        "feed_url": "https://rsshub.rssforever.com/jiemian/lists/1",
+        "feed_url": "https://rsshub.rssforever.com/jiemian/lists/800",
         "enabled": True,
     },
     # ═══ 股票信息 ═══
@@ -279,7 +279,7 @@ FEEDS = [
     {
         "source_id": "36kr-news",
         "name": "36氪",
-        "feed_url": "https://rsshub.rssforever.com/36kr/news/latest",
+        "feed_url": "https://rsshub.rssforever.com/36kr/hot-list",
         "enabled": True,
     },
     {
