@@ -156,6 +156,15 @@ _DISTILLED_FRESH_LEFT = (
     "encode(sha256(convert_to(left(a.content, 4000), 'UTF8')), 'hex')"
 )
 
+# hot-news 搜索命中文本：主表三字段 + 新鲜提炼行 summary/key_facts。
+# 仅在 search 非空时与 _DISTILLED_FRESH_LEFT 一起拼进查询。
+_SEARCH_TEXT_DISTILLED = (
+    "(a.title || ' ' || COALESCE(a.summary, '')"
+    " || ' ' || COALESCE(a.content, '')"
+    " || ' ' || COALESCE(d.summary, '')"
+    " || ' ' || COALESCE(d.key_facts::text, ''))"
+)
+
 
 def _load_schema() -> str:
     """Read the PostgreSQL schema DDL from schema_postgres.sql."""
@@ -1621,22 +1630,18 @@ class PostgreSQL:
         if keywords:
             for kw in keywords:
                 conditions.append(
-                    "(title || ' ' || COALESCE(summary, '')"
-                    " || ' ' || COALESCE(content, '')"
-                    " || ' ' || array_to_string(tags, ' ')) ILIKE %s"
+                    "(a.title || ' ' || COALESCE(a.summary, '')"
+                    " || ' ' || COALESCE(a.content, '')"
+                    " || ' ' || array_to_string(a.tags, ' ')) ILIKE %s"
                 )
                 params.append(f"%{kw}%")
         if search is not None:
             if _contains_cjk(search):
-                conditions.append(
-                    "(title || ' ' || COALESCE(summary, '')"
-                    " || ' ' || COALESCE(content, '')) ILIKE %s"
-                )
+                conditions.append(f"{_SEARCH_TEXT_DISTILLED} ILIKE %s")
                 params.append(f"%{search}%")
             else:
                 conditions.append(
-                    "to_tsvector('simple', title || ' ' || COALESCE(summary, '')"
-                    " || ' ' || COALESCE(content, ''))"
+                    f"to_tsvector('simple', {_SEARCH_TEXT_DISTILLED})"
                     " @@ plainto_tsquery('simple', %s)"
                 )
                 params.append(search)
@@ -1652,16 +1657,18 @@ class PostgreSQL:
             params.append(list(source_ids))
 
         where = " AND ".join(conditions)
+        # 仅搜索请求挂提炼副表（sha256 水合有代价）；无搜索 SQL 与现状等价
+        distill_join = _DISTILLED_FRESH_LEFT if search is not None else ""
 
         with self.get_conn() as conn:
             with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
                 cur.execute(
-                    f"""SELECT id, title, source_id, source_name, source_type,
-                               tier, priority, url, mobile_url, summary,
-                               tags, heat_score, sentiment_score,
-                               crawled_from, is_analyzed,
-                               published_at, created_at
-                        FROM news_articles
+                    f"""SELECT a.id, a.title, a.source_id, a.source_name, a.source_type,
+                               a.tier, a.priority, a.url, a.mobile_url, a.summary,
+                               a.tags, a.heat_score, a.sentiment_score,
+                               a.crawled_from, a.is_analyzed,
+                               a.published_at, a.created_at
+                        FROM news_articles a {distill_join}
                         WHERE {where}
                         ORDER BY {order_clause}
                         LIMIT %s OFFSET %s""",
@@ -2119,22 +2126,18 @@ class PostgreSQL:
         if keywords:
             for kw in keywords:
                 conditions.append(
-                    "(title || ' ' || COALESCE(summary, '')"
-                    " || ' ' || COALESCE(content, '')"
-                    " || ' ' || array_to_string(tags, ' ')) ILIKE %s"
+                    "(a.title || ' ' || COALESCE(a.summary, '')"
+                    " || ' ' || COALESCE(a.content, '')"
+                    " || ' ' || array_to_string(a.tags, ' ')) ILIKE %s"
                 )
                 params.append(f"%{kw}%")
         if search is not None:
             if _contains_cjk(search):
-                conditions.append(
-                    "(title || ' ' || COALESCE(summary, '')"
-                    " || ' ' || COALESCE(content, '')) ILIKE %s"
-                )
+                conditions.append(f"{_SEARCH_TEXT_DISTILLED} ILIKE %s")
                 params.append(f"%{search}%")
             else:
                 conditions.append(
-                    "to_tsvector('simple', title || ' ' || COALESCE(summary, '')"
-                    " || ' ' || COALESCE(content, ''))"
+                    f"to_tsvector('simple', {_SEARCH_TEXT_DISTILLED})"
                     " @@ plainto_tsquery('simple', %s)"
                 )
                 params.append(search)
@@ -2149,11 +2152,13 @@ class PostgreSQL:
             params.append(list(source_ids))
 
         where = " AND ".join(conditions)
+        # 仅搜索请求挂提炼副表；无搜索 SQL 与现状等价
+        distill_join = _DISTILLED_FRESH_LEFT if search is not None else ""
 
         with self.get_conn() as conn:
             with conn.cursor() as cur:
                 cur.execute(
-                    f"SELECT COUNT(*) FROM news_articles WHERE {where}",
+                    f"SELECT COUNT(*) FROM news_articles a {distill_join} WHERE {where}",
                     params,
                 )
                 return cur.fetchone()[0]
