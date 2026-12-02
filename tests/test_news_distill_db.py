@@ -158,24 +158,44 @@ class TestGetMissingDistilledArticles:
         assert "LIMIT" not in sql
 
 
-# ── search_news_semantic ───────────────────────────────────────────
+# ── search_news（向量+词面双通道，合并后的唯一搜索方法）───────────
 
 
-class TestSearchNewsSemantic:
+class TestSearchNews:
     def test_no_embedding_and_no_hits_returns_keyword_only_empty(
             self, db, mock_cursor):
         mock_cursor.fetchall.side_effect = [[], []]
-        result = db.search_news_semantic("大涨", query_embedding=None, days=7)
+        result = db.search_news("大涨", query_embedding=None, days=7)
         assert result == {"mode": "keyword-only", "items": []}
         sql, params = capture_sql(mock_cursor)
         assert "ILIKE" in sql  # CJK 走 OR-ILIKE 词面通道
         assert "%大涨%" in params
 
+    def test_days_zero_omits_time_window(self, db, mock_cursor):
+        """days=0（默认）→ 全量历史，不加任何时间条件。"""
+        mock_cursor.fetchall.side_effect = [[], []]
+        db.search_news("大涨", query_embedding=None, days=0)
+        for call in mock_cursor.execute.call_args_list:
+            sql, params = call[0][0], call[0][1]
+            assert "make_interval" not in sql
+            assert 7 not in params
+
+    def test_days_positive_applies_window_to_both_channels(
+            self, db, mock_cursor):
+        mock_cursor.fetchall.side_effect = [[], []]
+        db.search_news("market rally", query_embedding=[0.1], days=1)
+        vec_sql, vec_params = mock_cursor.execute.call_args_list[0][0]
+        kw_sql, kw_params = mock_cursor.execute.call_args_list[1][0]
+        assert vec_sql.count("make_interval(days => %s)") == 1
+        assert kw_sql.count("make_interval(days => %s)") == 1
+        assert vec_params[0] == 1
+        assert kw_params[-1] == 1
+
     def test_vector_channel_query_uses_cosine_order(self, db, mock_cursor):
         mock_cursor.fetchall.side_effect = [
             [("u1",)], [], [],
         ]
-        db.search_news_semantic(
+        db.search_news(
             "market rally", query_embedding=[0.1, 0.2], days=3)
         # 第一条 execute 即向量通道查询
         call = mock_cursor.execute.call_args_list[0]
@@ -194,7 +214,7 @@ class TestSearchNewsSemantic:
             [("u_both",), ("u_kw",)],
             [],  # 水合返回空 → items 为空，只验证融合排序对查询的影响
         ]
-        result = db.search_news_semantic("x", query_embedding=[0.1], limit=10)
+        result = db.search_news("x", query_embedding=[0.1], limit=10)
         # 水合查询携带融合后的候选顺序
         sql, params = capture_sql(mock_cursor)
         assert "ANY(%s)" in sql
@@ -206,7 +226,7 @@ class TestSearchNewsSemantic:
     def test_event_type_filter_appended_to_hydration(self, db, mock_cursor):
         # 词面通道命中一条 → 水合查询执行，event_type 过滤挂在水合上
         mock_cursor.fetchall.side_effect = [[("u1",)], []]
-        db.search_news_semantic("x", query_embedding=None, event_type="market")
+        db.search_news("x", query_embedding=None, event_type="market")
         sql, params = capture_sql(mock_cursor)
         assert "d.event_type = %s" in sql
         assert "market" in params
@@ -218,8 +238,18 @@ class TestSearchNewsSemantic:
             [("u1",)],                       # 词面通道
             [],                             # 水合
         ]
-        result = db.search_news_semantic("x", query_embedding=[0.1])
+        result = db.search_news("x", query_embedding=[0.1])
         assert result["mode"] == "keyword-only"
+
+    def test_limit_capped_at_50(self, db, mock_cursor):
+        """limit 上限 50：水合候选多于上限时只返回前 50 条。"""
+        rows = [{"url": f"u{i}", "title": f"t{i}"} for i in range(80)]
+        mock_cursor.fetchall.side_effect = [
+            [("u%d" % i,) for i in range(80)],  # 词面命中 80 条
+            rows,                               # 水合返回 80 行
+        ]
+        result = db.search_news("x", limit=999)
+        assert len(result["items"]) == 50
 
 
 # ── get_entity_news / get_market_summary ──────────────────────────
