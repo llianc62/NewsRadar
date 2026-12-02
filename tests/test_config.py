@@ -58,6 +58,33 @@ def test_weixin_channel_defaults_to_owner_only(monkeypatch):
     assert cfg["model"] == "quick"
 
 
+# ── analyzer.distill.skip_sources ───────────────────────────────
+
+def test_distill_skip_sources_defaults_to_empty_list(tmp_path):
+    """回归: distill 归一化必须回传 skip_sources,否则 yaml 中该项被静默忽略。"""
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        "agent:\n"
+        "  models:\n"
+        "    distill:\n"
+        "      protocol: openai\n"
+        "      model: deepseek-v4-flash\n"
+        "      api_key: \"k\"\n"
+        "analyzer:\n"
+        "  backend: agent\n"
+        "  distill:\n"
+        "    max_concurrency: 8\n",
+        encoding="utf-8",
+    )
+    cfg = load_config(str(path))["analyzer"]["distill"]
+    assert cfg["skip_sources"] == []
+
+
+def test_distill_skip_sources_loaded_from_production_yaml():
+    cfg = load_config("config/config.yaml")["analyzer"]["distill"]
+    assert cfg["skip_sources"] == ["中国新闻网", "观察者网", "少数派", "稀土掘金"]
+
+
 # ── weixin.notifier ─────────────────────────────────────────────
 
 def _write_config(tmp_path, notifier_yaml: str):
