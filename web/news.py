@@ -226,6 +226,7 @@ async def hot_news(
     tier: int = Query(None, ge=0, le=4),
     sentiment: str = Query(None),
     keyword: List[str] = Query(None),
+    source: List[str] = Query(None),
     search: str = Query(None),
     date_from: str = Query(None),
     date_to: str = Query(None),
@@ -240,6 +241,7 @@ async def hot_news(
     offset = (page - 1) * per_page
     tier_filter = tier if tier and tier > 0 else None
     keyword = keyword or []
+    source = source or []
 
     today_str = date_type.today().isoformat()
     show_all = request.query_params.get("all") == "1"
@@ -255,25 +257,33 @@ async def hot_news(
         tier=tier_filter, sentiment=sentiment, keywords=keyword,
         search=search,
         date_from=date_from, date_to=date_to,
+        source_ids=source or None,
     )
     total = db.get_news_count(
         tier=tier_filter, sentiment=sentiment, keywords=keyword,
         search=search,
         date_from=date_from, date_to=date_to,
+        source_ids=source or None,
     )
     total_pages = max(1, (total + per_page - 1) // per_page)
-    stats_data = db.get_stats(date_from=date_from, date_to=date_to)
+    stats_data = db.get_stats(
+        date_from=date_from, date_to=date_to,
+        source_ids=source or None,
+    )
     sentiment_counts = db.get_sentiment_counts(
         tier=tier_filter, keywords=keyword,
         date_from=date_from, date_to=date_to,
+        source_ids=source or None,
     )
     keyword_list = db.get_keyword_counts(
         tier=tier_filter, sentiment=sentiment,
         date_from=date_from, date_to=date_to,
+        source_ids=source or None,
     )
     high_impact = db.get_high_impact_count(
         tier=tier_filter, keywords=keyword,
         date_from=date_from, date_to=date_to,
+        source_ids=source or None,
     )
 
     tier_labels_with_counts = [
@@ -320,6 +330,16 @@ async def hot_news(
                 "label": kw,
                 "type": "keyword",
                 "remove_url": _remove_filter(request, "keyword", kw),
+            })
+    if source:
+        _source_name_map = {
+            s["source_id"]: s["source_name"] for s in stats_data["by_source"]
+        }
+        for sid in source:
+            active_filters.append({
+                "label": _source_name_map.get(sid, sid),
+                "type": "source",
+                "remove_url": _remove_filter(request, "source", sid),
             })
     if search:
         active_filters.append({
@@ -370,6 +390,11 @@ async def hot_news(
         current_sentiment=sentiment,
         current_keywords=keyword,
         current_search=search,
+        current_sources=source,
+        source_options=[
+            {"source_id": s["source_id"], "source_name": s["source_name"], "cnt": s["cnt"]}
+            for s in stats_data["by_source"]
+        ],
         masonry_cards=masonry_cards,
         total_count=total,
         total_pages=total_pages,
