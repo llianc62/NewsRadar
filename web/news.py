@@ -193,10 +193,10 @@ async def market_overview(request: Request):
     stats = db.get_stats()
 
     index_cards = [
-        {"name": "T1·官媒", "value": str(stats["t1_count"]), "change": None},
-        {"name": "T2·主流", "value": str(stats["t2_count"]), "change": None},
-        {"name": "T3·垂直", "value": str(stats["t3_count"]), "change": None},
-        {"name": "T4·资讯", "value": str(stats["t4_count"]), "change": None},
+        {"name": "金融理财", "value": str(stats["t1_count"]), "change": None},
+        {"name": "官方新闻", "value": str(stats["t2_count"]), "change": None},
+        {"name": "综合热点", "value": str(stats["t3_count"]), "change": None},
+        {"name": "社区内容", "value": str(stats["t4_count"]), "change": None},
         {"name": "总计新闻", "value": str(stats["total_count"]), "change": None},
         {"name": "今日新增", "value": str(stats["today_count"]), "change": None},
     ]

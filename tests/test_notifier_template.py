@@ -86,7 +86,7 @@ class TestRenderTemplate:
             total_count=1, grouped_items=grouped,
             **_TIER_CTX,
         )
-        assert "T4·资讯" in html
+        assert "社区内容" in html
         assert "#6b7280" in html  # Default tier color
 
     def test_rank_badge_colors(self):

@@ -91,7 +91,7 @@
 {% set tier = (item.tier | default(4)) | int %}
 {% set tier_color = TIER_COLORS.get(tier, "#6b7280") %}
 {% set tier_bg_color = TIER_BG.get(tier, "#f3f4f6") %}
-{% set tier_label = TIER_LABELS.get(tier, "T4·资讯") %}
+{% set tier_label = TIER_LABELS.get(tier, "社区内容") %}
 {% set rank_num = (item.rank | default(0)) | int %}
 {% set rank_bg = ("#dc2626" if rank_num <= 3 else "#ea580c" if rank_num <= 10 else "#6b7280") %}
 {% set heat_val = (item.heat_score | default(0)) | int %}
