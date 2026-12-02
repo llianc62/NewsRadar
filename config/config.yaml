@@ -42,8 +42,8 @@ crawler:
       # ═══ T2 综合新闻 (60-79) ═══
       - id: "thepaper"
         name: "澎湃新闻"
-        tier: 2
-        priority: 75
+        tier: 3
+        priority: 58
       # - id: "zaobao"
       #   name: "联合早报"
       #   tier: 2
@@ -54,14 +54,14 @@ crawler:
         priority: 73
       - id: "ifeng"
         name: "凤凰网"
-        tier: 2
-        priority: 72
+        tier: 3
+        priority: 56
 
       # ═══ T3 垂直深度 (40-59) ═══
       - id: "juejin"
         name: "稀土掘金"
-        tier: 3
-        priority: 55
+        tier: 4
+        priority: 38
 
       # ═══ T4 内容资讯 (20-39) ═══
       - id: "sspai"
@@ -118,15 +118,15 @@ crawler:
       - id: "chinanews"
         name: "中国新闻网"
         url: "https://rsshub.rssforever.com/chinanews"
-        tier: 2
-        priority: 74
+        tier: 3
+        priority: 57
         enabled: true
         max_age_days: 1
       - id: "huanqiu"
         name: "环球时报"
         url: "https://rsshub.rssforever.com/huanqiu/news"
-        tier: 2
-        priority: 76
+        tier: 3
+        priority: 59
         enabled: true
         max_age_days: 1
       - id: "cctv-world"
@@ -212,28 +212,28 @@ crawler:
         name: "格隆汇"
         url: "https://rsshub.rssforever.com/gelonghui/hot-article"
         tier: 3
-        priority: 56
+        priority: 55
         enabled: true
         max_age_days: 1
       - id: "36kr-news"
         name: "36氪"
         url: "https://rsshub.rssforever.com/36kr/news/latest"
         tier: 3
-        priority: 55
+        priority: 54
         enabled: true
         max_age_days: 1
       - id: "huxiu"
         name: "虎嗅"
         url: "https://rss.huxiu.com/"
         tier: 3
-        priority: 54
+        priority: 53
         enabled: true
         max_age_days: 1
       - id: "xueqiu-hot"
         name: "雪球"
         url: "https://xueqiu.com/hots/topic/rss"
         tier: 3
-        priority: 53
+        priority: 52
         enabled: true
         max_age_days: 1
       - id: "eastmoney-stock"
