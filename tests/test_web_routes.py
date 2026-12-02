@@ -64,3 +64,14 @@ def test_hot_news_no_source_passes_none():
         resp = client.get("/hot-news")
     assert resp.status_code == 200
     assert client.app.state.db.get_recent_news.call_args.kwargs["source_ids"] is None
+
+
+def test_hot_news_source_tag_row_rendered():
+    """tag 行渲染全部源（不随已选源收缩），选中源标 active。"""
+    with _make_client() as client:
+        resp = client.get("/hot-news", params=[("source", "s1")])
+    assert resp.status_code == 200
+    # 选中的 s1 与未选中的 s2 都在 tag 行里
+    assert "toggleSource('s1')" in resp.text
+    assert "toggleSource('s2')" in resp.text
+    assert 'class="keyword-tag active"' in resp.text
