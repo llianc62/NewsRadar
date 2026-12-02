@@ -224,6 +224,8 @@ def _load_analyzer_config(raw: Dict) -> Dict:
             "timeout_seconds": distill_cfg.get("timeout_seconds", 60),
             "retries": distill_cfg.get("retries", 1),
             "truncate_chars": distill_cfg.get("truncate_chars", 3000),
+            # 提炼黑名单：这些源走 jieba，不烧 LLM
+            "skip_sources": list(distill_cfg.get("skip_sources") or []),
         },
     }
 
