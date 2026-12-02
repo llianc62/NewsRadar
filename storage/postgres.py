@@ -146,7 +146,7 @@ _DISTILLED_FRESH_JOIN = (
 # backfill/retry 路径只写副表时主表摘要仍是站点原文。
 _SUMMARY_HYDRATE = "COALESCE(NULLIF(d.summary, ''), a.summary) AS summary"
 
-# search_news_semantic 水合用 LEFT JOIN：无新鲜提炼行的命中（jieba 模式
+# search_news 水合用 LEFT JOIN：无新鲜提炼行的命中（jieba 模式
 # 全库 / backfill 未补齐 / refetch 后 hash 失配）仍返回——主表字段照常、
 # 提炼字段置 NULL。词面命中绝不静默丢结果（§5：旧功能不被新功能拖累）。
 # get_entity_news / get_market_summary 保持 INNER：聚合语义要求有提炼行，
@@ -1712,55 +1712,6 @@ class PostgreSQL:
                 )
                 return cur.fetchall()
 
-    def search_news(
-        self,
-        query: str,
-        limit: int = 10,
-        offset: int = 0,
-    ) -> List[Dict[str, Any]]:
-        """全量搜索新闻，按热度排序，无时间限制。匹配标题、摘要和正文。
-
-        CJK 查询按空白拆成多个关键词，OR 语义匹配（任一命中即返回），
-        避免 "WAIC 世界人工智能大会" 这类多词查询被当成单个精确子串
-        而漏掉只含部分关键词的相关新闻。
-
-        Args:
-            query: 搜索关键词
-            limit: 返回条数上限（默认 10）
-            offset: 偏移量
-        """
-        fields = (
-            "title || ' ' || COALESCE(summary, '')"
-            " || ' ' || COALESCE(content, '')"
-        )
-        if _contains_cjk(query):
-            keywords = [kw for kw in query.split() if kw] or [query]
-            or_clauses = " OR ".join([f"({fields}) ILIKE %s" for _ in keywords])
-            condition = f"({or_clauses})"
-            params: List[Any] = [f"%{kw}%" for kw in keywords]
-        else:
-            condition = (
-                f"to_tsvector('simple', {fields})"
-                " @@ plainto_tsquery('simple', %s)"
-            )
-            params = [query]
-
-        with self.get_conn() as conn:
-            with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-                cur.execute(
-                    f"""SELECT id, title, source_id, source_name, source_type,
-                               tier, priority, url, mobile_url, summary,
-                               tags, heat_score, sentiment_score,
-                               crawled_from, is_analyzed,
-                               published_at, created_at
-                        FROM news_articles
-                        WHERE {condition}
-                        ORDER BY heat_score DESC NULLS LAST, created_at DESC NULLS LAST
-                        LIMIT %s OFFSET %s""",
-                    params + [limit, offset],
-                )
-                return cur.fetchall()
-
     # ═════════════════════════════════════════════════════════════════
     # 新闻提炼派生层（news_distilled / news_embeddings）
     # ═════════════════════════════════════════════════════════════════
@@ -1923,11 +1874,11 @@ class PostgreSQL:
                     for r in rows
                 ]
 
-    def search_news_semantic(
+    def search_news(
         self,
         query: str,
         query_embedding: Optional[List[float]] = None,
-        days: int = 7,
+        days: int = 0,
         event_type: str = "",
         limit: int = 10,
     ) -> Dict[str, Any]:
@@ -1937,30 +1888,42 @@ class PostgreSQL:
         自动降级纯词面单通道（mode="keyword-only"）。水合 LEFT JOIN 新鲜
         提炼行（content_hash 校验）：无提炼行的命中照样返回——主表字段
         照常、提炼字段置 NULL、摘要回退站点原文；摘要副表优先。
+
+        Args:
+            query: 查询语句（CJK 按空白拆词 OR 匹配 title/summary/content）
+            query_embedding: 查询向量；``None`` 时只走词面通道
+            days: 近 N 天窗口；``0`` 或负数 = 不限时间（全量历史）
+            event_type: 只返回有该类提炼行的文章（空 = 不过滤）
+            limit: 返回条数上限（钳制到 1-50）
         """
+        limit = max(1, min(limit, 50))
+
         # ① 向量通道
         vec_urls: List[str] = []
         if query_embedding is not None:
             try:
                 q = _vec_to_str(query_embedding)
+                vec_sql = (
+                    """SELECT e.url
+                       FROM news_embeddings e
+                       JOIN news_articles a ON a.url = e.url"""
+                )
+                vec_params: List[Any] = []
+                if days > 0:
+                    vec_sql += (" WHERE COALESCE(a.published_at, a.created_at)"
+                                " >= NOW() - make_interval(days => %s)")
+                    vec_params.append(days)
+                vec_sql += " ORDER BY e.embedding <=> %s::vector LIMIT 50"
+                vec_params.append(q)
                 with self.get_conn() as conn:
                     with conn.cursor() as cur:
-                        cur.execute(
-                            """SELECT e.url
-                               FROM news_embeddings e
-                               JOIN news_articles a ON a.url = e.url
-                               WHERE COALESCE(a.published_at, a.created_at)
-                                   >= NOW() - make_interval(days => %s)
-                               ORDER BY e.embedding <=> %s::vector
-                               LIMIT 50""",
-                            (days, q),
-                        )
+                        cur.execute(vec_sql, tuple(vec_params))
                         vec_urls = [r[0] for r in cur.fetchall()]
             except Exception as exc:
                 print(f"[DB] vector channel failed, degrade to keyword: {exc}")
                 vec_urls = []
 
-        # ② 词面通道（复用 search_news 的 CJK OR-ILIKE 语义 + 时间窗）
+        # ② 词面通道（CJK OR-ILIKE 语义 + 可选时间窗）
         fields = (
             "title || ' ' || COALESCE(summary, '')"
             " || ' ' || COALESCE(content, '')"
@@ -1976,16 +1939,18 @@ class PostgreSQL:
                 " @@ plainto_tsquery('simple', %s)"
             )
             params = [query]
+        if days > 0:
+            condition += (" AND COALESCE(published_at, created_at)"
+                          " >= NOW() - make_interval(days => %s)")
+            params.append(days)
         with self.get_conn() as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     f"""SELECT url FROM news_articles
                         WHERE {condition}
-                          AND COALESCE(published_at, created_at)
-                              >= NOW() - make_interval(days => %s)
                         ORDER BY heat_score DESC NULLS LAST
                         LIMIT 50""",
-                    params + [days],
+                    tuple(params),
                 )
                 kw_urls = [r[0] for r in cur.fetchall()]
 
