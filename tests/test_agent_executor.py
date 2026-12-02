@@ -74,6 +74,24 @@ class TestNormalizeLongResult:
 
 
 class TestNormalizeBackwardCompat:
+    def test_search_news_dict_shape_mode_and_items(self):
+        """search_news 合并后返回 {mode, items}：mode 标量保留，items 展平。"""
+        raw = json.dumps(
+            {
+                "mode": "keyword-only",
+                "items": [
+                    {"title": "标题A", "source_name": "来源A", "summary": "摘要A"},
+                    {"title": "标题B", "source_name": "来源B", "summary": "摘要B"},
+                ],
+            },
+            ensure_ascii=False,
+        )
+        result = ReActExecutor._normalize_tool_result(raw)
+        assert "mode: keyword-only" in result
+        assert "共 2 条结果" in result
+        assert "标题A" in result
+        assert "标题B" in result
+
     def test_top_level_list_flattened(self):
         """顶层 list 返回值仍逐条展平（regression guard）。"""
         raw = json.dumps(
