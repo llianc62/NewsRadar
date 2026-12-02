@@ -323,7 +323,7 @@ class TestGetHotTopics:
 
 
 # ═══════════════════════════════════════════════════════════════════
-# 新闻提炼层三工具（search_news_semantic / get_entity_news /
+# search_news（双通道引擎）+ 提炼层工具（get_entity_news /
 # get_market_summary）+ init_db 固定 JiebaAnalyzer
 # ═══════════════════════════════════════════════════════════════════
 
@@ -377,47 +377,64 @@ class TestInitDbPinsJiebaAnalyzer:
             srv._analyzer, srv._embedding = saved_analyzer, saved_embedding
 
 
-class TestSearchNewsSemantic:
+class TestSearchNews:
     def test_no_db_raises(self):
         restore = _set_db(None)
         try:
             with pytest.raises(RuntimeError, match="数据库未连接"):
-                srv.search_news_semantic("大涨")
+                srv.search_news("大涨")
         finally:
             restore()
+
+    def test_semantic_tool_removed(self):
+        """旧工具下线不留别名：模块上不再有 search_news_semantic。"""
+        assert not hasattr(srv, "search_news_semantic")
 
     def test_embedding_none_delegates_keyword_only(self):
         db = MagicMock()
         db.is_connected = True
-        db.search_news_semantic.return_value = {
+        db.search_news.return_value = {
             "mode": "keyword-only", "items": []}
         r_db, r_emb = _set_db(db), _set_embedding(None)
         try:
-            result = srv.search_news_semantic("大涨", days=7, event_type="market")
+            result = srv.search_news("大涨", days=7, event_type="market")
         finally:
             r_db()
             r_emb()
-        db.search_news_semantic.assert_called_once_with(
+        db.search_news.assert_called_once_with(
             query="大涨", query_embedding=None, days=7,
             event_type="market", limit=10,
         )
         assert result["mode"] == "keyword-only"
+
+    def test_default_days_zero_full_history(self):
+        """默认 days=0 = 不限时间，全量历史可搜。"""
+        db = MagicMock()
+        db.is_connected = True
+        db.search_news.return_value = {"mode": "keyword-only", "items": []}
+        r_db, r_emb = _set_db(db), _set_embedding(None)
+        try:
+            srv.search_news("大涨")
+        finally:
+            r_db()
+            r_emb()
+        assert db.search_news.call_args.kwargs["days"] == 0
 
     def test_embedding_client_embeds_query(self):
         db = MagicMock()
         db.is_connected = True
         emb = MagicMock()
         emb.embed.return_value = [[0.1, 0.2, 0.3]]
-        db.search_news_semantic.return_value = {"mode": "vector+keyword", "items": []}
+        db.search_news.return_value = {"mode": "vector+keyword", "items": []}
         r_db, r_emb = _set_db(db), _set_embedding(emb)
         try:
-            result = srv.search_news_semantic("A股行情", limit=50)
+            result = srv.search_news("A股行情", limit=99)
         finally:
             r_db()
             r_emb()
         emb.embed.assert_called_once_with(["A股行情"])
-        assert db.search_news_semantic.call_args.kwargs["limit"] == 20  # 上限截断
-        assert db.search_news_semantic.call_args.kwargs["query_embedding"] == [0.1, 0.2, 0.3]
+        assert db.search_news.call_args.kwargs["limit"] == 50  # 上限截断
+        assert db.search_news.call_args.kwargs["query_embedding"] == [0.1, 0.2, 0.3]
         assert result["mode"] == "vector+keyword"
 
     def test_embed_failure_degrades_to_keyword_only(self):
@@ -425,14 +442,14 @@ class TestSearchNewsSemantic:
         db.is_connected = True
         emb = MagicMock()
         emb.embed.side_effect = RuntimeError("ollama down")
-        db.search_news_semantic.return_value = {"mode": "keyword-only", "items": []}
+        db.search_news.return_value = {"mode": "keyword-only", "items": []}
         r_db, r_emb = _set_db(db), _set_embedding(emb)
         try:
-            result = srv.search_news_semantic("x")
+            result = srv.search_news("x")
         finally:
             r_db()
             r_emb()
-        assert db.search_news_semantic.call_args.kwargs["query_embedding"] is None
+        assert db.search_news.call_args.kwargs["query_embedding"] is None
         assert result["mode"] == "keyword-only"
 
 
