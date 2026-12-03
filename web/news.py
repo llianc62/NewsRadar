@@ -257,40 +257,40 @@ async def hot_news(
         tier=tier_filter, sentiment=sentiment, keywords=keyword,
         search=search,
         date_from=date_from, date_to=date_to,
-        source_ids=source or None,
+        source_names=source or None,
     )
     total = db.get_news_count(
         tier=tier_filter, sentiment=sentiment, keywords=keyword,
         search=search,
         date_from=date_from, date_to=date_to,
-        source_ids=source or None,
+        source_names=source or None,
     )
     total_pages = max(1, (total + per_page - 1) // per_page)
     # —— 全局状态栏（日期+搜索，不含 facet）——
     global_today = db.get_today_count(date_from=date_from, date_to=date_to, search=search)
     global_sentiment = db.get_sentiment_counts(
         search=search, date_from=date_from, date_to=date_to,
-    )   # 不传 tier/keywords/source_ids → 全局情绪分布
+    )   # 不传 tier/keywords/source_names → 全局情绪分布
     global_high_impact = db.get_high_impact_count(
         search=search, date_from=date_from, date_to=date_to,
-    )   # 不传 tier/keywords/sentiment/source_ids → 全局即时影响
+    )   # 不传 tier/keywords/sentiment/source_names → 全局即时影响
 
     # —— 层级 tab 计数 + 源列表（get_stats，主统计已不含 tier）——
     stats_data = db.get_stats(
         date_from=date_from, date_to=date_to, search=search,
-        source_ids=source or None,
+        source_names=source or None,
         tier=tier_filter, sentiment=sentiment, keywords=keyword or None,
     )   # tier 只作用于 by_source
 
     # —— 情绪 filter 计数（层级之下，随 tier）——
     toggle_sentiment = db.get_sentiment_counts(
         tier=tier_filter, keywords=keyword, search=search,
-        date_from=date_from, date_to=date_to, source_ids=source or None,
+        date_from=date_from, date_to=date_to, source_names=source or None,
     )
 
     keyword_list = db.get_keyword_counts(
         tier=tier_filter, sentiment=sentiment, search=search,
-        date_from=date_from, date_to=date_to, source_ids=source or None,
+        date_from=date_from, date_to=date_to, source_names=source or None,
     )
 
     tier_labels_with_counts = [
@@ -339,14 +339,11 @@ async def hot_news(
                 "remove_url": _remove_filter(request, "keyword", kw),
             })
     if source:
-        _source_name_map = {
-            s["source_id"]: s["source_name"] for s in stats_data["by_source"]
-        }
-        for sid in source:
+        for name in source:
             active_filters.append({
-                "label": _source_name_map.get(sid, sid),
+                "label": name,
                 "type": "source",
-                "remove_url": _remove_filter(request, "source", sid),
+                "remove_url": _remove_filter(request, "source", name),
             })
     if search:
         active_filters.append({
@@ -399,7 +396,7 @@ async def hot_news(
         current_search=search,
         current_sources=source,
         source_options=[
-            {"source_id": s["source_id"], "source_name": s["source_name"], "cnt": s["cnt"]}
+            {"source_name": s["source_name"], "cnt": s["cnt"]}
             for s in stats_data["by_source"]
         ],
         masonry_cards=masonry_cards,

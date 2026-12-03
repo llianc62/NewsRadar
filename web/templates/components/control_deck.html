@@ -78,8 +78,8 @@
       <div class="keyword-scroll-wrap">
         <div class="keyword-scroll">
           {% for s in source_options %}
-          <button onclick='toggleSource({{ s.source_id|tojson }})'
-             class="keyword-tag{% if s.source_id in current_sources %} active{% endif %}">{{ s.source_name }} <span class="tier-seg-count">{{ s.cnt }}</span></button>
+          <button onclick='toggleSource({{ s.source_name|tojson }})'
+             class="keyword-tag{% if s.source_name in current_sources %} active{% endif %}">{{ s.source_name }} <span class="tier-seg-count">{{ s.cnt }}</span></button>
           {% endfor %}
         </div>
       </div>

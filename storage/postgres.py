@@ -1593,7 +1593,7 @@ class PostgreSQL:
         date_from: Optional[str] = None,
         date_to: Optional[str] = None,
         order_by: Optional[str] = None,
-        source_ids: Optional[List[str]] = None,
+        source_names: Optional[List[str]] = None,
     ) -> List[Dict[str, Any]]:
         """Return recent news articles with optional filters.
 
@@ -1652,9 +1652,9 @@ class PostgreSQL:
         if date_to is not None:
             conditions.append("COALESCE(crawled_at, created_at) < %s::date + interval '1 day'")
             params.append(date_to)
-        if source_ids:
-            conditions.append("source_id = ANY(%s)")
-            params.append(list(source_ids))
+        if source_names:
+            conditions.append("source_name = ANY(%s)")
+            params.append(list(source_names))
 
         where = " AND ".join(conditions)
         # 仅搜索请求挂提炼副表（sha256 水合有代价）；无搜索 SQL 与现状等价
@@ -2099,7 +2099,7 @@ class PostgreSQL:
         search: Optional[str] = None,
         date_from: Optional[str] = None,
         date_to: Optional[str] = None,
-        source_ids: Optional[List[str]] = None,
+        source_names: Optional[List[str]] = None,
     ) -> int:
         """Return total count of news articles matching filters."""
         conditions: List[str] = []
@@ -2147,9 +2147,9 @@ class PostgreSQL:
         if date_to is not None:
             conditions.append("COALESCE(crawled_at, created_at) < %s::date + interval '1 day'")
             params.append(date_to)
-        if source_ids:
-            conditions.append("source_id = ANY(%s)")
-            params.append(list(source_ids))
+        if source_names:
+            conditions.append("source_name = ANY(%s)")
+            params.append(list(source_names))
 
         where = " AND ".join(conditions)
         # 仅搜索请求挂提炼副表；无搜索 SQL 与现状等价
@@ -2170,7 +2170,7 @@ class PostgreSQL:
         search: Optional[str] = None,
         date_from: Optional[str] = None,
         date_to: Optional[str] = None,
-        source_ids: Optional[List[str]] = None,
+        source_names: Optional[List[str]] = None,
     ) -> Dict[str, int]:
         """Return {positive, negative, neutral} counts for sentiment bar."""
         conditions = ["(confidence IS NULL OR confidence >= 20)"]
@@ -2207,9 +2207,9 @@ class PostgreSQL:
         if date_to is not None:
             conditions.append("COALESCE(crawled_at, created_at) < %s::date + interval '1 day'")
             params.append(date_to)
-        if source_ids:
-            conditions.append("source_id = ANY(%s)")
-            params.append(list(source_ids))
+        if source_names:
+            conditions.append("source_name = ANY(%s)")
+            params.append(list(source_names))
 
         where = " AND ".join(conditions)
 
@@ -2233,7 +2233,7 @@ class PostgreSQL:
         limit: int = 30,
         date_from: Optional[str] = None,
         date_to: Optional[str] = None,
-        source_ids: Optional[List[str]] = None,
+        source_names: Optional[List[str]] = None,
     ) -> List[Dict[str, Any]]:
         """Return [{tag, cnt}] for keyword cloud, sorted by frequency."""
         conditions = ["(confidence IS NULL OR confidence >= 20)"]
@@ -2268,9 +2268,9 @@ class PostgreSQL:
         if date_to is not None:
             conditions.append("COALESCE(crawled_at, created_at) < %s::date + interval '1 day'")
             params.append(date_to)
-        if source_ids:
-            conditions.append("source_id = ANY(%s)")
-            params.append(list(source_ids))
+        if source_names:
+            conditions.append("source_name = ANY(%s)")
+            params.append(list(source_names))
 
         where = " AND ".join(conditions)
 
@@ -2292,7 +2292,7 @@ class PostgreSQL:
         search: Optional[str] = None,
         date_from: Optional[str] = None,
         date_to: Optional[str] = None,
-        source_ids: Optional[List[str]] = None,
+        source_names: Optional[List[str]] = None,
     ) -> int:
         """Return count of high-heat articles (proxy for 'immediate impact')."""
         conditions = [
@@ -2342,9 +2342,9 @@ class PostgreSQL:
         # Fall back to today when no date params given (backward compatible)
         if date_from is None and date_to is None:
             conditions.append("COALESCE(crawled_at, created_at) >= CURRENT_DATE")
-        if source_ids:
-            conditions.append("source_id = ANY(%s)")
-            params.append(list(source_ids))
+        if source_names:
+            conditions.append("source_name = ANY(%s)")
+            params.append(list(source_names))
 
         where = " AND ".join(conditions)
 
@@ -2390,7 +2390,7 @@ class PostgreSQL:
 
     def get_stats(self, date_from: Optional[str] = None, date_to: Optional[str] = None,
                   search: Optional[str] = None,
-                  source_ids: Optional[List[str]] = None,
+                  source_names: Optional[List[str]] = None,
                   tier: Optional[int] = None,
                   sentiment: Optional[str] = None,
                   keywords: Optional[List[str]] = None) -> Dict[str, Any]:
@@ -2398,7 +2398,7 @@ class PostgreSQL:
 
         向下级联口径：主统计（tier 计数/总数/今日）= 除 tier 外全部已选条件
         （层级 tab 自身计数不含 tier，否则选 tier 后其它档归零）；by_source =
-        除 source_ids 外全部已选条件（含 tier，源列表随层级收窄）。
+        除 source_names 外全部已选条件（含 tier，源列表随层级收窄）。
         """
         conditions = ["(confidence IS NULL OR confidence >= 20)"]
         params: list = []
@@ -2436,13 +2436,13 @@ class PostgreSQL:
                     " || ' ' || array_to_string(tags, ' ')) ILIKE %s"
                 )
                 params.append(f"%{kw}%")
-        # 主统计 = 除 tier 外全部已选条件（含 source_ids）；tier 只进 by_source。
-        # 两条查询各自独立拼装，避免共享 conditions 被 source_ids/tier 交叉污染。
+        # 主统计 = 除 tier 外全部已选条件（含 source_names）；tier 只进 by_source。
+        # 两条查询各自独立拼装，避免共享 conditions 被 source_names/tier 交叉污染。
         stats_conditions = list(conditions)
         stats_params = list(params)
-        if source_ids:
-            stats_conditions.append("source_id = ANY(%s)")
-            stats_params.append(list(source_ids))
+        if source_names:
+            stats_conditions.append("source_name = ANY(%s)")
+            stats_params.append(list(source_names))
         where_clause = " WHERE " + " AND ".join(stats_conditions)
 
         source_conditions = list(conditions)
@@ -2470,7 +2470,7 @@ class PostgreSQL:
                 stats = dict(cur.fetchone())
 
                 cur.execute(
-                    f"SELECT source_id, source_name, COUNT(*) AS cnt FROM news_articles{source_where_clause} GROUP BY source_id, source_name ORDER BY cnt DESC",
+                    f"SELECT source_name, COUNT(*) AS cnt FROM news_articles{source_where_clause} GROUP BY source_name ORDER BY cnt DESC",
                     source_params,
                 )
                 stats["by_source"] = cur.fetchall()
