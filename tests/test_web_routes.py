@@ -54,7 +54,8 @@ def test_hot_news_source_filter_passed_to_db():
     assert client.app.state.db.get_news_count.call_args.kwargs["source_ids"] == ["s1", "s2"]
     assert client.app.state.db.get_sentiment_counts.call_args.kwargs["source_ids"] == ["s1", "s2"]
     assert client.app.state.db.get_keyword_counts.call_args.kwargs["source_ids"] == ["s1", "s2"]
-    assert client.app.state.db.get_high_impact_count.call_args.kwargs["source_ids"] == ["s1", "s2"]
+    # 全局栏（即时影响/情绪分布/今日热点）不随已选源收缩（facet 只影响层级以下）
+    assert "source_ids" not in client.app.state.db.get_high_impact_count.call_args.kwargs
     # active chip 用 source_name 展示已选源
     assert "源A" in resp.text
 
@@ -117,7 +118,7 @@ def test_hot_news_filters_use_js_toggles():
 
 
 def test_hot_news_route_faceted_call_args():
-    """faceted 口径：路由把 tier/keywords/search/sentiment 统一传给各统计查询。"""
+    """向下级联：全局栏只按日期+搜索；tier 只影响 by_source 与情绪 filter 计数。"""
     with _make_client() as client:
         resp = client.get(
             "/hot-news",
@@ -125,10 +126,29 @@ def test_hot_news_route_faceted_call_args():
         )
     assert resp.status_code == 200
     db = client.app.state.db
+    # get_stats 仍收 tier=2（供 by_source）+ 其余条件
     stats_kwargs = db.get_stats.call_args.kwargs
     assert stats_kwargs["tier"] == 2
     assert stats_kwargs["keywords"] == ["AI"]
     assert stats_kwargs["search"] == "英伟达"
     assert stats_kwargs["source_ids"] == ["s1"]
+    # 全局栏：今日热点 / 即时影响 只按日期+搜索
+    assert db.get_today_count.call_args.kwargs["search"] == "英伟达"
+    hi_kwargs = db.get_high_impact_count.call_args.kwargs
+    assert hi_kwargs["search"] == "英伟达"
+    assert hi_kwargs.get("tier") is None
+    assert hi_kwargs.get("keywords") is None
+    assert hi_kwargs.get("sentiment") is None
+    assert "source_ids" not in hi_kwargs
+    # get_sentiment_counts 被调两次：一次带 tier（toggle），一次不带（global）
+    sent_calls = db.get_sentiment_counts.call_args_list
+    assert len(sent_calls) == 2
+    toggles = [c for c in sent_calls if c.kwargs.get("tier") == 2]
+    globals_ = [c for c in sent_calls if c.kwargs.get("tier") is None]
+    assert len(toggles) == 1
+    assert len(globals_) == 1
+    assert toggles[0].kwargs["search"] == "英伟达"
+    assert globals_[0].kwargs["search"] == "英伟达"
+    # 关键字列表仍随 tier/sentiment/search 收窄
     assert db.get_keyword_counts.call_args.kwargs["search"] == "英伟达"
-    assert db.get_high_impact_count.call_args.kwargs["sentiment"] is None
+    assert db.get_keyword_counts.call_args.kwargs["tier"] == 2

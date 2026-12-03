@@ -266,25 +266,31 @@ async def hot_news(
         source_ids=source or None,
     )
     total_pages = max(1, (total + per_page - 1) // per_page)
+    # —— 全局状态栏（日期+搜索，不含 facet）——
+    global_today = db.get_today_count(date_from=date_from, date_to=date_to, search=search)
+    global_sentiment = db.get_sentiment_counts(
+        search=search, date_from=date_from, date_to=date_to,
+    )   # 不传 tier/keywords/source_ids → 全局情绪分布
+    global_high_impact = db.get_high_impact_count(
+        search=search, date_from=date_from, date_to=date_to,
+    )   # 不传 tier/keywords/sentiment/source_ids → 全局即时影响
+
+    # —— 层级 tab 计数 + 源列表（get_stats，主统计已不含 tier）——
     stats_data = db.get_stats(
         date_from=date_from, date_to=date_to, search=search,
         source_ids=source or None,
         tier=tier_filter, sentiment=sentiment, keywords=keyword or None,
+    )   # tier 只作用于 by_source
+
+    # —— 情绪 filter 计数（层级之下，随 tier）——
+    toggle_sentiment = db.get_sentiment_counts(
+        tier=tier_filter, keywords=keyword, search=search,
+        date_from=date_from, date_to=date_to, source_ids=source or None,
     )
-    sentiment_counts = db.get_sentiment_counts(
-        tier=tier_filter, keywords=keyword,
-        date_from=date_from, date_to=date_to,
-        source_ids=source or None,
-    )
+
     keyword_list = db.get_keyword_counts(
         tier=tier_filter, sentiment=sentiment, search=search,
-        date_from=date_from, date_to=date_to,
-        source_ids=source or None,
-    )
-    high_impact = db.get_high_impact_count(
-        tier=tier_filter, keywords=keyword, sentiment=sentiment,
-        date_from=date_from, date_to=date_to,
-        source_ids=source or None,
+        date_from=date_from, date_to=date_to, source_ids=source or None,
     )
 
     tier_labels_with_counts = [
@@ -297,18 +303,18 @@ async def hot_news(
 
     sentiment_toggles = [
         {"value": "positive", "label": "利好", "css_class": "positive",
-         "count": sentiment_counts["positive"]},
+         "count": toggle_sentiment["positive"]},
         {"value": "negative", "label": "利空", "css_class": "negative",
-         "count": sentiment_counts["negative"]},
+         "count": toggle_sentiment["negative"]},
         {"value": "neutral", "label": "中性", "css_class": "neutral",
-         "count": sentiment_counts["neutral"]},
+         "count": toggle_sentiment["neutral"]},
     ]
 
-    sent_total = sum(sentiment_counts.values()) or 1
+    sent_total = sum(global_sentiment.values()) or 1
     sentiment_pct = {
-        "negative_pct": round(sentiment_counts["negative"] / sent_total * 100, 1),
-        "neutral_pct": round(sentiment_counts["neutral"] / sent_total * 100, 1),
-        "positive_pct": round(sentiment_counts["positive"] / sent_total * 100, 1),
+        "negative_pct": round(global_sentiment["negative"] / sent_total * 100, 1),
+        "neutral_pct": round(global_sentiment["neutral"] / sent_total * 100, 1),
+        "positive_pct": round(global_sentiment["positive"] / sent_total * 100, 1),
     }
 
     active_filters = []
@@ -378,10 +384,10 @@ async def hot_news(
     html = render_template(
         "pages/hot_news.html",
         active_page="hot-news",
-        today_hot=stats_data["today_count"],
-        positive_signal=sentiment_counts["positive"],
-        high_impact=high_impact,
-        sentiment_counts=sentiment_counts,
+        today_hot=global_today,
+        positive_signal=global_sentiment["positive"],
+        high_impact=global_high_impact,
+        sentiment_counts=global_sentiment,
         sentiment_pct=sentiment_pct,
         tier_labels=tier_labels_with_counts,
         sentiment_toggles=sentiment_toggles,

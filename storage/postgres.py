@@ -2396,8 +2396,9 @@ class PostgreSQL:
                   keywords: Optional[List[str]] = None) -> Dict[str, Any]:
         """Return dashboard stats: counts by tier, source, and today's new.
 
-        faceted 口径：by_source = 除 source_ids 外全部已选条件（源多选不收缩）；
-        主统计（tier 计数/总数/今日）= 全部条件含 source_ids。
+        向下级联口径：主统计（tier 计数/总数/今日）= 除 tier 外全部已选条件
+        （层级 tab 自身计数不含 tier，否则选 tier 后其它档归零）；by_source =
+        除 source_ids 外全部已选条件（含 tier，源列表随层级收窄）。
         """
         conditions = ["(confidence IS NULL OR confidence >= 20)"]
         params: list = []
@@ -2421,9 +2422,6 @@ class PostgreSQL:
                     " @@ plainto_tsquery('simple', %s)"
                 )
                 params.append(search)
-        if tier is not None:
-            conditions.append("tier = %s")
-            params.append(tier)
         if sentiment == "positive":
             conditions.append("sentiment_score >= 67")
         elif sentiment == "negative":
@@ -2438,14 +2436,21 @@ class PostgreSQL:
                     " || ' ' || array_to_string(tags, ' ')) ILIKE %s"
                 )
                 params.append(f"%{kw}%")
-        # by_source = 除 source_ids 外全部条件（源多选，源列表不随已选源收缩）；
-        # source_ids 只进主统计查询（tier 计数联动）
-        source_where_clause = " WHERE " + " AND ".join(conditions)
+        # 主统计 = 除 tier 外全部已选条件（含 source_ids）；tier 只进 by_source。
+        # 两条查询各自独立拼装，避免共享 conditions 被 source_ids/tier 交叉污染。
+        stats_conditions = list(conditions)
         stats_params = list(params)
         if source_ids:
-            conditions.append("source_id = ANY(%s)")
+            stats_conditions.append("source_id = ANY(%s)")
             stats_params.append(list(source_ids))
-        where_clause = " WHERE " + " AND ".join(conditions)
+        where_clause = " WHERE " + " AND ".join(stats_conditions)
+
+        source_conditions = list(conditions)
+        source_params = list(params)
+        if tier is not None:
+            source_conditions.append("tier = %s")
+            source_params.append(tier)
+        source_where_clause = " WHERE " + " AND ".join(source_conditions)
 
         with self.get_conn() as conn:
             with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
@@ -2466,11 +2471,53 @@ class PostgreSQL:
 
                 cur.execute(
                     f"SELECT source_id, source_name, COUNT(*) AS cnt FROM news_articles{source_where_clause} GROUP BY source_id, source_name ORDER BY cnt DESC",
-                    params,
+                    source_params,
                 )
                 stats["by_source"] = cur.fetchall()
 
                 return stats
+
+    def get_today_count(
+        self,
+        date_from: Optional[str] = None,
+        date_to: Optional[str] = None,
+        search: Optional[str] = None,
+    ) -> int:
+        """今日新增文章数（只按日期范围+搜索词，不含任何 facet）。"""
+        conditions = [
+            "(confidence IS NULL OR confidence >= 20)",
+            "COALESCE(crawled_at, created_at) >= CURRENT_DATE",
+            "COALESCE(crawled_at, created_at) < CURRENT_DATE + interval '1 day'",
+        ]
+        params: List[Any] = []
+        if date_from is not None:
+            conditions.append("COALESCE(crawled_at, created_at) >= %s::date")
+            params.append(date_from)
+        if date_to is not None:
+            conditions.append("COALESCE(crawled_at, created_at) < %s::date + interval '1 day'")
+            params.append(date_to)
+        if search is not None:
+            if _contains_cjk(search):
+                conditions.append(
+                    "(title || ' ' || COALESCE(summary, '')"
+                    " || ' ' || COALESCE(content, '')) ILIKE %s"
+                )
+                params.append(f"%{search}%")
+            else:
+                conditions.append(
+                    "to_tsvector('simple', title || ' ' || COALESCE(summary, '')"
+                    " || ' ' || COALESCE(content, ''))"
+                    " @@ plainto_tsquery('simple', %s)"
+                )
+                params.append(search)
+
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"SELECT COUNT(*) FROM news_articles WHERE {' AND '.join(conditions)}",
+                    params,
+                )
+                return cur.fetchone()[0]
 
     def get_article_by_url(self, url: str) -> Optional[Dict[str, Any]]:
         """Return the first article matching *url*, or None."""
