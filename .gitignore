@@ -24,6 +24,7 @@ docs/superpowers
 
 output/
 data/
+logs/
 
 .coverage
 news/parser.py,cover
