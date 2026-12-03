@@ -120,7 +120,7 @@ crawler:
         url: "https://rsshub.rssforever.com/chinanews"
         tier: 3
         priority: 57
-        enabled: true
+        enabled: false
         max_age_days: 1
       - id: "huanqiu"
         name: "环球时报"
@@ -141,7 +141,7 @@ crawler:
         url: "https://rsshub.rssforever.com/guancha/headline"
         tier: 2
         priority: 74
-        enabled: true
+        enabled: false
         max_age_days: 1
       - id: "stcn-hot"
         name: "证券时报"
@@ -345,7 +345,7 @@ analyzer:
     timeout_seconds: 60
     retries: 1             # JSON 校验失败重试次数（语义层）
     truncate_chars: 3000  # prompt 正文截断
-    skip_sources: ["中国新闻网", "观察者网", "少数派", "稀土掘金"]  # 提炼黑名单：这些源走 jieba，不烧 LLM
+    skip_sources: ["中国新闻网", "观察者网", "爱范儿", "少数派", "稀土掘金"]  # 提炼黑名单：这些源走 jieba，不烧 LLM
 
 web:
   host: "0.0.0.0"

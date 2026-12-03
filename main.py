@@ -185,8 +185,9 @@ class NewsRadarDaemon:
         if mcp_cfg.get("enabled"):
             asyncio.create_task(self._supervisor.watch(), name="mcp_watch")
 
-        # 7. 启动即触发同步
-        await self._scheduler.trigger("Sync")
+        # 7. 启动即触发抓取和同步任务
+        # await self._scheduler.trigger("Crawl")
+        # await self._scheduler.trigger("Sync")
 
         # 8. Wait for shutdown signal
         shutdown_task = asyncio.create_task(
