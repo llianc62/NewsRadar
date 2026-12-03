@@ -197,11 +197,17 @@ function toggleSource(sid) {
   window.location.search = params.toString();
 }
 
-// ── 层级 toggle ──
+// ── 层级 toggle：切到具体层级且层级变了 → 清掉该层级下已失效的新闻源 ──
 function toggleTier(tierValue) {
   var params = new URLSearchParams(window.location.search);
-  if (!tierValue || String(tierValue) === '0') params.delete('tier');
-  else params.set('tier', tierValue);
+  var current = params.get('tier') || '0';
+  var next = String(tierValue || '0');
+  if (next === '0') {
+    params.delete('tier');           // 全部：保留已选新闻源
+  } else {
+    if (next !== current) params.delete('source');  // 切到别的具体层级 → 清源
+    params.set('tier', next);
+  }
   params.set('page', '1');
   window.location.search = params.toString();
 }
