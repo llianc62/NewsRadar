@@ -71,10 +71,32 @@ def test_hot_news_source_tag_row_rendered():
     with _make_client() as client:
         resp = client.get("/hot-news", params=[("source", "s1")])
     assert resp.status_code == 200
-    # 选中的 s1 与未选中的 s2 都在 tag 行里
-    assert "toggleSource('s1')" in resp.text
-    assert "toggleSource('s2')" in resp.text
+    # 选中的 s1 与未选中的 s2 都在 tag 行里（tojson 形式：单引号属性 + JSON 字符串）
+    assert """onclick='toggleSource("s1")'""" in resp.text
+    assert """onclick='toggleSource("s2")'""" in resp.text
     assert 'class="keyword-tag active"' in resp.text
+
+
+def test_hot_news_toggle_onclick_escapes_quotes():
+    """keyword/source 的 onclick 参数走 tojson：单引号转义为 \\u0027，不能逃逸字符串执行脚本。"""
+    payload = "a');alert(1)//"
+    with _make_client() as client:
+        db = client.app.state.db
+        db.get_keyword_counts.return_value = [{"tag": payload, "cnt": 3}]
+        db.get_stats.return_value = {
+            "total_count": 0, "today_count": 0,
+            "t1_count": 0, "t2_count": 0, "t3_count": 0, "t4_count": 0,
+            "by_source": [{"source_id": payload, "source_name": "恶意源", "cnt": 1}],
+        }
+        resp = client.get("/hot-news")
+    assert resp.status_code == 200
+    # tojson：属性单引号包裹，参数是 JSON 字符串，单引号被转成 \u0027
+    assert """onclick='toggleKeyword("a\\u0027);alert(1)//")'""" in resp.text
+    assert """onclick='toggleSource("a\\u0027);alert(1)//")'""" in resp.text
+    # 旧的裸单引号拼接形式不再出现，payload 无法逃逸字符串
+    assert "toggleKeyword('" not in resp.text
+    assert "toggleSource('" not in resp.text
+    assert "a');alert(1)//" not in resp.text
 
 
 def test_hot_news_filters_use_js_toggles():
