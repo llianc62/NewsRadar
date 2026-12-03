@@ -256,3 +256,55 @@ class TestSourceIdsFilter:
         sql, _ = capture_sql(mock_cursor)
         assert "GROUP BY source_id, source_name" in sql
         assert "ORDER BY cnt DESC" in sql
+
+
+class TestFacetedCascade:
+    """faceted 口径：get_stats 主统计=全部条件含 source_ids；by_source=除 source_ids 外全部条件。"""
+
+    def _stats_row(self):
+        return {
+            "t1_count": 0, "t2_count": 0, "t3_count": 0, "t4_count": 0,
+            "total_count": 0, "today_count": 0,
+        }
+
+    def test_get_stats_faceted_conditions(self, db, mock_cursor):
+        """tier/sentiment/keywords/source_ids 全选时，两条查询的条件拼装。"""
+        mock_cursor.fetchone.return_value = self._stats_row()
+        mock_cursor.fetchall.return_value = []
+        db.get_stats(tier=2, sentiment='positive', keywords=['AI'], source_ids=['s1'])
+        calls = mock_cursor.execute.call_args_list
+        main_sql, main_params = calls[0][0][0], calls[0][0][1]
+        source_sql, source_params = calls[-1][0][0], calls[-1][0][1]
+        # 主统计 = 全部条件（含 source_ids）
+        assert "tier = %s" in main_sql
+        assert 2 in main_params
+        assert "sentiment_score >= 67" in main_sql
+        assert "ILIKE" in main_sql
+        assert "%AI%" in main_params
+        assert "source_id = ANY(%s)" in main_sql
+        assert ["s1"] in main_params
+        # by_source = 除 source_ids 外全部条件
+        assert "tier = %s" in source_sql
+        assert 2 in source_params
+        assert "sentiment_score >= 67" in source_sql
+        assert "ILIKE" in source_sql
+        assert "%AI%" in source_params
+        assert "source_id = ANY(%s)" not in source_sql
+        assert ["s1"] not in source_params
+
+    def test_get_stats_by_source_excludes_tier_zero(self, db, mock_cursor):
+        """tier=None 时 by_source 不含 tier 条件；neutral 阈值正确。"""
+        mock_cursor.fetchone.return_value = self._stats_row()
+        mock_cursor.fetchall.return_value = []
+        db.get_stats(tier=None, sentiment='neutral', keywords=None)
+        calls = mock_cursor.execute.call_args_list
+        source_sql = calls[-1][0][0]
+        assert "sentiment_score > 33 AND sentiment_score < 67" in source_sql
+        assert "tier = %s" not in source_sql
+
+    def test_get_high_impact_count_with_sentiment(self, db, mock_cursor):
+        """get_high_impact_count 新增 sentiment 条件。"""
+        mock_cursor.fetchone.return_value = [3]
+        db.get_high_impact_count(sentiment='negative')
+        sql, _ = capture_sql(mock_cursor)
+        assert "sentiment_score <= 33" in sql
