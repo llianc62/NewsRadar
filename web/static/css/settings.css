@@ -477,8 +477,8 @@
 }
 
 .source-tier-badge.t4 {
-  background: var(--bg-warm);
-  color: var(--text-muted);
+  background: rgba(124,58,237,0.1);
+  color: #7c3aed;
 }
 
 /* ── Source type badge ── */
