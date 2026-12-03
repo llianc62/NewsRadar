@@ -77,13 +77,36 @@ def test_hot_news_source_tag_row_rendered():
     assert 'class="keyword-tag active"' in resp.text
 
 
-def test_hot_news_links_keep_source_param():
-    """源筛选已选时，层级/情绪链接与分页链接都带 source 参数（跨筛选不丢参）。"""
+def test_hot_news_filters_use_js_toggles():
+    """筛选链接改用 JS toggle（URLSearchParams 保留全部参数），不再手拼 URL。"""
     with _make_client() as client:
         client.app.state.db.get_news_count.return_value = 45  # 渲染分页条
         resp = client.get("/hot-news", params=[("source", "s1"), ("page", "2")])
     assert resp.status_code == 200
-    # 层级/情绪链接（control_deck 手拼 href，无 &amp; 转义）
-    assert "&source=s1" in resp.text
-    # 分页链接（hot_news.html 用 &amp; 转义）
-    assert "&amp;source=s1" in resp.text
+    # 层级 / 情绪 / 分页 / 清除全部 均改为 JS 处理
+    assert "toggleTier('" in resp.text
+    assert "toggleSentiment('" in resp.text
+    assert "goPage(" in resp.text
+    assert "clearAllFilters()" in resp.text
+    # 手拼 URL 已清零（不再出现 date_from=/&source= 拼接的 href）
+    assert "date_from=" not in resp.text
+    assert "&source=" not in resp.text
+    assert "&amp;source=" not in resp.text
+
+
+def test_hot_news_route_faceted_call_args():
+    """faceted 口径：路由把 tier/keywords/search/sentiment 统一传给各统计查询。"""
+    with _make_client() as client:
+        resp = client.get(
+            "/hot-news",
+            params={"tier": "2", "keyword": "AI", "search": "英伟达", "source": "s1"},
+        )
+    assert resp.status_code == 200
+    db = client.app.state.db
+    stats_kwargs = db.get_stats.call_args.kwargs
+    assert stats_kwargs["tier"] == 2
+    assert stats_kwargs["keywords"] == ["AI"]
+    assert stats_kwargs["search"] == "英伟达"
+    assert stats_kwargs["source_ids"] == ["s1"]
+    assert db.get_keyword_counts.call_args.kwargs["search"] == "英伟达"
+    assert db.get_high_impact_count.call_args.kwargs["sentiment"] is None

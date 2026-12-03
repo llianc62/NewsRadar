@@ -2288,6 +2288,7 @@ class PostgreSQL:
         self,
         tier: Optional[int] = None,
         keywords: Optional[List[str]] = None,
+        sentiment: Optional[str] = None,
         search: Optional[str] = None,
         date_from: Optional[str] = None,
         date_to: Optional[str] = None,
@@ -2303,6 +2304,12 @@ class PostgreSQL:
         if tier is not None:
             conditions.append("tier = %s")
             params.append(tier)
+        if sentiment == "positive":
+            conditions.append("sentiment_score >= 67")
+        elif sentiment == "negative":
+            conditions.append("sentiment_score <= 33")
+        elif sentiment == "neutral":
+            conditions.append("sentiment_score > 33 AND sentiment_score < 67")
         if keywords:
             for kw in keywords:
                 conditions.append(
@@ -2383,8 +2390,15 @@ class PostgreSQL:
 
     def get_stats(self, date_from: Optional[str] = None, date_to: Optional[str] = None,
                   search: Optional[str] = None,
-                  source_ids: Optional[List[str]] = None) -> Dict[str, Any]:
-        """Return dashboard stats: counts by tier, source, and today's new."""
+                  source_ids: Optional[List[str]] = None,
+                  tier: Optional[int] = None,
+                  sentiment: Optional[str] = None,
+                  keywords: Optional[List[str]] = None) -> Dict[str, Any]:
+        """Return dashboard stats: counts by tier, source, and today's new.
+
+        faceted 口径：by_source = 除 source_ids 外全部已选条件（源多选不收缩）；
+        主统计（tier 计数/总数/今日）= 全部条件含 source_ids。
+        """
         conditions = ["(confidence IS NULL OR confidence >= 20)"]
         params: list = []
         if date_from:
@@ -2407,7 +2421,24 @@ class PostgreSQL:
                     " @@ plainto_tsquery('simple', %s)"
                 )
                 params.append(search)
-        # by_source 只用日期(+搜索)条件：源 tag 列表不随已选源收缩（与关键词行一致），
+        if tier is not None:
+            conditions.append("tier = %s")
+            params.append(tier)
+        if sentiment == "positive":
+            conditions.append("sentiment_score >= 67")
+        elif sentiment == "negative":
+            conditions.append("sentiment_score <= 33")
+        elif sentiment == "neutral":
+            conditions.append("sentiment_score > 33 AND sentiment_score < 67")
+        if keywords:
+            for kw in keywords:
+                conditions.append(
+                    "(title || ' ' || COALESCE(summary, '')"
+                    " || ' ' || COALESCE(content, '')"
+                    " || ' ' || array_to_string(tags, ' ')) ILIKE %s"
+                )
+                params.append(f"%{kw}%")
+        # by_source = 除 source_ids 外全部条件（源多选，源列表不随已选源收缩）；
         # source_ids 只进主统计查询（tier 计数联动）
         source_where_clause = " WHERE " + " AND ".join(conditions)
         stats_params = list(params)
