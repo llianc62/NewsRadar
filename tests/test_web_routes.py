@@ -71,19 +71,64 @@ def test_hot_news_source_tag_row_rendered():
     with _make_client() as client:
         resp = client.get("/hot-news", params=[("source", "s1")])
     assert resp.status_code == 200
-    # 选中的 s1 与未选中的 s2 都在 tag 行里
-    assert "toggleSource('s1')" in resp.text
-    assert "toggleSource('s2')" in resp.text
+    # 选中的 s1 与未选中的 s2 都在 tag 行里（tojson 形式：单引号属性 + JSON 字符串）
+    assert """onclick='toggleSource("s1")'""" in resp.text
+    assert """onclick='toggleSource("s2")'""" in resp.text
     assert 'class="keyword-tag active"' in resp.text
 
 
-def test_hot_news_links_keep_source_param():
-    """源筛选已选时，层级/情绪链接与分页链接都带 source 参数（跨筛选不丢参）。"""
+def test_hot_news_toggle_onclick_escapes_quotes():
+    """keyword/source 的 onclick 参数走 tojson：单引号转义为 \\u0027，不能逃逸字符串执行脚本。"""
+    payload = "a');alert(1)//"
+    with _make_client() as client:
+        db = client.app.state.db
+        db.get_keyword_counts.return_value = [{"tag": payload, "cnt": 3}]
+        db.get_stats.return_value = {
+            "total_count": 0, "today_count": 0,
+            "t1_count": 0, "t2_count": 0, "t3_count": 0, "t4_count": 0,
+            "by_source": [{"source_id": payload, "source_name": "恶意源", "cnt": 1}],
+        }
+        resp = client.get("/hot-news")
+    assert resp.status_code == 200
+    # tojson：属性单引号包裹，参数是 JSON 字符串，单引号被转成 \u0027
+    assert """onclick='toggleKeyword("a\\u0027);alert(1)//")'""" in resp.text
+    assert """onclick='toggleSource("a\\u0027);alert(1)//")'""" in resp.text
+    # 旧的裸单引号拼接形式不再出现，payload 无法逃逸字符串
+    assert "toggleKeyword('" not in resp.text
+    assert "toggleSource('" not in resp.text
+    assert "a');alert(1)//" not in resp.text
+
+
+def test_hot_news_filters_use_js_toggles():
+    """筛选链接改用 JS toggle（URLSearchParams 保留全部参数），不再手拼 URL。"""
     with _make_client() as client:
         client.app.state.db.get_news_count.return_value = 45  # 渲染分页条
         resp = client.get("/hot-news", params=[("source", "s1"), ("page", "2")])
     assert resp.status_code == 200
-    # 层级/情绪链接（control_deck 手拼 href，无 &amp; 转义）
-    assert "&source=s1" in resp.text
-    # 分页链接（hot_news.html 用 &amp; 转义）
-    assert "&amp;source=s1" in resp.text
+    # 层级 / 情绪 / 分页 / 清除全部 均改为 JS 处理
+    assert "toggleTier('" in resp.text
+    assert "toggleSentiment('" in resp.text
+    assert "goPage(" in resp.text
+    assert "clearAllFilters()" in resp.text
+    # 手拼 URL 已清零（不再出现 date_from=/&source= 拼接的 href）
+    assert "date_from=" not in resp.text
+    assert "&source=" not in resp.text
+    assert "&amp;source=" not in resp.text
+
+
+def test_hot_news_route_faceted_call_args():
+    """faceted 口径：路由把 tier/keywords/search/sentiment 统一传给各统计查询。"""
+    with _make_client() as client:
+        resp = client.get(
+            "/hot-news",
+            params={"tier": "2", "keyword": "AI", "search": "英伟达", "source": "s1"},
+        )
+    assert resp.status_code == 200
+    db = client.app.state.db
+    stats_kwargs = db.get_stats.call_args.kwargs
+    assert stats_kwargs["tier"] == 2
+    assert stats_kwargs["keywords"] == ["AI"]
+    assert stats_kwargs["search"] == "英伟达"
+    assert stats_kwargs["source_ids"] == ["s1"]
+    assert db.get_keyword_counts.call_args.kwargs["search"] == "英伟达"
+    assert db.get_high_impact_count.call_args.kwargs["sentiment"] is None

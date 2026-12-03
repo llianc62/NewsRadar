@@ -267,8 +267,9 @@ async def hot_news(
     )
     total_pages = max(1, (total + per_page - 1) // per_page)
     stats_data = db.get_stats(
-        date_from=date_from, date_to=date_to,
+        date_from=date_from, date_to=date_to, search=search,
         source_ids=source or None,
+        tier=tier_filter, sentiment=sentiment, keywords=keyword or None,
     )
     sentiment_counts = db.get_sentiment_counts(
         tier=tier_filter, keywords=keyword,
@@ -276,12 +277,12 @@ async def hot_news(
         source_ids=source or None,
     )
     keyword_list = db.get_keyword_counts(
-        tier=tier_filter, sentiment=sentiment,
+        tier=tier_filter, sentiment=sentiment, search=search,
         date_from=date_from, date_to=date_to,
         source_ids=source or None,
     )
     high_impact = db.get_high_impact_count(
-        tier=tier_filter, keywords=keyword,
+        tier=tier_filter, keywords=keyword, sentiment=sentiment,
         date_from=date_from, date_to=date_to,
         source_ids=source or None,
     )
