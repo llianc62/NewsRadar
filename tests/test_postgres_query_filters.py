@@ -179,87 +179,87 @@ class TestSearchRouting:
         assert "to_tsvector" not in sql
 
 
-class TestSourceIdsFilter:
-    """source_ids 多选过滤：条件统一 source_id = ANY(%s)。
+class TestSourceNamesFilter:
+    """source_names 多选过滤：条件统一 source_name = ANY(%s)。
 
-    get_stats 例外（设计文档 §3）：source_ids 只进主统计查询，
+    get_stats 例外（设计文档 §3）：source_names 只进主统计查询，
     by_source 子查询保持仅日期条件——tag 行不随已选源收缩。
     """
 
-    def test_source_ids_in_get_recent_news(self, db, mock_cursor):
+    def test_source_names_in_get_recent_news(self, db, mock_cursor):
         mock_cursor.fetchall.return_value = []
-        db.get_recent_news(source_ids=["s1", "s2"])
+        db.get_recent_news(source_names=["s1", "s2"])
         sql, params = capture_sql(mock_cursor)
-        assert "source_id = ANY(%s)" in sql
+        assert "source_name = ANY(%s)" in sql
         assert ["s1", "s2"] in params
 
-    def test_source_ids_in_get_news_count(self, db, mock_cursor):
+    def test_source_names_in_get_news_count(self, db, mock_cursor):
         mock_cursor.fetchone.return_value = [5]
-        db.get_news_count(source_ids=["s1", "s2"])
+        db.get_news_count(source_names=["s1", "s2"])
         sql, params = capture_sql(mock_cursor)
-        assert "source_id = ANY(%s)" in sql
+        assert "source_name = ANY(%s)" in sql
         assert ["s1", "s2"] in params
 
-    def test_source_ids_in_get_sentiment_counts(self, db, mock_cursor):
+    def test_source_names_in_get_sentiment_counts(self, db, mock_cursor):
         mock_cursor.fetchone.return_value = {"positive": 1, "negative": 0, "neutral": 2}
-        db.get_sentiment_counts(source_ids=["s1", "s2"])
+        db.get_sentiment_counts(source_names=["s1", "s2"])
         sql, params = capture_sql(mock_cursor)
-        assert "source_id = ANY(%s)" in sql
+        assert "source_name = ANY(%s)" in sql
         assert ["s1", "s2"] in params
 
-    def test_source_ids_in_get_keyword_counts(self, db, mock_cursor):
+    def test_source_names_in_get_keyword_counts(self, db, mock_cursor):
         mock_cursor.fetchall.return_value = []
-        db.get_keyword_counts(source_ids=["s1", "s2"])
+        db.get_keyword_counts(source_names=["s1", "s2"])
         sql, params = capture_sql(mock_cursor)
-        assert "source_id = ANY(%s)" in sql
+        assert "source_name = ANY(%s)" in sql
         assert ["s1", "s2"] in params
 
-    def test_source_ids_in_get_high_impact_count(self, db, mock_cursor):
+    def test_source_names_in_get_high_impact_count(self, db, mock_cursor):
         mock_cursor.fetchone.return_value = [3]
-        db.get_high_impact_count(source_ids=["s1", "s2"])
+        db.get_high_impact_count(source_names=["s1", "s2"])
         sql, params = capture_sql(mock_cursor)
-        assert "source_id = ANY(%s)" in sql
+        assert "source_name = ANY(%s)" in sql
         assert ["s1", "s2"] in params
 
-    def test_source_ids_in_get_stats_main_query_only(self, db, mock_cursor):
+    def test_source_names_in_get_stats_main_query_only(self, db, mock_cursor):
         """get_stats 主统计查询带 ANY；by_source 子查询不带（仅日期条件）。"""
         mock_cursor.fetchone.return_value = {
             "t1_count": 0, "t2_count": 0, "t3_count": 0, "t4_count": 0,
             "total_count": 0, "today_count": 0,
         }
         mock_cursor.fetchall.return_value = []
-        db.get_stats(source_ids=["s1"])
+        db.get_stats(source_names=["s1"])
         calls = mock_cursor.execute.call_args_list
         main_sql, main_params = calls[0][0][0], calls[0][0][1]
         source_sql, source_params = calls[-1][0][0], calls[-1][0][1]
-        assert "source_id = ANY(%s)" in main_sql
+        assert "source_name = ANY(%s)" in main_sql
         assert ["s1"] in main_params
-        assert "source_id = ANY(%s)" not in source_sql
+        assert "source_name = ANY(%s)" not in source_sql
         assert ["s1"] not in source_params
 
-    def test_no_source_ids_no_clause(self, db, mock_cursor):
+    def test_no_source_names_no_clause(self, db, mock_cursor):
         mock_cursor.fetchall.return_value = []
         db.get_recent_news()
         sql, _ = capture_sql(mock_cursor)
         assert "ANY(%s)" not in sql
 
-    def test_stats_by_source_groups_by_id(self, db, mock_cursor):
-        """by_source 查询改为 GROUP BY source_id, source_name（取最后一次 execute）。"""
+    def test_stats_by_source_groups_by_name(self, db, mock_cursor):
+        """by_source 查询改为 GROUP BY source_name（取最后一次 execute）。"""
         mock_cursor.fetchone.return_value = {
             "t1_count": 0, "t2_count": 0, "t3_count": 0, "t4_count": 0,
             "total_count": 0, "today_count": 0,
         }
         mock_cursor.fetchall.return_value = [
-            {"source_id": "s1", "source_name": "X", "cnt": 3}
+            {"source_name": "X", "cnt": 3}
         ]
         db.get_stats()
         sql, _ = capture_sql(mock_cursor)
-        assert "GROUP BY source_id, source_name" in sql
+        assert "GROUP BY source_name" in sql
         assert "ORDER BY cnt DESC" in sql
 
 
 class TestFacetedCascade:
-    """faceted 口径：get_stats 主统计=全部条件含 source_ids；by_source=除 source_ids 外全部条件。"""
+    """faceted 口径：get_stats 主统计=全部条件含 source_names；by_source=除 source_names 外全部条件。"""
 
     def _stats_row(self):
         return {
@@ -268,31 +268,31 @@ class TestFacetedCascade:
         }
 
     def test_get_stats_faceted_conditions(self, db, mock_cursor):
-        """tier/sentiment/keywords/source_ids 全选时，两条查询的条件拼装。
+        """tier/sentiment/keywords/source_names 全选时，两条查询的条件拼装。
 
         向下级联：tier 只进 by_source；主统计（层级 tab 计数）不含 tier。
         """
         mock_cursor.fetchone.return_value = self._stats_row()
         mock_cursor.fetchall.return_value = []
-        db.get_stats(tier=2, sentiment='positive', keywords=['AI'], source_ids=['s1'])
+        db.get_stats(tier=2, sentiment='positive', keywords=['AI'], source_names=['s1'])
         calls = mock_cursor.execute.call_args_list
         main_sql, main_params = calls[0][0][0], calls[0][0][1]
         source_sql, source_params = calls[-1][0][0], calls[-1][0][1]
-        # 主统计 = 除 tier 外全部条件（含 source_ids），不含 tier
+        # 主统计 = 除 tier 外全部条件（含 source_names），不含 tier
         assert "tier = %s" not in main_sql
         assert 2 not in main_params
         assert "sentiment_score >= 67" in main_sql
         assert "ILIKE" in main_sql
         assert "%AI%" in main_params
-        assert "source_id = ANY(%s)" in main_sql
+        assert "source_name = ANY(%s)" in main_sql
         assert ["s1"] in main_params
-        # by_source = 除 source_ids 外全部条件（含 tier）
+        # by_source = 除 source_names 外全部条件（含 tier）
         assert "tier = %s" in source_sql
         assert 2 in source_params
         assert "sentiment_score >= 67" in source_sql
         assert "ILIKE" in source_sql
         assert "%AI%" in source_params
-        assert "source_id = ANY(%s)" not in source_sql
+        assert "source_name = ANY(%s)" not in source_sql
         assert ["s1"] not in source_params
 
     def test_get_stats_by_source_excludes_tier_zero(self, db, mock_cursor):
