@@ -180,10 +180,10 @@ class TestSearchRouting:
 
 
 class TestSourceNamesFilter:
-    """source_names 多选过滤：条件统一 source_name = ANY(%s)。
+    """source_names 多选过滤：条件统一 source_name = ANY(%s)，
+    作用于层级以下（结果列表/计数/情绪/关键字/即时影响）。
 
-    get_stats 例外（设计文档 §3）：source_names 只进主统计查询，
-    by_source 子查询保持仅日期条件——tag 行不随已选源收缩。
+    get_stats 不收 source_names——层级 tab 计数不随已选源收窄。
     """
 
     def test_source_names_in_get_recent_news(self, db, mock_cursor):
@@ -221,22 +221,6 @@ class TestSourceNamesFilter:
         assert "source_name = ANY(%s)" in sql
         assert ["s1", "s2"] in params
 
-    def test_source_names_in_get_stats_main_query_only(self, db, mock_cursor):
-        """get_stats 主统计查询带 ANY；by_source 子查询不带（仅日期条件）。"""
-        mock_cursor.fetchone.return_value = {
-            "t1_count": 0, "t2_count": 0, "t3_count": 0, "t4_count": 0,
-            "total_count": 0, "today_count": 0,
-        }
-        mock_cursor.fetchall.return_value = []
-        db.get_stats(source_names=["s1"])
-        calls = mock_cursor.execute.call_args_list
-        main_sql, main_params = calls[0][0][0], calls[0][0][1]
-        source_sql, source_params = calls[-1][0][0], calls[-1][0][1]
-        assert "source_name = ANY(%s)" in main_sql
-        assert ["s1"] in main_params
-        assert "source_name = ANY(%s)" not in source_sql
-        assert ["s1"] not in source_params
-
     def test_no_source_names_no_clause(self, db, mock_cursor):
         mock_cursor.fetchall.return_value = []
         db.get_recent_news()
@@ -259,7 +243,7 @@ class TestSourceNamesFilter:
 
 
 class TestFacetedCascade:
-    """faceted 口径：get_stats 主统计=全部条件含 source_names；by_source=除 source_names 外全部条件。"""
+    """faceted 口径：get_stats 主统计=日期+搜索+情绪+关键字（不含 tier/源）；by_source=加 tier（不含源）。"""
 
     def _stats_row(self):
         return {
@@ -268,32 +252,30 @@ class TestFacetedCascade:
         }
 
     def test_get_stats_faceted_conditions(self, db, mock_cursor):
-        """tier/sentiment/keywords/source_names 全选时，两条查询的条件拼装。
+        """tier/sentiment/keywords 全选时，两条查询的条件拼装。
 
-        向下级联：tier 只进 by_source；主统计（层级 tab 计数）不含 tier。
+        向下级联：tier 只进 by_source；主统计（层级 tab 计数）不含 tier、不含源。
         """
         mock_cursor.fetchone.return_value = self._stats_row()
         mock_cursor.fetchall.return_value = []
-        db.get_stats(tier=2, sentiment='positive', keywords=['AI'], source_names=['s1'])
+        db.get_stats(tier=2, sentiment='positive', keywords=['AI'])
         calls = mock_cursor.execute.call_args_list
         main_sql, main_params = calls[0][0][0], calls[0][0][1]
         source_sql, source_params = calls[-1][0][0], calls[-1][0][1]
-        # 主统计 = 除 tier 外全部条件（含 source_names），不含 tier
+        # 主统计 = 日期+搜索+情绪+关键字（不含 tier、不含源）
         assert "tier = %s" not in main_sql
         assert 2 not in main_params
+        assert "source_name = ANY(%s)" not in main_sql
         assert "sentiment_score >= 67" in main_sql
         assert "ILIKE" in main_sql
         assert "%AI%" in main_params
-        assert "source_name = ANY(%s)" in main_sql
-        assert ["s1"] in main_params
-        # by_source = 除 source_names 外全部条件（含 tier）
+        # by_source = 日期+搜索+tier+情绪+关键字（不含源）
         assert "tier = %s" in source_sql
         assert 2 in source_params
         assert "sentiment_score >= 67" in source_sql
         assert "ILIKE" in source_sql
         assert "%AI%" in source_params
         assert "source_name = ANY(%s)" not in source_sql
-        assert ["s1"] not in source_params
 
     def test_get_stats_by_source_excludes_tier_zero(self, db, mock_cursor):
         """tier=None 时 by_source 不含 tier 条件；neutral 阈值正确。"""
