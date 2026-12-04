@@ -483,7 +483,7 @@ def notify_window(now: datetime, times: List[str],
     手动触发或 timer 晚醒只是窗口自然延到 now，语义一致。
     """
     points = _parse_times(times)
-    today = now.replace(tzinfo=None)
+    today = now.replace(tzinfo=None, second=0, microsecond=0)
     for point in reversed(points):
         candidate = datetime.combine(today.date(), point)
         if candidate < today:
