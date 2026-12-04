@@ -275,10 +275,9 @@ async def hot_news(
         search=search, date_from=date_from, date_to=date_to,
     )   # 不传 tier/keywords/sentiment/source_names → 全局即时影响
 
-    # —— 层级 tab 计数 + 源列表（get_stats，主统计已不含 tier）——
+    # —— 层级 tab 计数 + 源列表（get_stats，主统计已不含 tier/源）——
     stats_data = db.get_stats(
         date_from=date_from, date_to=date_to, search=search,
-        source_names=source or None,
         tier=tier_filter, sentiment=sentiment, keywords=keyword or None,
     )   # tier 只作用于 by_source
 
