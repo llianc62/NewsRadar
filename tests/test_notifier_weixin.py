@@ -32,6 +32,13 @@ def test_notify_window_monday_morning():
     assert end == now
 
 
+def test_notify_window_just_after_trigger_point():
+    now = MONDAY.replace(hour=9, second=0, microsecond=172)
+    start, end = notify_window(now, TIMES)
+    assert start == datetime(2026, 11, 27, 20, 0)  # 跨周末回退周五，而非 09:00
+    assert end == now
+
+
 def test_notify_window_mid_morning():
     now = MONDAY.replace(hour=10, minute=30)
     start, _ = notify_window(now, TIMES)
