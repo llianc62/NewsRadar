@@ -3,8 +3,8 @@
 
 邮件：关键词分组 HTML 报告 + SMTP（``run_notifier``，Cloud CI 在用），
 特别关注组（``[SPECIAL_GROUPS]``）置顶显示。
-微信：定时推送报告轮（``WeixinNewsNotifier``）——代码圈窗口/黑名单/
-特别关注词，主会话常驻 agent 三段式成文；executor 吞异常
+微信：定时推送报告轮（``WeixinNewsNotifier``）——代码圈窗口/黑名单，
+主会话常驻 agent 两段式成文；executor 吞异常
 （``[Executor 错误]`` 前缀）时降级纯标题列表直发。
 """
 
@@ -519,49 +519,22 @@ def _fallback_list(items: List[dict], header: str) -> str:
     return "\n".join(lines)
 
 
-def _special_word_lines(freq_path: str) -> List[str]:
-    """特别关注组 → 报告指令素材行（``组名：词1、词2``）。
-
-    无词表文件 / 无 ``[SPECIAL_GROUPS]`` 区 / 组内无词 → 空列表
-    （报告省略特别关注节，与无区行为一致）。
-    """
-    if not freq_path or not os.path.exists(freq_path):
-        return []
-    from news.keywords import load_frequency_words
-
-    groups, _, _ = load_frequency_words(freq_path)
-    lines: List[str] = []
-    for g in groups:
-        if not g.get("special"):
-            continue
-        words = list(g.get("words") or []) + [
-            rx.pattern for rx in (g.get("regexes") or [])]
-        if not words:
-            continue
-        label = g.get("display_name") or g.get("name") or "特别关注"
-        lines.append(f"{label}：{'、'.join(words)}")
-    return lines
-
-
-def _build_report_prompt(items: List[dict], special_lines: List[str],
-                          start: datetime, end: datetime,
+def _build_report_prompt(items: List[dict], start: datetime, end: datetime,
                           max_chars: int) -> str:
-    """报告指令：REPORT_PREFIX + 报告头 + 三段式要求 + 原料清单。"""
+    """报告指令：REPORT_PREFIX + 报告头 + 两段式要求 + 原料清单。"""
     from agent.agent import REPORT_PREFIX
 
     header = _report_header(start, end, len(items))
-    sections: List[str] = []
-    if special_lines:
-        sections.append(
-            "◆ 特别关注\n（总结原料中命中以下特别关注词组的新闻，无命中则省略本段）")
-        sections.extend(special_lines)
-    sections.append("◆ 增量总览\n（这段时间都发生了什么：按主题归纳窗口内全部增量新闻）")
-    sections.append("◆ 总结看法\n（观点层：趋势、关联、值得盯的点）")
+    sections: List[str] = [
+        "◆ 大事件\n（按主题归纳这段时间内所有值得关注的新闻，覆盖各主要方向，不要只挑热度最高的几条）",
+        "◆ 全局视角\n（趋势、关联、值得盯的点）",
+    ]
     material = "\n".join(_render_item(i + 1, it) for i, it in enumerate(items))
     return (
         f"{REPORT_PREFIX}{header}\n\n"
-        "请基于下面的新闻原料生成这份微信定时推送报告，纯文本、"
-        "不要 markdown、不要自拟标题行（报告头由系统生成）。\n\n"
+        "请基于下面的新闻原料，用简短的文字汇总这段时间发生的所有大事件，"
+        "最后用全局视角做一段总结。纯文本、不要 markdown、"
+        "不要自拟标题行（报告头由系统生成）。\n\n"
         + "\n\n".join(sections)
         + f"\n\n要求：总长度不超过 {max_chars} 字；原料按热度降序。\n\n"
         f"新闻原料：\n{material}"
@@ -622,10 +595,7 @@ class WeixinNewsNotifier:
         header = _report_header(start, end, len(items))
         max_chars = int(self._config["weixin"].get("max_message_chars", 3000)
                         * 0.9)  # 预留分片余量
-        freq_path = self._config["notification"].get(
-            "frequency_words", "config/frequency_words.txt")
-        prompt = _build_report_prompt(
-            items, _special_word_lines(freq_path), start, end, max_chars)
+        prompt = _build_report_prompt(items, start, end, max_chars)
 
         factory = self._factory
         async with factory.default_lock:
