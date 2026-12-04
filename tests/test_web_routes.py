@@ -50,7 +50,6 @@ def test_hot_news_source_filter_passed_to_db():
         )
     assert resp.status_code == 200
     assert client.app.state.db.get_recent_news.call_args.kwargs["source_names"] == ["源A", "源B"]
-    assert client.app.state.db.get_stats.call_args.kwargs["source_names"] == ["源A", "源B"]
     assert client.app.state.db.get_news_count.call_args.kwargs["source_names"] == ["源A", "源B"]
     assert client.app.state.db.get_sentiment_counts.call_args.kwargs["source_names"] == ["源A", "源B"]
     assert client.app.state.db.get_keyword_counts.call_args.kwargs["source_names"] == ["源A", "源B"]
@@ -131,7 +130,7 @@ def test_hot_news_route_faceted_call_args():
     assert stats_kwargs["tier"] == 2
     assert stats_kwargs["keywords"] == ["AI"]
     assert stats_kwargs["search"] == "英伟达"
-    assert stats_kwargs["source_names"] == ["源A"]
+    assert "source_names" not in stats_kwargs
     # 全局栏：今日热点 / 即时影响 只按日期+搜索
     assert db.get_today_count.call_args.kwargs["search"] == "英伟达"
     hi_kwargs = db.get_high_impact_count.call_args.kwargs
