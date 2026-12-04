@@ -1,6 +1,6 @@
 """news/notifier.py 微信推送报告轮单元测试 — fake rt/agent/send/db。
 
-报告轮 = 代码圈窗口/黑名单/特别关注词 + 主 agent 三段式成文；
+报告轮 = 代码圈窗口/黑名单 + 主 agent 两段式成文；
 executor 吞异常（[Executor 错误] 前缀）→ 降级纯标题列表直发。
 """
 import asyncio
@@ -141,12 +141,10 @@ class FakeFactory:
         return FakeMainAgent()
 
 
-def _config(times=None, weekdays_only=True, black_list=(), max_items=30,
-            freq_path=""):
+def _config(times=None, weekdays_only=True, black_list=(), max_items=30):
     return {
         "app": {"timezone": "Asia/Shanghai"},
-        "notification": {"black_list": list(black_list),
-                         "frequency_words": freq_path},
+        "notification": {"black_list": list(black_list)},
         "weixin": {
             "max_message_chars": 3000,
             "notifier": {
@@ -282,39 +280,19 @@ async def test_send_failure_returns_false(monkeypatch):
     assert "微信通道未就绪" in result["summary"]
 
 
-# ── 报告指令（三段式 + 特别关注词） ─────────────────────────────
-
-def _special_words_file(tmp_path, content):
-    path = tmp_path / "words.txt"
-    path.write_text(content, encoding="utf-8")
-    return str(path)
-
+# ── 报告指令（两段式） ────────────────────────────────────────
 
 @pytest.mark.asyncio
-async def test_prompt_contains_sections_and_prefix(monkeypatch, tmp_path):
+async def test_prompt_contains_sections_and_prefix(monkeypatch):
     _freeze_now(monkeypatch, MONDAY.replace(hour=12))
-    freq = _special_words_file(
-        tmp_path,
-        "[GLOBAL_FILTER]\n震惊\n\n[SPECIAL_GROUPS]\n[持仓]\n茅台\n\n"
-        "[WORD_GROUPS]\n[科技]\n芯片\n")
     db, send = FakeDB([_item(1, distill_summary="一句话摘要",
                              key_facts=["事实A"])]), FakeSend()
     agent = FakeMainAgent(reply="x")
-    await _notifier(db, send, _config(freq_path=freq), agent=agent)[0].run()
+    await _notifier(db, send, _config(), agent=agent)[0].run()
     prompt = agent.chat_calls[0][0]
     assert prompt.startswith(REPORT_PREFIX)
-    for fragment in ("特别关注", "持仓", "茅台", "增量总览", "总结看法",
-                     "标题1", "财联社", "一句话摘要", "事实A"):
+    for fragment in ("大事件", "全局视角", "标题1", "财联社", "一句话摘要", "事实A"):
         assert fragment in prompt, f"报告指令缺: {fragment}"
-
-
-@pytest.mark.asyncio
-async def test_push_without_special_words_omits_section(monkeypatch, tmp_path):
-    freq = _special_words_file(tmp_path, "[WORD_GROUPS]\n[科技]\n芯片\n")
-    db, send = FakeDB([_item()]), FakeSend()
-    agent = FakeMainAgent(reply="x")
-    await _notifier(db, send, _config(freq_path=freq), agent=agent)[0].run()
-    assert "特别关注" not in agent.chat_calls[0][0]
 
 
 @pytest.mark.asyncio
