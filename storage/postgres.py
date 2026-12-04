@@ -2390,15 +2390,14 @@ class PostgreSQL:
 
     def get_stats(self, date_from: Optional[str] = None, date_to: Optional[str] = None,
                   search: Optional[str] = None,
-                  source_names: Optional[List[str]] = None,
                   tier: Optional[int] = None,
                   sentiment: Optional[str] = None,
                   keywords: Optional[List[str]] = None) -> Dict[str, Any]:
         """Return dashboard stats: counts by tier, source, and today's new.
 
-        向下级联口径：主统计（tier 计数/总数/今日）= 除 tier 外全部已选条件
-        （层级 tab 自身计数不含 tier，否则选 tier 后其它档归零）；by_source =
-        除 source_names 外全部已选条件（含 tier，源列表随层级收窄）。
+        向下级联口径：主统计（tier 计数/总数/今日）= 日期+搜索+情绪+关键字
+        （不含 tier、不含源，选源/选 tier 后其它档计数不收窄）；by_source =
+        日期+搜索+tier+情绪+关键字（不含源，源列表随层级收窄）。
         """
         conditions = ["(confidence IS NULL OR confidence >= 20)"]
         params: list = []
@@ -2436,15 +2435,10 @@ class PostgreSQL:
                     " || ' ' || array_to_string(tags, ' ')) ILIKE %s"
                 )
                 params.append(f"%{kw}%")
-        # 主统计 = 除 tier 外全部已选条件（含 source_names）；tier 只进 by_source。
-        # 两条查询各自独立拼装，避免共享 conditions 被 source_names/tier 交叉污染。
-        stats_conditions = list(conditions)
-        stats_params = list(params)
-        if source_names:
-            stats_conditions.append("source_name = ANY(%s)")
-            stats_params.append(list(source_names))
-        where_clause = " WHERE " + " AND ".join(stats_conditions)
+        # 主统计 = 日期+搜索+情绪+关键字（不含 tier、不含源）。
+        where_clause = " WHERE " + " AND ".join(conditions)
 
+        # by_source = 日期+搜索+tier+情绪+关键字（不含源），独立拼装避免污染主统计。
         source_conditions = list(conditions)
         source_params = list(params)
         if tier is not None:
@@ -2465,7 +2459,7 @@ class PostgreSQL:
                                           AND COALESCE(crawled_at, created_at) < CURRENT_DATE + interval '1 day')
                            AS today_count
                        FROM news_articles{where_clause}""",
-                    stats_params,
+                    params,
                 )
                 stats = dict(cur.fetchone())
 
