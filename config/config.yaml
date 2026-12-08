@@ -405,10 +405,12 @@ weixin:
   agent_id: ""                   # 通道默认角色（agent_definitions 的 ID；空 = 默认助手）；微信内发 /agent 名字 可临时切换
   model: "quick"                 # agent.models 中的模型档位
   max_message_chars: 3000
-  # 定时新闻推送 — 工作日定点把增量新闻汇总推给扫码本人（owner）。
-  # 报告由主会话常驻 agent 生成（两段式：大事件/全局视角），
-  # agent 失败回退纯标题列表；需 weixin.enabled 同时为 true；
-  # 手动触发一次走 scheduler.trigger("WeixinNotify")。
+  # 定时新闻推送 — 定点把增量新闻汇总推给扫码本人（owner）。
+  # 新管线：agent 内部自动化任务（AgentTaskRunner + 专属报告 agent，
+  # 见 agent/tasks.py 与 agent/ReportAgent.md）——报告 agent 调
+  # get_incremental_news 拉料成文后调 push_weixin_text 推送；
+  # agent 中途失败无降级直发，下个定点窗口自动回溯。
+  # 需 weixin.enabled 同时为 true；手动触发无入口（重启 daemon 生效配置）。
   notifier:
     enabled: true               # 开关（true 时 times/model 会被校验）
     times: ["09:00", "12:00", "20:00"]  # 每日触发时刻（HH:MM），空列表 = 不注册任务
