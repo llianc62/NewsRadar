@@ -67,26 +67,21 @@ class NewsRadarDaemon:
                           stop_event=self._scheduler.stop_event)
         return await self._scheduler.run_blocking(crawler, crawler.sync_cycle)
 
-    def _register_weixin_notify(self, channel) -> None:
-        """weixin.notifier 启用时注册 WeixinNotify 定点推送任务。
+    def _setup_report_agent(self) -> None:
+        """weixin.notifier 启用时构建报告 agent（装配定时任务 runner）。
 
-        接线：channel.notify_text（含分片）注入 WeixinNewsNotifier，
-        scheduler 以 times 模式定时；工作日判断在 job 内。
-        手动触发走 ``scheduler.trigger("WeixinNotify")``。
+        定时推送是 agent 内部自动化：报告 agent 专属会话 + 白名单工具
+        （get_incremental_news / push_weixin_text），不再经 scheduler 拼
+        巨型 prompt 调主会话。channel 由 run() 先行注入 factory。
         """
-        weixin_notifier_cfg = self.config.get("weixin", {}).get("notifier", {})
-        if not (weixin_notifier_cfg.get("enabled")
-                and weixin_notifier_cfg.get("times")):
+        notifier = self.config.get("weixin", {}).get("notifier", {})
+        if not (notifier.get("enabled") and notifier.get("times")):
             return
-        from news.notifier import WeixinNewsNotifier
+        from agent.factory import report_assistant_definition
 
-        weixin_notifier = WeixinNewsNotifier(self.config, self.db,
-                                             channel.notify_text,
-                                             self._agent_factory)
-        self._scheduler.register("WeixinNotify", weixin_notifier.run,
-                                 times=weixin_notifier_cfg["times"])
-        print(f"[Startup] Weixin notifier scheduled at "
-              f"{', '.join(weixin_notifier_cfg['times'])}")
+        self._agent_factory.build(report_assistant_definition(self.config))
+        print(f"[Startup] Report agent scheduled at "
+              f"{', '.join(notifier['times'])}")
 
     # ── Agent factory ────────────────────────────────────────────
 
@@ -108,6 +103,7 @@ class NewsRadarDaemon:
                 compress_threshold=agent_cfg["compress_threshold"],
                 compress_target=agent_cfg["compress_target"],
                 min_window=agent_cfg["min_window"],
+                timezone=self.config["app"]["timezone"],
             )
             await agent_factory.start()
         except BaseException:
@@ -148,6 +144,7 @@ class NewsRadarDaemon:
         # Optional personal WeChat channel. It uses the same AgentFactory and
         # PostgreSQL-backed sessions as the web chat.
         weixin_cfg = self.config.get("weixin", {})
+        channel = None
         if weixin_cfg.get("enabled"):
             from agent.weixin import WeixinChannel
 
@@ -158,7 +155,12 @@ class NewsRadarDaemon:
                 self.config["agent"],
             )
             self._weixin_task = asyncio.create_task(channel.run(), name="weixin")
-            self._register_weixin_notify(channel)
+
+        # 微信定时推送：agent 内部定时任务（channel 后置注入，push 工具
+        # 闭包读取；未启用 weixin 时 channel=None，推送工具返回错误文本）
+        agent_factory.set_weixin_channel(channel)
+        self._setup_report_agent()
+        await agent_factory.start_task_runners()
 
         # 4. 创建 Web 应用（注册 Agent 路由）
         s3_config = self.config.get("storage", {}).get("resource", {})
@@ -242,9 +244,13 @@ class NewsRadarDaemon:
             except Exception as e:
                 print(f"[Daemon] Weixin channel stop error (non-fatal): {e}")
 
-        # 4. 关掉工厂的共享 MCP 连接:其 owner 任务是长驻的,
-        # 不先关会让下面的 gather 等满超时。
+        # 4. 停 agent 内部定时任务（报告 agent runner），再关工厂的共享
+        # MCP 连接:其 owner 任务是长驻的,不先关会让下面的 gather 等满超时。
         if self._agent_factory is not None:
+            try:
+                await self._agent_factory.stop_task_runners()
+            except Exception as e:
+                print(f"[Daemon] Stop task runners error (non-fatal): {e}")
             try:
                 await asyncio.wait_for(self._agent_factory.close(), timeout=5)
             except asyncio.TimeoutError:
