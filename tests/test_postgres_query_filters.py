@@ -363,3 +363,28 @@ class TestSearchNewsPaginationTotal:
         result = db.search_news("x", query_embedding=None, limit=1, offset=1)
         assert result["total"] == 3
         assert result["next_offset"] == 2
+
+
+class TestSearchNewsVectorSqlBase:
+    """向量通道 SQL 以 WHERE 1=1 基底起步，窗口条件一律 AND 拼接。"""
+
+    def test_days_zero_window_conditions_follow_where_base(
+            self, db, mock_cursor):
+        mock_cursor.fetchall.side_effect = [[], []]
+        db.search_news("大涨", query_embedding=[0.1], days=0,
+                       start="2026-12-08 09:00", end="2026-12-09 09:00")
+        vec_sql = mock_cursor.execute.call_args_list[0][0][0]
+        assert "WHERE 1=1" in vec_sql
+        assert "e.url AND" not in vec_sql  # 条件不得挂到 JOIN ... ON 上
+        assert ("AND COALESCE(a.published_at, a.created_at) >= %s"
+                in vec_sql)
+        assert ("AND COALESCE(a.published_at, a.created_at) < %s"
+                in vec_sql)
+
+    def test_days_positive_window_also_and_chained(self, db, mock_cursor):
+        mock_cursor.fetchall.side_effect = [[], []]
+        db.search_news("大涨", query_embedding=[0.1], days=3)
+        vec_sql = mock_cursor.execute.call_args_list[0][0][0]
+        assert "WHERE 1=1" in vec_sql
+        assert ("AND COALESCE(a.published_at, a.created_at)"
+                " >= NOW() - make_interval(days => %s)") in vec_sql

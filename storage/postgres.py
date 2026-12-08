@@ -1946,11 +1946,12 @@ class PostgreSQL:
                 vec_sql = (
                     """SELECT e.url
                        FROM news_embeddings e
-                       JOIN news_articles a ON a.url = e.url"""
+                       JOIN news_articles a ON a.url = e.url
+                       WHERE 1=1"""
                 )
                 vec_params: List[Any] = []
                 if days > 0:
-                    vec_sql += (" WHERE COALESCE(a.published_at, a.created_at)"
+                    vec_sql += (" AND COALESCE(a.published_at, a.created_at)"
                                 " >= NOW() - make_interval(days => %s)")
                     vec_params.append(days)
                 if start:
