@@ -323,8 +323,8 @@ class TestGetHotTopics:
 
 
 # ═══════════════════════════════════════════════════════════════════
-# search_news（双通道引擎）+ 提炼层工具（get_entity_news /
-# get_market_summary）+ init_db 固定 JiebaAnalyzer
+# search_news（双通道引擎 + entity 通道）+ 提炼层工具（get_market_summary）
+# + get_incremental_news + init_db 固定 JiebaAnalyzer
 # ═══════════════════════════════════════════════════════════════════
 
 
@@ -344,6 +344,16 @@ def _set_embedding(embedding):
 
     def restore():
         srv._embedding = saved
+
+    return restore
+
+
+def _set_blacklist(blacklist):
+    saved = srv._blacklist
+    srv._blacklist = blacklist
+
+    def restore():
+        srv._blacklist = saved
 
     return restore
 
@@ -390,6 +400,10 @@ class TestSearchNews:
         """旧工具下线不留别名：模块上不再有 search_news_semantic。"""
         assert not hasattr(srv, "search_news_semantic")
 
+    def test_entity_news_tool_removed(self):
+        """独立 get_entity_news 工具已删：db 方法保留为实体通道实现。"""
+        assert not hasattr(srv, "get_entity_news")
+
     def test_embedding_none_delegates_keyword_only(self):
         db = MagicMock()
         db.is_connected = True
@@ -403,7 +417,8 @@ class TestSearchNews:
             r_emb()
         db.search_news.assert_called_once_with(
             query="大涨", query_embedding=None, days=7,
-            event_type="market", limit=10,
+            event_type="market", start="", end="",
+            limit=30, offset=0,
         )
         assert result["mode"] == "keyword-only"
 
@@ -428,12 +443,12 @@ class TestSearchNews:
         db.search_news.return_value = {"mode": "vector+keyword", "items": []}
         r_db, r_emb = _set_db(db), _set_embedding(emb)
         try:
-            result = srv.search_news("A股行情", limit=99)
+            result = srv.search_news("A股行情", limit=999)
         finally:
             r_db()
             r_emb()
         emb.embed.assert_called_once_with(["A股行情"])
-        assert db.search_news.call_args.kwargs["limit"] == 50  # 上限截断
+        assert db.search_news.call_args.kwargs["limit"] == 100  # 上限截断
         assert db.search_news.call_args.kwargs["query_embedding"] == [0.1, 0.2, 0.3]
         assert result["mode"] == "vector+keyword"
 
@@ -452,53 +467,204 @@ class TestSearchNews:
         assert db.search_news.call_args.kwargs["query_embedding"] is None
         assert result["mode"] == "keyword-only"
 
+    def test_start_end_passthrough(self):
+        db = MagicMock()
+        db.is_connected = True
+        db.search_news.return_value = {"mode": "keyword-only", "items": []}
+        r_db, r_emb = _set_db(db), _set_embedding(None)
+        try:
+            srv.search_news("x", start="2026-12-08 20:00",
+                            end="2026-12-09 09:00", offset=30)
+        finally:
+            r_db()
+            r_emb()
+        kw = db.search_news.call_args.kwargs
+        assert kw["start"] == "2026-12-08 20:00"
+        assert kw["end"] == "2026-12-09 09:00"
+        assert kw["offset"] == 30
 
-class TestGetEntityNews:
+
+class TestSearchNewsEntityChannel:
+    """entity 非空走实体索引通道；零命中自动降级语义双通道。"""
+
+    def test_entity_channel_hits(self):
+        db = MagicMock()
+        db.is_connected = True
+        db.get_entity_news.return_value = {
+            "total": 2, "next_offset": None,
+            "items": [{"title": "阿里发布新模型", "url": "u"}],
+        }
+        r_db, r_emb = _set_db(db), _set_embedding(None)
+        try:
+            result = srv.search_news("阿里近况", entity=" 阿里巴巴 ",
+                                     days=3, limit=999)
+        finally:
+            r_db()
+            r_emb()
+        db.get_entity_news.assert_called_once_with(
+            entity="阿里巴巴", days=3, limit=100, offset=0)
+        db.search_news.assert_not_called()
+        assert result["items"][0]["title"] == "阿里发布新模型"
+
+    def test_entity_zero_hits_falls_back_with_mode_prefix(self):
+        db = MagicMock()
+        db.is_connected = True
+        db.get_entity_news.return_value = {
+            "total": 0, "next_offset": None, "items": []}
+        db.search_news.return_value = {
+            "mode": "vector+keyword", "total": 1, "next_offset": None,
+            "items": [{"title": "t"}]}
+        r_db, r_emb = _set_db(db), _set_embedding(None)
+        try:
+            result = srv.search_news("阿里", entity="不存在的实体")
+        finally:
+            r_db()
+            r_emb()
+        assert result["mode"] == "entity-fallback-vector+keyword"
+        db.search_news.assert_called_once_with(
+            query="阿里", query_embedding=None, days=0, event_type="",
+            start="", end="", limit=30, offset=0)
+
+    def test_blank_entity_treated_as_empty(self):
+        db = MagicMock()
+        db.is_connected = True
+        db.search_news.return_value = {
+            "mode": "keyword-only", "total": 0, "next_offset": None,
+            "items": []}
+        r_db, r_emb = _set_db(db), _set_embedding(None)
+        try:
+            srv.search_news("大涨", entity="   ")
+        finally:
+            r_db()
+            r_emb()
+        db.get_entity_news.assert_not_called()
+
+    def test_entity_with_event_type_rejected(self):
+        """entity 通道不支持组合过滤：显式 ValueError，不静默丢弃参数。"""
+        db = MagicMock()
+        db.is_connected = True
+        r_db, r_emb = _set_db(db), _set_embedding(None)
+        try:
+            with pytest.raises(ValueError) as excinfo:
+                srv.search_news("阿里近况", entity="阿里巴巴",
+                                event_type="policy")
+        finally:
+            r_db()
+            r_emb()
+        msg = str(excinfo.value)
+        assert "days/limit/offset" in msg
+        assert "不传 entity" in msg
+        db.get_entity_news.assert_not_called()
+
+    def test_entity_with_start_rejected(self):
+        db = MagicMock()
+        db.is_connected = True
+        r_db, r_emb = _set_db(db), _set_embedding(None)
+        try:
+            with pytest.raises(ValueError) as excinfo:
+                srv.search_news("阿里近况", entity="阿里巴巴",
+                                start="2026-12-08 09:00")
+        finally:
+            r_db()
+            r_emb()
+        msg = str(excinfo.value)
+        assert "days/limit/offset" in msg
+        assert "不传 entity" in msg
+        db.get_entity_news.assert_not_called()
+
+
+class TestGetIncrementalNews:
+    """报告 agent 拉料工具：预渲染纯文本 + 黑名单下推 + 预算截断。"""
+
+    def _item(self, i=1, summary=None, facts=None, heat=80):
+        return {
+            "title": f"标题{i}", "source_name": "财联社", "tier": 1,
+            "heat_score": heat, "distill_summary": summary,
+            "key_facts": facts, "event_type": None,
+        }
+
     def test_no_db_raises(self):
         restore = _set_db(None)
         try:
             with pytest.raises(RuntimeError, match="数据库未连接"):
-                srv.get_entity_news("阿里")
+                srv.get_incremental_news("2026-12-09 09:00",
+                                         "2026-12-09 12:00")
         finally:
             restore()
 
-    def test_empty_entity_raises(self):
+    def test_renders_plain_text_header_items_footer(self):
         db = MagicMock()
         db.is_connected = True
-        r_db = _set_db(db)
+        db.get_news_in_window.return_value = [
+            self._item(1, summary="一句话摘要", facts=["事实A", "事实B"]),
+            self._item(2),  # 无提炼字段：仅标题行
+        ]
+        r_db, r_bl = _set_db(db), _set_blacklist([])
         try:
-            with pytest.raises(ValueError, match="entity"):
-                srv.get_entity_news("  ")
+            out = srv.get_incremental_news("2026-12-08 20:00",
+                                           "2026-12-09 09:00")
         finally:
             r_db()
+            r_bl()
+        assert isinstance(out, str)
+        assert out.startswith(
+            "【定时报告】原料 · 2026-12-08 20:00 – 2026-12-09 09:00")
+        assert "摘要：一句话摘要" in out
+        assert "关键事实：事实A；事实B" in out
+        assert "标题2" in out
+        assert out.endswith("共 2 条")
 
-    def test_empty_rows_returns_unavailable_with_hint(self):
+    def test_db_called_with_blacklist_and_distilled(self):
         db = MagicMock()
         db.is_connected = True
-        db.get_entity_news.return_value = []
-        r_db = _set_db(db)
+        db.get_news_in_window.return_value = []
+        r_db, r_bl = _set_db(db), _set_blacklist(["people", "xinhua"])
         try:
-            result = srv.get_entity_news("不存在的实体")
+            srv.get_incremental_news("2026-12-08 20:00", "2026-12-09 09:00",
+                                    max_items=9999)
         finally:
             r_db()
-        assert result["available"] is False
-        assert result["hint"] == "请改用 search_news"
-        db.get_entity_news.assert_called_once_with(
-            entity="不存在的实体", days=7, limit=20)
+            r_bl()
+        db.get_news_in_window.assert_called_once_with(
+            "2026-12-08 20:00", "2026-12-09 09:00", 500,
+            source_id_blacklist=["people", "xinhua"], include_distilled=True)
 
-    def test_rows_returned_as_items(self):
+    def test_zero_items_header_and_footer(self):
         db = MagicMock()
         db.is_connected = True
-        rows = [{"title": "阿里发布新模型", "summary": "s", "url": "u"}]
-        db.get_entity_news.return_value = rows
-        r_db = _set_db(db)
+        db.get_news_in_window.return_value = []
+        r_db, r_bl = _set_db(db), _set_blacklist([])
         try:
-            result = srv.get_entity_news("阿里巴巴", days=3, limit=99)
+            out = srv.get_incremental_news("2026-12-08 20:00",
+                                           "2026-12-09 09:00")
         finally:
             r_db()
-        assert result == {"available": True, "items": rows}
-        db.get_entity_news.assert_called_once_with(
-            entity="阿里巴巴", days=3, limit=50)  # 上限截断
+            r_bl()
+        assert out == ("【定时报告】原料 · 2026-12-08 20:00 – 2026-12-09 09:00"
+                       "\n共 0 条")
+
+    def test_budget_truncates_by_heat_and_notes_coverage(self):
+        """超 120k 预算：按 heat 序截断，尾注注明覆盖度。"""
+        long_items = [
+            self._item(i, summary="长" * 600, heat=100 - i) for i in range(300)
+        ]
+        db = MagicMock()
+        db.is_connected = True
+        db.get_news_in_window.return_value = long_items
+        r_db, r_bl = _set_db(db), _set_blacklist([])
+        try:
+            out = srv.get_incremental_news("2026-12-08 20:00",
+                                           "2026-12-09 09:00")
+        finally:
+            r_db()
+            r_bl()
+        assert len(out) <= 120_000 + 60  # 预算 + 尾注余量
+        assert out.startswith("【定时报告】原料")
+        assert "共 300 条，已按热度取前" in out
+        assert "其余未提炼仅标题" in out
+        # 保留的是 heat 最高的前缀（items 本身按 heat 倒序）
+        assert "标题1\n" in out or "标题1（" in out
+        assert f"标题{len(long_items)}" not in out
 
 
 class TestGetMarketSummary:

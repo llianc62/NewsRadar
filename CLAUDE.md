@@ -280,7 +280,7 @@ MCP 协议实现的新闻查询服务，两种传输模式：
 - **stdio**: 子进程管道，`python -m agent.mcp.news_server` 默认模式；客户端用 `MCPClient.connect_stdio()` 连接（不支持断线自愈）
 - **SSE**: HTTP 服务，daemon 启动后由 `AgentFactory.start()` 连接并把工具注册进共享 registry；外部 Agent 可通过 `MCPClient.connect_sse()` 连接
 
-工具列表：`search_news` / `get_hot_topics` / `get_news_detail` / `analyze_sentiment` / `get_source_stats` / `get_entity_news` / `get_market_summary`（`search_news` 为向量+词面双通道引擎，签名 `(query, days=0, event_type="", limit=10)`，`days=0` 不限时间；embedding 不可用时降级词面单通道返回 `mode: keyword-only`。`get_entity_news` / `get_market_summary` 走新闻提炼派生层，层空时返回 `available: false` + hint 改用 `search_news`）
+工具列表：`search_news` / `get_hot_topics` / `get_news_detail` / `analyze_sentiment` / `get_source_stats` / `get_incremental_news` / `get_market_summary`（`search_news` 为向量+词面双通道引擎，签名 `(query, days=0, event_type="", entity="", start="", end="", limit=30, offset=0)`，`days=0` 不限时间；`entity` 非空走实体索引通道，零命中降级语义双通道 `mode: entity-fallback-*`；embedding 不可用时降级词面单通道返回 `mode: keyword-only`。`get_incremental_news` 为报告 agent 专用拉料工具，预渲染纯文本且不进共享 registry；`get_market_summary` 走新闻提炼派生层，层空时返回 `available: false` + hint 改用 `search_news`）
 
 MCP Server 在 `news_server.py` 中使用 FastMCP，全局延迟初始化 DB 连接；`init_db` **固定**用 `JiebaAnalyzer`（不随 `analyzer.backend` 走，防止 backend: agent 时 `analyze_sentiment` 工具对裸文本触发 LLM 提炼）。
 
@@ -423,6 +423,7 @@ NewsRadar 的 agent 仅用于 **AI 聊天室**场景：每个 session **严格�
 - **会话**：每个微信发送者对应一个 PG 会话（标题取首条消息截断 20 字 `微信 · <text>`，`/agent` 命令/空文本回退 `微信私聊`；openid 只留在映射不进标题），映射持久在 account.json；与网页聊天共用 `AgentFactory`/`agent_messages`，但**不经 `web/agent.py` 的 ChatSession**（无 WS/SSE/审批 UI，`running_mode="normal"` 下需审批工具直接拒绝）。
 - **agent 选择**：`weixin.agent_id` 设通道默认角色（空 = 默认助手，查不到回退并告警）；微信内文本命令切换——`/agent 名字或ID`、`/agent 默认` 切回、`/agent` 列角色。命令走代码路由不进 LLM；切换语义同 `_switch_agent`（freeze 旧→build/复用→activate 重载同一会话历史，缓存 key = `sender|defn_id`）。
 - **记忆提炼**：微信会话无 open/close 生命周期，每轮回复后 `factory.memory_extractor.poke("weixin", session_id)` fire-and-forget，否则微信对话永不进 `agent_memories`。
+- **定时推送**：`weixin.notifier` 启用时由 `AgentTaskRunner`（`agent/tasks.py`）定点拉起报告 agent（`report_assistant_definition`，工具白名单 `get_incremental_news`/`push_weixin_text`，专属"定时报告"会话，不占 `default_lock`、不触发记忆提炼）；报告指令不落主会话、原料以 tool result 进上下文，不再经 TaskScheduler。
 - 回复聚合后去 Markdown、按行边界切块（`weixin.max_message_chars`，默认 3000）逐条 `send_text`；消息处理串行，长回合会阻塞同轮其他发送者。
 
 ## Web refactoring (`web/`)

@@ -43,7 +43,12 @@ LEVEL_MAP = {
     "get_news_detail": 2,
     "analyze_sentiment": 1,
     "get_source_stats": 1,
+    "get_incremental_news": 2,
 }
+
+# 报告 agent 专用 MCP 工具：不进共享 registry（普通助手不可见），
+# 由 build() 按名单独挂到报告 agent 的子 registry
+REPORT_ONLY_MCP_TOOLS = {"get_incremental_news"}
 
 
 def _build_summarizer(hub: ModelHub):
@@ -84,6 +89,58 @@ def default_assistant_definition() -> AgentDefinition:
     )
 
 
+# 微信定时报告助手固定 ID（代码内置定义，不入库种子行——非聊天角色）
+REPORT_ASSISTANT_ID = str(
+    uuid.uuid5(uuid.NAMESPACE_URL, "newsradar/report-assistant"))
+
+# 报告任务指令模板：runner 按 {label}/{start}/{end} 渲染成一行指令
+REPORT_TASK_INSTRUCTION = (
+    "执行微信定时推送（{label}）：时间窗 {start} – {end}。\n"
+    "调用 get_incremental_news 拉取该窗口增量原料，"
+    "按你的系统提示词要求汇总成报告，\n"
+    "再用 push_weixin_text 推送最终报告全文。"
+    "窗口内无增量则简短说明后结束，不要推送。"
+)
+
+
+def report_task_from_config(cfg: dict) -> "AgentTaskSpec":
+    """由 daemon config 的 weixin.notifier 生成报告任务 spec。"""
+    from .data import AgentTaskSpec
+
+    notifier = cfg["weixin"]["notifier"]
+    return AgentTaskSpec(
+        name="weixin-notify",
+        times=list(notifier["times"]),
+        instruction=REPORT_TASK_INSTRUCTION,
+        weekdays_only=notifier["weekdays_only"],
+        model=notifier["model"],
+        session_title="定时报告",
+    )
+
+
+def _load_report_prompt() -> str:
+    """读取报告 agent 专属提示词 ``agent/ReportAgent.md``（缺失返回空串）。"""
+    path = Path(__file__).parent / "ReportAgent.md"
+    if not path.exists():
+        return ""
+    return path.read_text(encoding="utf-8").strip()
+
+
+def report_assistant_definition(cfg: dict) -> AgentDefinition:
+    """内置报告 agent 定义:白名单工具 + 由 config 生成的定时任务。
+
+    独立 system prompt（不拼 Agent.md 基座）;short 记忆保存报告
+    assistant 行到专属会话（执行时定:报告是任务会话而非人格角色）。
+    """
+    return AgentDefinition(
+        id=REPORT_ASSISTANT_ID, name="定时报告",
+        system_prompt=_load_report_prompt(),
+        tools=["get_incremental_news", "push_weixin_text"],
+        memory_type="short",
+        tasks=[report_task_from_config(cfg)],
+    )
+
+
 class AgentFactory:
     """从 :class:`AgentDefinition` 组装 :class:`DefaultAgent` 实例。
 
@@ -113,6 +170,7 @@ class AgentFactory:
         compress_threshold: float = 0.7,
         compress_target: float = 0.5,
         min_window: int = 2,
+        timezone: str | None = None,
     ):
         self._models_config = models_config
         self._db = db
@@ -126,6 +184,12 @@ class AgentFactory:
         self._compress_threshold = compress_threshold
         self._compress_target = compress_target
         self._min_window = min_window
+        # agent 内部定时任务（build 时按 defn.tasks 装配，start_task_runners 拉起）
+        self._timezone = timezone
+        self._task_runners: list = []
+        self._runner_tasks: list[asyncio.Task] = []
+        # 微信通道后置注入（channel 构建需 factory，push 工具闭包读取）
+        self._weixin_channel = None
         # 记忆/知识库共用的 embedding 客户端（无 key 时为 None → 词面兜底）
         self._embedding_client = self._build_embedding_client()
         # web 层经 app.state.agent_factory.memory_extractor 消费
@@ -136,6 +200,15 @@ class AgentFactory:
         self.default_agent: DefaultAgent | None = None
         self.default_session_id: int = 0
         self.default_lock: asyncio.Lock = asyncio.Lock()
+
+    def set_weixin_channel(self, channel) -> None:
+        """注入微信通道（main 在 channel 创建后调用；报告 agent 推送用）。"""
+        self._weixin_channel = channel
+
+    @property
+    def weixin_channel(self):
+        """当前注入的微信通道（未注入为 None）。"""
+        return self._weixin_channel
 
     def _build_embedding_client(self):
         """按 ``KNOWLEDGE_EMBEDDING_*`` 构造 embedding 客户端；未配置返回 None。"""
@@ -225,7 +298,41 @@ class AgentFactory:
             min_window=self._min_window,
             window_size=self._window_size,
         )
+        if defn.tasks:
+            from .tasks import AgentTaskRunner
+
+            registered = {r.spec.name for r in self._task_runners}
+            for spec in defn.tasks:
+                if spec.name in registered:
+                    logger.warning("task runner %r 已注册，跳过重复装配",
+                                   spec.name)
+                    continue
+                self._task_runners.append(
+                    AgentTaskRunner(spec, lambda: agent, self._db,
+                                    self._timezone))
+                registered.add(spec.name)
         return agent
+
+    async def start_task_runners(self) -> None:
+        """拉起所有已装配的定时任务循环（幂等：仅在未启动时创建任务）。"""
+        if self._runner_tasks:
+            return
+        self._runner_tasks = [
+            asyncio.create_task(runner.start(),
+                                 name=f"task_{runner.spec.name}")
+            for runner in self._task_runners]
+
+    async def stop_task_runners(self) -> None:
+        """停掉全部定时任务循环并取消在跑 fire（freeze/rebuild/shutdown 用）。"""
+        for runner in self._task_runners:
+            await runner.stop()
+        for task in self._runner_tasks:
+            if not task.done():
+                task.cancel()
+        if self._runner_tasks:
+            await asyncio.gather(*self._runner_tasks,
+                                  return_exceptions=True)
+        self._runner_tasks = []
 
     def _seed_default_assistant(self) -> None:
         """把默认助手种进 ``agent_definitions``(幂等,启动时调用)。
@@ -263,7 +370,13 @@ class AgentFactory:
         )
 
     def _full_prompt(self, defn: AgentDefinition) -> str:
-        """拼接基座提示词与角色个性；任一侧为空时只用另一侧。"""
+        """拼接基座提示词与角色个性；任一侧为空时只用另一侧。
+
+        报告 agent 例外：独立 system prompt，不拼 Agent.md 基座
+        （轻量前缀 + 不依赖基座里的聊天室工具指引）。
+        """
+        if defn.id == REPORT_ASSISTANT_ID:
+            return defn.system_prompt
         if not self._base_prompt:
             return defn.system_prompt
         if not defn.system_prompt:
@@ -274,16 +387,36 @@ class AgentFactory:
         """从全局注册表按名解析工具，创建子注册表。
 
         ``None`` 表示使用全部工具，直接返回全局 registry 同一对象
-        （executor 只读，不拷贝）。未知工具名静默跳过（不阻断构建）。
+        （executor 只读，不拷贝）。未知工具名静默跳过（不阻断构建），
+        例外：push_weixin_text 现场构造（channel 后置注入，不进共享表）、
+        报告专用 MCP 工具经共享连接单独挂载（普通助手不可见）。
         """
         if tool_names is None:
             return self._registry
+        from .tools.tools import make_push_tool
+
         reg = Registry()
         for name in tool_names:
             tool = self._registry.get_tool(name)
+            if tool is None and name == "push_weixin_text":
+                tool = make_push_tool(lambda: self._weixin_channel)
+            if tool is None:
+                tool = self._mcp_tool(name)
             if tool is not None:
                 reg.add_tool(tool)
         return reg
+
+    def _mcp_tool(self, name: str):
+        """共享 MCP 连接上的单个工具（REPORT_ONLY_MCP_TOOLS 用）。"""
+        if self._mcp_client is None:
+            return None
+        for t in self._mcp_client.get_tools():
+            if t["name"] == name:
+                from .mcp import MCPTool
+
+                return MCPTool(self._mcp_client, t,
+                               level=LEVEL_MAP.get(name, 1))
+        return None
 
     def _resolve_knowledge(
         self, knowledge_id: str | None
@@ -412,7 +545,8 @@ async def _register_mcp_tools(registry: Registry, mcp_cfg: dict) -> MCPClient | 
         client: MCPClient | None = None
         try:
             client = await _create_agent_connector(mcp_cfg)
-            registry.add_mcp(client, level_map=LEVEL_MAP)
+            registry.add_mcp(client, level_map=LEVEL_MAP,
+                            exclude=REPORT_ONLY_MCP_TOOLS)
             tool_names = [t["name"] for t in client.get_tools()]
             logger.info(
                 "Registered %d MCP tools (attempt %d): %s",

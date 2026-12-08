@@ -483,14 +483,15 @@ async def test_news_server_via_stdio():
     """
     client = await MCPClient.connect_stdio("python", "-m", "agent.mcp.news_server")
 
-    # 验证工具列表（search_news 已合并为唯一搜索工具，语义版下线）
+    # 验证工具列表（search_news 合并实体通道；get_entity_news 独立工具下线）
     assert client.has_tool("search_news")
     assert client.has_tool("get_hot_topics")
     assert client.has_tool("get_news_detail")
     assert client.has_tool("analyze_sentiment")
     assert client.has_tool("get_source_stats")
     assert not client.has_tool("search_news_semantic")
-    assert client.has_tool("get_entity_news")
+    assert not client.has_tool("get_entity_news")
+    assert client.has_tool("get_incremental_news")
     assert client.has_tool("get_market_summary")
     assert len(client.get_tools()) == 7
 
@@ -1087,6 +1088,61 @@ class TestBuiltinTools:
         assert "roll_dice" in tools
         assert "get_weather" in tools
         assert len(tools) == 5
+
+    def test_setup_registry_excludes_push_tool(self):
+        """push_weixin_text 只在 build 报告 agent 时挂子 registry，不进共享表。"""
+        from agent.tools.tools import setup_builtin_tools
+
+        assert "push_weixin_text" not in setup_builtin_tools().list_tools()
+
+
+class TestPushWeixinText:
+    """make_push_tool(channel_getter) 三态：未注入 / 正常 / 发送异常。"""
+
+    @pytest.mark.asyncio
+    async def test_channel_not_injected_returns_error_text(self):
+        from agent.tools.tools import make_push_tool
+
+        push = make_push_tool(lambda: None)
+        out = await push.execute(text="报告")
+        assert out == "[Error] 微信通道未注入"
+
+    @pytest.mark.asyncio
+    async def test_pushes_via_notify_text(self):
+        from agent.tools.tools import make_push_tool
+
+        class FakeChannel:
+            def __init__(self):
+                self.sent = []
+
+            async def notify_text(self, text):
+                self.sent.append(text)
+
+        channel = FakeChannel()
+        push = make_push_tool(lambda: channel)
+        out = await push.execute(text="报告全文")
+        assert out == "已推送（分片自动处理）"
+        assert channel.sent == ["报告全文"]
+
+    @pytest.mark.asyncio
+    async def test_send_failure_returns_error_text_not_raise(self):
+        from agent.tools.tools import make_push_tool
+
+        class BoomChannel:
+            async def notify_text(self, text):
+                raise RuntimeError("sendmessage -2")
+
+        push = make_push_tool(lambda: BoomChannel())
+        out = await push.execute(text="x")
+        assert out == "[Error] 发送失败: sendmessage -2"
+
+    def test_tool_def_name_and_level(self):
+        from agent.tools.tools import make_push_tool
+
+        push = make_push_tool(lambda: None)
+        td = push.get_def()
+        assert td.name == "push_weixin_text"
+        assert push.level == 2, "normal 模式(<3)自动放行，strict 模式需审批"
 
     @pytest.mark.asyncio
     async def test_registry_execute(self):
