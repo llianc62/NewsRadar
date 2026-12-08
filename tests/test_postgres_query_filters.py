@@ -326,3 +326,40 @@ class TestTodayCount:
         assert "%英伟达%" in params
         assert "COALESCE(crawled_at, created_at) >= %s::date" in sql
         assert "tier = %s" not in sql
+
+
+class TestSearchNewsPaginationTotal:
+    """search_news 的 total 必须是水合过滤后的命中数，翻页元数据不虚高。"""
+
+    def test_total_counts_items_after_hydration_filter(self, db, mock_cursor):
+        """event_type 等过滤淘汰候选后，total 取最终 items 长度。"""
+        hits = [("u1",), ("u2",), ("u3",)]
+        hydrated = [{"url": "u1", "title": "t1"},
+                    {"url": "u2", "title": "t2"}]
+        mock_cursor.fetchall.side_effect = [hits, hydrated]
+        result = db.search_news("x", query_embedding=None,
+                                event_type="market")
+        assert result["total"] == 2
+        assert [it["url"] for it in result["items"]] == ["u1", "u2"]
+
+    def test_next_offset_none_when_offset_plus_limit_equals_total(
+            self, db, mock_cursor):
+        """offset+limit == 过滤后 total 时无下一页（不得指向空页）。"""
+        hits = [("u1",), ("u2",), ("u3",)]
+        # 过滤后只剩 2 条：旧语义 total=3 会让 offset=1,limit=1 误报下一页
+        hydrated = [{"url": "u1", "title": "t1"},
+                    {"url": "u2", "title": "t2"}]
+        mock_cursor.fetchall.side_effect = [hits, hydrated]
+        result = db.search_news("x", query_embedding=None, limit=1, offset=1)
+        assert result["total"] == 2
+        assert result["next_offset"] is None
+
+    def test_next_offset_steps_when_more_filtered_items_remain(
+            self, db, mock_cursor):
+        """offset+limit < 过滤后 total 时 next_offset 按 limit 步进。"""
+        hits = [("u%d" % i,) for i in range(3)]
+        hydrated = [{"url": f"u{i}", "title": f"t{i}"} for i in range(3)]
+        mock_cursor.fetchall.side_effect = [hits, hydrated]
+        result = db.search_news("x", query_embedding=None, limit=1, offset=1)
+        assert result["total"] == 3
+        assert result["next_offset"] == 2

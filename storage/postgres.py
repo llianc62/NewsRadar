@@ -2023,8 +2023,6 @@ class PostgreSQL:
             return {"mode": mode, "total": 0, "next_offset": None,
                     "items": []}
         candidates = sorted(scores, key=scores.get, reverse=True)
-        total = len(candidates)
-        next_offset = offset + limit if offset + limit < total else None
 
         # ④ 水合（LEFT JOIN：无提炼行的命中也返回）+ event_type/窗口过滤
         hydrate_sql = f"""
@@ -2052,8 +2050,11 @@ class PostgreSQL:
                 cur.execute(hydrate_sql, tuple(hparams))
                 by_url = {r["url"]: dict(r) for r in cur.fetchall()}
 
-        items = [by_url[u] for u in candidates if u in by_url][
-            offset:offset + limit]
+        filtered = [by_url[u] for u in candidates if u in by_url]
+        # total 按水合过滤后的命中数：候选被 event_type/窗口淘汰时不虚高
+        total = len(filtered)
+        next_offset = offset + limit if offset + limit < total else None
+        items = filtered[offset:offset + limit]
         # total/next_offset 前置：即使 items 超长被展平层截断，分页元数据也不丢
         return {"mode": mode, "total": total, "next_offset": next_offset,
                 "items": items}
