@@ -63,7 +63,8 @@ def _daemon_with_agent_config():
     daemon = object.__new__(NewsRadarDaemon)
     daemon.db = MagicMock()
     daemon._supervisor = _FakeSupervisor()
-    daemon.config = {"agent": {
+    daemon.config = {"app": {"timezone": "Asia/Shanghai"},
+                     "agent": {
         "models": {"default": {}},
         "window_size": 20,
         "max_context_tokens": 128000,
@@ -181,15 +182,35 @@ def _append_order(order, label):
         order.append(label)
     return _fn
 
-# ── WeixinNotify 定时注册（weixin.notifier 接线） ────────────────
+# ── 微信定时推送（agent 内部定时任务接线） ─────────────────────
 
-def _push_daemon(weixin_cfg):
-    from daemon import TaskScheduler
+def test_weixin_notify_old_path_removed():
+    """旧链路（scheduler 注册 + WeixinNewsNotifier）必须整体删除。"""
+    from main import NewsRadarDaemon
+    src = inspect.getsource(NewsRadarDaemon)
+    assert "_register_weixin_notify" not in src
+    assert "WeixinNewsNotifier" not in src
+
+
+def test_run_sets_weixin_channel_and_starts_runners():
+    """run() 在 channel 创建后注入，notifier 启用时装配 task runner。"""
+    from main import NewsRadarDaemon
+    src = inspect.getsource(NewsRadarDaemon.run)
+    assert "set_weixin_channel" in src, "channel 创建后必须注入 factory"
+    assert "start_task_runners" in src, "报告 agent 定时循环必须拉起"
+
+
+def test_shutdown_stops_task_runners():
+    from main import NewsRadarDaemon
+    src = inspect.getsource(NewsRadarDaemon._shutdown)
+    assert "stop_task_runners" in src, "关闭时必须停定时任务循环"
+
+
+def _report_daemon(weixin_cfg):
     from main import NewsRadarDaemon
 
     daemon = object.__new__(NewsRadarDaemon)
     daemon.db = MagicMock()
-    daemon._scheduler = TaskScheduler()
     daemon._agent_factory = MagicMock()
     daemon.config = {
         "app": {"timezone": "Asia/Shanghai"},
@@ -201,33 +222,28 @@ def _push_daemon(weixin_cfg):
     return daemon
 
 
-class _StubBridge:
-    async def notify_text(self, text):
-        raise AssertionError("测试只注册，不执行")
+def test_report_agent_built_when_enabled_with_times():
+    daemon = _report_daemon({"enabled": True,
+                            "notifier": {"enabled": True, "times": ["09:00"],
+                                         "weekdays_only": True,
+                                         "model": "distill"}})
+    daemon._setup_report_agent()
+    defn = daemon._agent_factory.build.call_args.args[0]
+    assert defn.name == "定时报告"
+    assert defn.tools == ["get_incremental_news", "push_weixin_text"]
+    assert defn.tasks[0].times == ["09:00"]
 
 
-def test_weixin_push_not_registered_when_notifier_disabled():
-    daemon = _push_daemon({"enabled": True, "max_message_chars": 3000,
-                           "notifier": {"enabled": False,
-                                        "times": ["09:00"]}})
-    daemon._register_weixin_notify(_StubBridge())
-    assert not daemon._scheduler.has("WeixinNotify")
+def test_report_agent_not_built_when_notifier_disabled():
+    daemon = _report_daemon({"enabled": True,
+                            "notifier": {"enabled": False,
+                                         "times": ["09:00"]}})
+    daemon._setup_report_agent()
+    daemon._agent_factory.build.assert_not_called()
 
 
-def test_weixin_push_not_registered_when_times_empty():
-    daemon = _push_daemon({"enabled": True, "max_message_chars": 3000,
-                           "notifier": {"enabled": True, "times": []}})
-    daemon._register_weixin_notify(_StubBridge())
-    assert not daemon._scheduler.has("WeixinNotify")
-
-
-def test_weixin_push_registered_with_times():
-    daemon = _push_daemon({"enabled": True, "max_message_chars": 3000,
-                           "notifier": {"enabled": True,
-                                        "times": ["09:00", "12:00", "20:00"]}})
-    daemon._register_weixin_notify(_StubBridge())
-    entry = daemon._scheduler._jobs["WeixinNotify"]
-    assert entry["times"] == ["09:00", "12:00", "20:00"]
-    assert entry["interval_min"] is None
-    import asyncio
-    assert asyncio.iscoroutinefunction(entry["job"])
+def test_report_agent_not_built_when_times_empty():
+    daemon = _report_daemon({"enabled": True,
+                            "notifier": {"enabled": True, "times": []}})
+    daemon._setup_report_agent()
+    daemon._agent_factory.build.assert_not_called()
