@@ -1088,6 +1088,61 @@ class TestBuiltinTools:
         assert "get_weather" in tools
         assert len(tools) == 5
 
+    def test_setup_registry_excludes_push_tool(self):
+        """push_weixin_text 只在 build 报告 agent 时挂子 registry，不进共享表。"""
+        from agent.tools.tools import setup_builtin_tools
+
+        assert "push_weixin_text" not in setup_builtin_tools().list_tools()
+
+
+class TestPushWeixinText:
+    """make_push_tool(channel_getter) 三态：未注入 / 正常 / 发送异常。"""
+
+    @pytest.mark.asyncio
+    async def test_channel_not_injected_returns_error_text(self):
+        from agent.tools.tools import make_push_tool
+
+        push = make_push_tool(lambda: None)
+        out = await push.execute(text="报告")
+        assert out == "[Error] 微信通道未注入"
+
+    @pytest.mark.asyncio
+    async def test_pushes_via_notify_text(self):
+        from agent.tools.tools import make_push_tool
+
+        class FakeChannel:
+            def __init__(self):
+                self.sent = []
+
+            async def notify_text(self, text):
+                self.sent.append(text)
+
+        channel = FakeChannel()
+        push = make_push_tool(lambda: channel)
+        out = await push.execute(text="报告全文")
+        assert out == "已推送（分片自动处理）"
+        assert channel.sent == ["报告全文"]
+
+    @pytest.mark.asyncio
+    async def test_send_failure_returns_error_text_not_raise(self):
+        from agent.tools.tools import make_push_tool
+
+        class BoomChannel:
+            async def notify_text(self, text):
+                raise RuntimeError("sendmessage -2")
+
+        push = make_push_tool(lambda: BoomChannel())
+        out = await push.execute(text="x")
+        assert out == "[Error] 发送失败: sendmessage -2"
+
+    def test_tool_def_name_and_level(self):
+        from agent.tools.tools import make_push_tool
+
+        push = make_push_tool(lambda: None)
+        td = push.get_def()
+        assert td.name == "push_weixin_text"
+        assert push.level == 2, "normal 模式(<3)自动放行，strict 模式需审批"
+
     @pytest.mark.asyncio
     async def test_registry_execute(self):
         from agent.tools.tools import setup_builtin_tools
