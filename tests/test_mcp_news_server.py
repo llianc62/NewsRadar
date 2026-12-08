@@ -323,8 +323,8 @@ class TestGetHotTopics:
 
 
 # ═══════════════════════════════════════════════════════════════════
-# search_news（双通道引擎）+ 提炼层工具（get_entity_news /
-# get_market_summary）+ init_db 固定 JiebaAnalyzer
+# search_news（双通道引擎 + entity 通道）+ 提炼层工具（get_market_summary）
+# + get_incremental_news + init_db 固定 JiebaAnalyzer
 # ═══════════════════════════════════════════════════════════════════
 
 
@@ -400,6 +400,10 @@ class TestSearchNews:
         """旧工具下线不留别名：模块上不再有 search_news_semantic。"""
         assert not hasattr(srv, "search_news_semantic")
 
+    def test_entity_news_tool_removed(self):
+        """独立 get_entity_news 工具已删：db 方法保留为实体通道实现。"""
+        assert not hasattr(srv, "get_entity_news")
+
     def test_embedding_none_delegates_keyword_only(self):
         db = MagicMock()
         db.is_connected = True
@@ -413,7 +417,8 @@ class TestSearchNews:
             r_emb()
         db.search_news.assert_called_once_with(
             query="大涨", query_embedding=None, days=7,
-            event_type="market", limit=10,
+            event_type="market", start="", end="",
+            limit=30, offset=0,
         )
         assert result["mode"] == "keyword-only"
 
@@ -438,12 +443,12 @@ class TestSearchNews:
         db.search_news.return_value = {"mode": "vector+keyword", "items": []}
         r_db, r_emb = _set_db(db), _set_embedding(emb)
         try:
-            result = srv.search_news("A股行情", limit=99)
+            result = srv.search_news("A股行情", limit=999)
         finally:
             r_db()
             r_emb()
         emb.embed.assert_called_once_with(["A股行情"])
-        assert db.search_news.call_args.kwargs["limit"] == 50  # 上限截断
+        assert db.search_news.call_args.kwargs["limit"] == 100  # 上限截断
         assert db.search_news.call_args.kwargs["query_embedding"] == [0.1, 0.2, 0.3]
         assert result["mode"] == "vector+keyword"
 
@@ -462,53 +467,77 @@ class TestSearchNews:
         assert db.search_news.call_args.kwargs["query_embedding"] is None
         assert result["mode"] == "keyword-only"
 
-
-class TestGetEntityNews:
-    def test_no_db_raises(self):
-        restore = _set_db(None)
-        try:
-            with pytest.raises(RuntimeError, match="数据库未连接"):
-                srv.get_entity_news("阿里")
-        finally:
-            restore()
-
-    def test_empty_entity_raises(self):
+    def test_start_end_passthrough(self):
         db = MagicMock()
         db.is_connected = True
-        r_db = _set_db(db)
+        db.search_news.return_value = {"mode": "keyword-only", "items": []}
+        r_db, r_emb = _set_db(db), _set_embedding(None)
         try:
-            with pytest.raises(ValueError, match="entity"):
-                srv.get_entity_news("  ")
+            srv.search_news("x", start="2026-12-08 20:00",
+                            end="2026-12-09 09:00", offset=30)
         finally:
             r_db()
+            r_emb()
+        kw = db.search_news.call_args.kwargs
+        assert kw["start"] == "2026-12-08 20:00"
+        assert kw["end"] == "2026-12-09 09:00"
+        assert kw["offset"] == 30
 
-    def test_empty_rows_returns_unavailable_with_hint(self):
+
+class TestSearchNewsEntityChannel:
+    """entity 非空走实体索引通道；零命中自动降级语义双通道。"""
+
+    def test_entity_channel_hits(self):
         db = MagicMock()
         db.is_connected = True
-        db.get_entity_news.return_value = []
-        r_db = _set_db(db)
+        db.get_entity_news.return_value = {
+            "total": 2, "next_offset": None,
+            "items": [{"title": "阿里发布新模型", "url": "u"}],
+        }
+        r_db, r_emb = _set_db(db), _set_embedding(None)
         try:
-            result = srv.get_entity_news("不存在的实体")
+            result = srv.search_news("阿里近况", entity=" 阿里巴巴 ",
+                                     days=3, limit=999)
         finally:
             r_db()
-        assert result["available"] is False
-        assert result["hint"] == "请改用 search_news"
+            r_emb()
         db.get_entity_news.assert_called_once_with(
-            entity="不存在的实体", days=7, limit=20)
+            entity="阿里巴巴", days=3, limit=100, offset=0)
+        db.search_news.assert_not_called()
+        assert result["items"][0]["title"] == "阿里发布新模型"
 
-    def test_rows_returned_as_items(self):
+    def test_entity_zero_hits_falls_back_with_mode_prefix(self):
         db = MagicMock()
         db.is_connected = True
-        rows = [{"title": "阿里发布新模型", "summary": "s", "url": "u"}]
-        db.get_entity_news.return_value = rows
-        r_db = _set_db(db)
+        db.get_entity_news.return_value = {
+            "total": 0, "next_offset": None, "items": []}
+        db.search_news.return_value = {
+            "mode": "vector+keyword", "total": 1, "next_offset": None,
+            "items": [{"title": "t"}]}
+        r_db, r_emb = _set_db(db), _set_embedding(None)
         try:
-            result = srv.get_entity_news("阿里巴巴", days=3, limit=99)
+            result = srv.search_news("阿里", entity="不存在的实体")
         finally:
             r_db()
-        assert result == {"available": True, "items": rows}
-        db.get_entity_news.assert_called_once_with(
-            entity="阿里巴巴", days=3, limit=50)  # 上限截断
+            r_emb()
+        assert result["mode"] == "entity-fallback-vector+keyword"
+        db.search_news.assert_called_once_with(
+            query="阿里", query_embedding=None, days=0, event_type="",
+            start="", end="", limit=30, offset=0)
+
+    def test_blank_entity_treated_as_empty(self):
+        db = MagicMock()
+        db.is_connected = True
+        db.search_news.return_value = {
+            "mode": "keyword-only", "total": 0, "next_offset": None,
+            "items": []}
+        r_db, r_emb = _set_db(db), _set_embedding(None)
+        try:
+            srv.search_news("大涨", entity="   ")
+        finally:
+            r_db()
+            r_emb()
+        db.get_entity_news.assert_not_called()
 
 
 class TestGetIncrementalNews:
