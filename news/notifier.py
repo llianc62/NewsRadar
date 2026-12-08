@@ -1,14 +1,14 @@
 # coding=utf-8
-"""NewsRadar 通知输出层 — 邮件报告 + 微信定时推送。
+"""NewsRadar 通知输出层 — 邮件报告 + 微信定时推送纯函数。
 
 邮件：关键词分组 HTML 报告 + SMTP（``run_notifier``，Cloud CI 在用），
 特别关注组（``[SPECIAL_GROUPS]``）置顶显示。
-微信：定时推送报告轮（``WeixinNewsNotifier``）——代码圈窗口/黑名单，
-主会话常驻 agent 两段式成文；executor 吞异常
-（``[Executor 错误]`` 前缀）时降级纯标题列表直发。
+微信：定时推送已重构为 agent 内部自动化任务（agent/tasks.py 的
+``AgentTaskRunner`` + 报告 agent），本模块只保留报告轮复用的纯函数：
+``notify_window`` 圈增量窗口、``_report_header``/``_render_item``
+渲染报告头与原料行（MCP ``get_incremental_news`` 同款格式）。
 """
 
-import asyncio
 import os
 import smtplib
 import sqlite3
@@ -17,7 +17,7 @@ from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.utils import formataddr, formatdate
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import pytz
 from jinja2 import Environment, BaseLoader
@@ -457,15 +457,11 @@ def run_notifier(
 
 
 # ═════════════════════════════════════════════════════════════════
-# 微信定时推送（主会话 agent 报告轮）
+# 微信定时推送纯函数（报告 agent 经 agent/tasks.py 复用）
 # ═════════════════════════════════════════════════════════════════
 
 # 时段标签按窗口终点（触发点）的小时数取；非默认触发点回退通用名
 _PERIOD_LABELS = {9: "早报", 12: "午报", 20: "晚报"}
-
-# executor 吞异常时整流只 yield 这段文本（agent/executor.py），
-# 报告轮收流后检测前缀走降级。
-_EXECUTOR_ERROR_PREFIX = "[Executor 错误]"
 
 
 def _parse_times(times: List[str]) -> List[time]:
@@ -510,132 +506,3 @@ def _render_item(index: int, item: dict) -> str:
     if item.get("key_facts"):
         parts.append("关键事实：" + "；".join(str(f) for f in item["key_facts"]))
     return "\n".join(parts)
-
-
-def _fallback_list(items: List[dict], header: str) -> str:
-    """LLM 失败时的纯标题列表（标题 · 来源 · 热度），代码渲染。"""
-    lines = [header]
-    lines.extend(_render_item(i + 1, it) for i, it in enumerate(items))
-    return "\n".join(lines)
-
-
-def _build_report_prompt(items: List[dict], start: datetime, end: datetime,
-                          max_chars: int) -> str:
-    """报告指令：REPORT_PREFIX + 报告头 + 两段式要求 + 原料清单。"""
-    from agent.agent import REPORT_PREFIX
-
-    header = _report_header(start, end, len(items))
-    sections: List[str] = [
-        "◆ 大事件\n（按主题归纳这段时间内所有值得关注的新闻，覆盖各主要方向，不要只挑热度最高的几条）",
-        "◆ 全局视角\n（趋势、关联、值得盯的点）",
-    ]
-    material = "\n".join(_render_item(i + 1, it) for i, it in enumerate(items))
-    return (
-        f"{REPORT_PREFIX}{header}\n\n"
-        "请基于下面的新闻原料，用简短的文字汇总这段时间发生的所有大事件，"
-        "最后用全局视角做一段总结。纯文本、不要 markdown、"
-        "不要自拟标题行（报告头由系统生成）。\n\n"
-        + "\n\n".join(sections)
-        + f"\n\n要求：总长度不超过 {max_chars} 字；原料按热度降序。\n\n"
-        f"新闻原料：\n{material}"
-    )
-
-
-class WeixinNewsNotifier:
-    """微信定时推送报告轮（scheduler 契约：零参 async，返回 success/summary）。
-
-    入选集合由代码确定性产出（窗口 + 黑名单 + heat 排序 + max_items
-    截断，均下推 SQL）；主会话常驻 agent 成文（三段式），可自行调
-    MCP 工具补细节；LLM 失败回退纯标题列表，保证按时推送。
-    失败不重试、停机不补推、零增量静默跳过、无外层超时
-    （靠 LLM/MCP 既有超时）。
-
-    Args:
-        config: 完整 daemon config（weixin.notifier / app.timezone /
-            notification.{black_list,frequency_words} / weixin.max_message_chars）。
-        db: PostgreSQL 实例（daemon 已持有）。
-        send: ``async (text: str) -> None``，微信通道 notify_text（分片在内）。
-        agent_factory: 经其 default_agent/default_session_id/default_lock
-            定位常驻默认助手与主会话（报告轮 = 主会话里的一轮 agent 对话）。
-    """
-
-    def __init__(self, config: dict, db,
-                 send: Callable[[str], Awaitable[None]], agent_factory):
-        self._config = config
-        self._db = db
-        self._send = send
-        self._factory = agent_factory
-
-    async def run(self) -> dict:
-        from agent.agent import ensure_default_agent
-        from agent.factory import DEFAULT_ASSISTANT_ID
-        from agent.weixin import _plain_text
-
-        notifier = self._config["weixin"]["notifier"]
-        now = get_configured_time(self._config["app"]["timezone"])
-
-        if notifier["weekdays_only"] and now.weekday() >= 5:
-            return {"success": True, "summary": "周末跳过推送"}
-
-        start, end = notify_window(now, notifier["times"],
-                                   notifier["weekdays_only"])
-        # 黑名单与 max_items 截断都下推 SQL：LIMIT 之后过滤会缺额不回填
-        items = await asyncio.to_thread(
-            self._db.get_news_in_window,
-            start.strftime("%Y-%m-%d %H:%M:%S"),
-            end.strftime("%Y-%m-%d %H:%M:%S"),
-            notifier["max_items"],
-            source_id_blacklist=self._config["notification"].get(
-                "black_list", []),
-            include_distilled=True,
-        )
-        if not items:
-            return {"success": True, "summary": "窗口内无新增新闻"}
-
-        header = _report_header(start, end, len(items))
-        max_chars = int(self._config["weixin"].get("max_message_chars", 3000)
-                        * 0.9)  # 预留分片余量
-        prompt = _build_report_prompt(items, start, end, max_chars)
-
-        factory = self._factory
-        async with factory.default_lock:
-            await ensure_default_agent(factory, self._db)  # 兜底：发现无主会话即建
-            default_agent = factory.default_agent
-            await asyncio.to_thread(
-                self._db.save_agent_message, factory.default_session_id,
-                "user", prompt, agent_id=DEFAULT_ASSISTANT_ID)
-            # 报告轮与微信对话同语义：无审批 UI，normal 模式拒绝需审批工具
-            default_agent.running_mode = "normal"
-            parts: list[str] = []
-            async for token in default_agent.chat_stream(
-                    prompt, session_id=str(factory.default_session_id),
-                    model_name=notifier["model"]):
-                parts.append(token)
-            merged = "".join(parts).strip()
-
-        extractor = getattr(factory, "memory_extractor", None)
-        if extractor is not None:
-            extractor.poke("weixin", factory.default_session_id)
-
-        if not merged or merged.startswith(_EXECUTOR_ERROR_PREFIX):
-            # executor 吞异常：错误文本不落会话（指令已留），降级列表直发
-            print(f"[WeixinNotify] 报告轮失败，降级纯列表: {merged[:200]}")
-            try:
-                await self._send(_fallback_list(items, header))
-            except Exception as exc:  # noqa: BLE001 - 发送失败不重试不冒泡
-                print(f"[WeixinNotify] 发送失败（不重试）: {exc}")
-                return {"success": False, "summary": f"发送失败: {exc}"[:200]}
-            return {"success": True,
-                    "summary": f"已降级推送列表 {len(items)} 条"
-                               f"（LLM 失败，报告指令已留会话）"}
-
-        text = f"{header}\n{_plain_text(merged)}"
-        if len(text) > max_chars:
-            text = text[:max_chars]
-        try:
-            await self._send(text)
-        except Exception as exc:  # noqa: BLE001 - 发送失败不重试不冒泡
-            print(f"[WeixinNotify] 发送失败（不重试）: {exc}")
-            return {"success": False, "summary": f"发送失败: {exc}"[:200]}
-        return {"success": True,
-                "summary": f"已推送 {len(items)} 条（{header}）"}

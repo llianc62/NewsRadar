@@ -97,6 +97,39 @@ async def get_weather(city: str = "北京") -> str:
 # ── 批量注册 ────────────────────────────────────────────────────
 
 
+# ── 微信推送工具（channel 后置注入，报告 agent 专用） ──────────
+
+
+def make_push_tool(channel_getter):
+    """构造 push_weixin_text 工具（不进 setup_builtin_tools 共享表）。
+
+    *channel_getter* 在每次调用时读取 channel 引用——WeixinChannel
+    构建需要 factory，故 factory 先 set_weixin_channel 后置注入。
+    失败不 raise，返回 ``[Error]`` 文本让 agent 轮内可见。
+    """
+
+    @tool(name="push_weixin_text",
+          description="把纯文本报告推送到主人微信（超长自动分片）。"
+                      "发送失败时返回 [Error] 文本。",
+          level=2, category="weixin")
+    async def push_weixin_text(text: str) -> str:
+        """推送文本到主人微信。
+
+        Args:
+            text: 要推送的完整报告文本（纯文本，无 markdown）。
+        """
+        channel = channel_getter()
+        if channel is None:
+            return "[Error] 微信通道未注入"
+        try:
+            await channel.notify_text(text)
+        except Exception as exc:  # noqa: BLE001 - 错误文本轮内可见，不 raise
+            return f"[Error] 发送失败: {exc}"
+        return "已推送（分片自动处理）"
+
+    return push_weixin_text
+
+
 def setup_builtin_tools() -> Registry:
     """创建 Registry 并注册所有内置工具。
 

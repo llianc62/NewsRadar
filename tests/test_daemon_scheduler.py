@@ -10,7 +10,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from daemon import TaskScheduler, next_trigger
+from agent.tasks import next_trigger
+from daemon import TaskScheduler
 
 
 async def _noop_job():

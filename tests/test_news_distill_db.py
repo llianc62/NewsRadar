@@ -189,7 +189,8 @@ class TestSearchNews:
             self, db, mock_cursor):
         mock_cursor.fetchall.side_effect = [[], []]
         result = db.search_news("大涨", query_embedding=None, days=7)
-        assert result == {"mode": "keyword-only", "items": []}
+        assert result == {"mode": "keyword-only", "total": 0,
+                          "next_offset": None, "items": []}
         sql, params = capture_sql(mock_cursor)
         assert "ILIKE" in sql  # CJK 走 OR-ILIKE 词面通道
         assert "%大涨%" in params
@@ -264,15 +265,56 @@ class TestSearchNews:
         result = db.search_news("x", query_embedding=[0.1])
         assert result["mode"] == "keyword-only"
 
-    def test_limit_capped_at_50(self, db, mock_cursor):
-        """limit 上限 50：水合候选多于上限时只返回前 50 条。"""
-        rows = [{"url": f"u{i}", "title": f"t{i}"} for i in range(80)]
+    def test_limit_capped_at_100(self, db, mock_cursor):
+        """limit 上限 100：水合候选多于上限时只返回前 100 条。"""
+        rows = [{"url": f"u{i}", "title": f"t{i}"} for i in range(150)]
         mock_cursor.fetchall.side_effect = [
-            [("u%d" % i,) for i in range(80)],  # 词面命中 80 条
-            rows,                               # 水合返回 80 行
+            [("u%d" % i,) for i in range(150)],  # 词面命中 150 条
+            rows,                                # 水合返回 150 行
         ]
         result = db.search_news("x", limit=999)
-        assert len(result["items"]) == 50
+        assert len(result["items"]) == 100
+        assert result["total"] == 150
+        assert result["next_offset"] == 100
+
+    def test_offset_slices_candidates(self, db, mock_cursor):
+        """offset 翻页：items 取候选集切片，total/next_offset 供步进。"""
+        rows = [{"url": f"u{i}", "title": f"t{i}"} for i in range(5)]
+        hits = [("u%d" % i,) for i in range(5)]
+        mock_cursor.fetchall.side_effect = [hits, rows, hits, rows]
+        result = db.search_news("x", limit=2, offset=2)
+        assert [it["url"] for it in result["items"]] == ["u2", "u3"]
+        assert result["total"] == 5
+        assert result["next_offset"] == 4
+        tail = db.search_news("x", limit=2, offset=4)
+        assert tail["next_offset"] is None  # 4 + 2 >= 5
+
+    def test_start_end_window_applied_to_channels_and_hydrate(
+            self, db, mock_cursor):
+        """start/end（YYYY-MM-DD HH:MM）窗口条件：双通道 + 水合三处统一。"""
+        mock_cursor.fetchall.side_effect = [
+            [],                       # 向量通道空
+            [("u1",)],                # 词面命中 → 水合执行
+            [{"url": "u1", "title": "t"}],
+        ]
+        db.search_news("大涨", query_embedding=[0.1],
+                       start="2026-12-08 20:00", end="2026-12-09 09:00")
+        calls = mock_cursor.execute.call_args_list
+        assert len(calls) == 3  # 向量 + 词面 + 水合
+        for call in calls:
+            sql, params = call[0][0], call[0][1]
+            assert sql.count("COALESCE(a.published_at, a.created_at) >= %s") \
+                + sql.count("COALESCE(published_at, created_at) >= %s") == 1
+            assert "< %s" in sql
+            assert "2026-12-08 20:00" in params
+            assert "2026-12-09 09:00" in params
+
+    def test_empty_start_end_omits_window_conditions(self, db, mock_cursor):
+        mock_cursor.fetchall.side_effect = [[], []]
+        db.search_news("大涨", query_embedding=None)
+        for call in mock_cursor.execute.call_args_list:
+            sql = call[0][0]
+            assert "2026" not in sql
 
 
 # ── get_entity_news / get_market_summary ──────────────────────────
@@ -280,16 +322,28 @@ class TestSearchNews:
 
 class TestGetEntityNews:
     def test_gin_containment_and_timeline_order(self, db, mock_cursor):
-        mock_cursor.fetchall.return_value = [
-            {"title": "t", "summary": "s", "url": "u"},
+        mock_cursor.fetchone.return_value = {"n": 1}
+        mock_cursor.fetchall.side_effect = [
+            [{"title": "t", "summary": "s", "url": "u"}],  # 时间线查询
         ]
-        rows = db.get_entity_news("阿里巴巴", days=7, limit=20)
-        sql, params = capture_sql(mock_cursor)
+        result = db.get_entity_news("阿里巴巴", days=7, limit=20)
+        sql, params = capture_sql(mock_cursor)  # 最后一次 execute = 时间线
         assert "d.entities @> %s" in sql
         assert "ORDER BY a.published_at" in sql
+        assert "LIMIT %s OFFSET %s" in sql
         assert params[1].adapted == [{"name": "阿里巴巴"}]
-        assert params[0] == 7 and params[2] == 20
-        assert rows[0]["title"] == "t"
+        assert params[0] == 7 and params[2] == 20 and params[3] == 0
+        assert result["items"][0]["title"] == "t"
+        assert result["total"] == 1
+        assert result["next_offset"] is None
+
+    def test_limit_clamped_and_offset_passthrough(self, db, mock_cursor):
+        mock_cursor.fetchone.return_value = {"n": 150}
+        mock_cursor.fetchall.side_effect = [[]]
+        db.get_entity_news("阿里", limit=999, offset=30)
+        sql, params = capture_sql(mock_cursor)
+        assert params[2] == 100  # limit 钳 100
+        assert params[3] == 30
 
     def test_summary_hydrates_distilled_first(self, db):
         """检索侧水合：副表 summary 优先、主表回退。"""
