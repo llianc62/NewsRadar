@@ -210,7 +210,7 @@ async def test_register_mcp_tools_closes_client_on_post_connect_failure(monkeypa
         def __init__(self):
             self.calls = 0
 
-        def add_mcp(self, client, level_map=None):
+        def add_mcp(self, client, level_map=None, exclude=None):
             self.calls += 1
             if self.calls == 1:
                 raise RuntimeError("add_mcp boom")
@@ -587,6 +587,107 @@ class TestAgentFactoryTaskRunners:
         await factory.stop_task_runners()
         assert runner.stopped is True
         assert factory._runner_tasks == []
+
+
+class TestReportAssistantDefinition:
+    """内置报告 agent：白名单工具 + config 生成任务 spec + 独立 prompt。"""
+
+    def _cfg(self, **notifier):
+        n = {"enabled": True, "times": ["09:00", "20:00"],
+             "weekdays_only": False, "model": "distill", "max_items": 30}
+        n.update(notifier)
+        return {"weixin": {"notifier": n}}
+
+    def test_from_config_generates_spec(self):
+        from agent.factory import (REPORT_ASSISTANT_ID,
+                                   report_assistant_definition)
+
+        d = report_assistant_definition(self._cfg())
+        assert d.id == REPORT_ASSISTANT_ID
+        assert d.name == "定时报告"
+        assert d.tools == ["get_incremental_news", "push_weixin_text"]
+        spec = d.tasks[0]
+        assert spec.name == "weixin-notify"
+        assert spec.times == ["09:00", "20:00"]
+        assert spec.weekdays_only is False
+        assert spec.model == "distill"
+        assert spec.session_title == "定时报告"
+        for ph in ("{label}", "{start}", "{end}",
+                   "get_incremental_news", "push_weixin_text"):
+            assert ph in spec.instruction, f"指令模板缺: {ph}"
+
+    def test_system_prompt_loaded_from_report_agent_md(self):
+        from agent.factory import report_assistant_definition
+
+        d = report_assistant_definition(self._cfg())
+        assert "定时报告" in d.system_prompt
+        assert "get_incremental_news" in d.system_prompt
+
+    def test_full_prompt_skips_base(self):
+        """设计约定：报告 agent 独立 system prompt，不拼 Agent.md 基座。"""
+        from agent.factory import report_assistant_definition
+
+        factory = AgentFactory(_models_cfg(), MagicMock(), make_registry([]),
+                                base_prompt="# 基座提示")
+        d = report_assistant_definition(self._cfg())
+        assert factory._full_prompt(d) == d.system_prompt
+
+    def test_build_resolves_report_tools_without_polluting_shared(self):
+        """get_incremental_news/push 只挂报告 agent 子 registry，共享表不见。"""
+        from agent.factory import report_assistant_definition
+        from agent.mcp import MCPClient
+
+        client = MCPClient()
+        client._connected = True
+        client._tools = [{
+            "name": "get_incremental_news", "description": "窗口增量",
+            "inputSchema": {"type": "object"},
+        }]
+        db = MagicMock()
+        db.get_agent_knowledge.return_value = None
+        factory = AgentFactory(_models_cfg(), db, make_registry([]))
+        factory._mcp_client = client
+
+        agent = factory.build(report_assistant_definition(self._cfg()))
+
+        names = agent.tools.list_tools()
+        assert set(names) == {"get_incremental_news", "push_weixin_text"}
+        assert "get_incremental_news" not in factory.registry.list_tools()
+        assert "push_weixin_text" not in factory.registry.list_tools()
+
+    @pytest.mark.asyncio
+    async def test_add_mcp_excludes_report_only_tools(self):
+        from agent.factory import _register_mcp_tools
+        from agent.mcp import MCPClient
+
+        client = MCPClient()
+        client._connected = True
+        client._tools = [
+            {"name": "search_news", "description": "", "inputSchema": {}},
+            {"name": "get_incremental_news", "description": "",
+             "inputSchema": {}},
+        ]
+
+        async def fake_connector(mcp_cfg):
+            return client
+
+        reg = Registry()
+        import agent.factory as factory_mod
+        with patch.object(factory_mod, "_create_agent_connector",
+                          fake_connector):
+            got = await _register_mcp_tools(reg, {"enabled": True})
+
+        assert got is client
+        assert "search_news" in reg.list_tools()
+        assert "get_incremental_news" not in reg.list_tools(), \
+            "报告专用 MCP 工具不得进共享 registry（普通助手不可见）"
+
+    def test_set_weixin_channel_stores_reference(self):
+        factory = AgentFactory(_models_cfg(), MagicMock(), make_registry([]))
+        assert factory.weixin_channel is None
+        channel = object()
+        factory.set_weixin_channel(channel)
+        assert factory.weixin_channel is channel
 
 
 def test_default_assistant_definition():
