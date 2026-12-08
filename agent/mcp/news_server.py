@@ -34,6 +34,7 @@ from utils import format_date_today
 _db: PostgreSQL | None = None
 _analyzer = None  # JiebaAnalyzer | None，复用抓取管线的 jieba 分析器
 _embedding = None  # EmbeddingClient | None，语义检索工具用
+_blacklist: list = []  # notification.black_list，get_incremental_news 下推 SQL
 
 
 def _sentiment_label(score: int) -> str:
@@ -47,12 +48,14 @@ def _sentiment_label(score: int) -> str:
 
 def init_db(config_path: str = "config/config.yaml") -> None:
     """初始化数据库连接（FastMCP lifespan 中调用）。"""
-    global _db, _analyzer, _embedding
+    global _db, _analyzer, _embedding, _blacklist
     from config import load_config
 
     cfg = load_config(config_path)
     _db = PostgreSQL(cfg["postgresql"])
     _db.connect()
+    _blacklist = list(
+        cfg.get("notification", {}).get("black_list", []) or [])
     # 固定用 JiebaAnalyzer，不随 analyzer.backend 走：backend=agent 时
     # analyze_sentiment MCP 工具对任意裸文本触发 LLM 提炼是不可接受的。
     try:
@@ -88,9 +91,10 @@ mcp = FastMCP(
     "NewsRadar MCP Server",
     instructions=(
         "NewsRadar 新闻数据查询服务。search_news 用语义+关键词双通道"
-        "搜索新闻（向量服务不可用时自动降级纯词面）；也可以获取热门话题、"
-        "查看新闻详情、分析情感倾向、获取来源统计，或走新闻提炼层做"
-        "实体追踪和当日市场汇总（提炼层为空时返回 available=false）。"
+        "搜索新闻（向量服务不可用时自动降级纯词面），传 entity 规范"
+        "实体名走实体索引通道，零命中自动降级语义搜索；也可以获取热门"
+        "话题、查看新闻详情、分析情感倾向、获取来源统计，或走新闻提炼"
+        "层做当日市场汇总（提炼层为空时返回 available=false）。"
     ),
     host="0.0.0.0",
     port=8001,
@@ -101,26 +105,42 @@ mcp = FastMCP(
 
 @mcp.tool()
 def search_news(query: str, days: int = 0, event_type: str = "",
-                 limit: int = 10) -> dict:
+                 entity: str = "", start: str = "", end: str = "",
+                 limit: int = 30, offset: int = 0) -> dict:
     """搜索新闻 —— 向量+词面双通道融合，语义+关键词都能命中。
 
-    查询用自然语言即可（"大涨"能命中"放量上攻、集体飘红"）。返回
-    {"mode": "vector+keyword"|"keyword-only", "items": [...]}；向量服务
-    不可用时自动降级纯词面（mode=keyword-only）。命中但尚无 LLM 提炼行
-    的文章（提炼层为空 / 回填未补齐）同样返回——其 summary 为站点原文、
-    event_type/entities/key_facts/significance 为空；带 event_type 过滤
-    时只返回有该类提炼行的文章。
+    查询用自然语言即可（"大涨"能命中"放量上攻、集体飘红"）。问具体
+    公司/人物/产品时传 ``entity`` 规范实体名走实体索引通道（精确召回，
+    时间线旧→新）；实体零命中自动降级语义双通道，mode 前缀
+    entity-fallback-。返回 ``{"mode": ..., "total": N, "next_offset": M,
+    "items": [...]}``；向量服务不可用时自动降级纯词面（mode=keyword-only）。
+    命中但尚无 LLM 提炼行的文章（提炼层为空 / 回填未补齐）同样返回——
+    其 summary 为站点原文、event_type/entities/key_facts/significance 为空；
+    带 event_type 过滤时只返回有该类提炼行的文章。
 
     Args:
         query: 查询语句（自然语言即可）
         days: 时间窗口（近 N 天；默认 0=不限时间，搜全量历史）
         event_type: 可选过滤（market|policy|funding|product|person|tech|macro|other）
-        limit: 返回条数上限（默认 10，最大 50）
+        entity: 可选实体规范名（如 "阿里巴巴"、"美联储"），走实体索引通道
+        start: 窗口起点（YYYY-MM-DD HH:MM，默认空=不限）
+        end: 窗口终点（YYYY-MM-DD HH:MM，不含；默认空=不限；与 days 并存取交集）
+        limit: 返回条数上限（默认 30，最大 100）
+        offset: 起始偏移量（翻页用，默认 0）
     """
     if _db is None or not _db.is_connected:
         raise RuntimeError("数据库未连接")
 
-    limit = max(1, min(limit, 50))
+    limit = max(1, min(limit, 100))
+    if entity.strip():
+        result = _db.get_entity_news(
+            entity=entity.strip(), days=days, limit=limit, offset=offset)
+        if result["items"]:
+            return result
+        prefix = "entity-fallback-"
+    else:
+        prefix = ""
+
     query_vec = None
     if _embedding is not None:
         try:
@@ -128,10 +148,13 @@ def search_news(query: str, days: int = 0, event_type: str = "",
         except Exception as exc:
             print(f"[MCP Server] query embed failed, keyword-only: {exc}",
                   file=sys.stderr)
-    return _db.search_news(
+    result = _db.search_news(
         query=query, query_embedding=query_vec,
-        days=days, event_type=event_type, limit=limit,
+        days=days, event_type=event_type, start=start, end=end,
+        limit=limit, offset=offset,
     )
+    result["mode"] = prefix + result["mode"]
+    return result
 
 
 @mcp.tool()
@@ -273,32 +296,49 @@ def analyze_sentiment(text: str) -> dict:
     }
 
 
-@mcp.tool()
-def get_entity_news(entity: str, days: int = 7, limit: int = 20) -> dict:
-    """追踪某个实体（公司/人物/产品等）近 N 天的新闻时间线。
+# get_incremental_news 材料字符预算：超预算按 heat 序截断并注明覆盖度
+_INCREMENTAL_BUDGET = 120_000
 
-    实体名已被 LLM 归一（查"阿里巴巴"能命中写"阿里"的文章）。
-    按发布时间旧→新排序。提炼层为空时返回 available=false。
+
+@mcp.tool()
+def get_incremental_news(start: str, end: str, max_items: int = 500) -> str:
+    """拉取时间窗 [start, end) 内的增量新闻原料（报告 agent 专用）。
+
+    返回**预渲染纯文本**（非 JSON）：首行原料头，逐条一行标题 +
+    摘要/关键事实（服务端 _render_item 同款格式，未提炼条目仅标题行），
+    尾注条数。黑名单下推 SQL、按热度倒序；材料超字符预算时按热度
+    截断并在尾注注明覆盖度。
 
     Args:
-        entity: 实体规范名（如 "阿里巴巴"、"美联储"、"新能源车"）
-        days: 时间窗口（近 N 天，默认 7）
-        limit: 返回条数上限（默认 20，最大 50）
+        start: 窗口起点（YYYY-MM-DD HH:MM）
+        end: 窗口终点（YYYY-MM-DD HH:MM，不含）
+        max_items: 返回条数上限（默认 500，最大 500）
     """
     if _db is None or not _db.is_connected:
         raise RuntimeError("数据库未连接")
 
-    if not entity.strip():
-        raise ValueError("entity 不能为空")
-    limit = max(1, min(limit, 50))
-    items = _db.get_entity_news(entity=entity.strip(), days=days, limit=limit)
-    if not items:
-        return {
-            "available": False,
-            "reason": "新闻提炼层为空或该实体无记录",
-            "hint": "请改用 search_news",
-        }
-    return {"available": True, "items": items}
+    from news.notifier import _render_item
+
+    max_items = max(1, min(max_items, 500))
+    items = _db.get_news_in_window(
+        start, end, max_items,
+        source_id_blacklist=_blacklist, include_distilled=True,
+    )
+    header = f"【定时报告】原料 · {start} – {end}"
+    rendered = [_render_item(i + 1, it) for i, it in enumerate(items)]
+    kept_chars = len(header)
+    kept = 0
+    for i, line in enumerate(rendered):
+        if kept_chars + len(line) + 1 > _INCREMENTAL_BUDGET:
+            break
+        kept_chars += len(line) + 1
+        kept = i + 1
+    if kept < len(items):
+        footer = (f"共 {len(items)} 条，已按热度取前 {kept} 条全量材料，"
+                  f"其余未提炼仅标题")
+    else:
+        footer = f"共 {len(items)} 条"
+    return "\n".join([header] + rendered[:kept] + [footer])
 
 
 @mcp.tool()

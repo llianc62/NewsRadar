@@ -2,6 +2,7 @@ from agent.data import (
     AgentConfig,
     AgentDefinition,
     AgentKnowledge,
+    AgentTaskSpec,
     Context,
     MemoryBlock,
     Message,
@@ -76,6 +77,35 @@ def test_agent_definition_tools_isolation():
     b = AgentDefinition(id="b", name="B")
     assert a.tools == ["search"]
     assert b.tools == []
+
+
+def test_agent_task_spec_defaults():
+    spec = AgentTaskSpec(name="weixin-notify", times=["09:00"],
+                         instruction="推送 {label} {start} {end}")
+    assert spec.name == "weixin-notify"
+    assert spec.times == ["09:00"]
+    assert spec.weekdays_only is True
+    assert spec.model == "quick"
+    assert spec.session_title == "定时报告"
+
+
+def test_agent_definition_tasks_default_empty():
+    d = AgentDefinition(id="uuid-1", name="Tester")
+    assert d.tasks == []
+
+
+def test_agent_definition_with_tasks():
+    spec = AgentTaskSpec(name="n", times=["09:00"], instruction="i")
+    d = AgentDefinition(id="uuid-2", name="R", tasks=[spec])
+    assert d.tasks == [spec]
+
+
+def test_agent_definition_tasks_isolation():
+    spec = AgentTaskSpec(name="n", times=["09:00"], instruction="i")
+    a = AgentDefinition(id="a", name="A", tasks=[spec])
+    b = AgentDefinition(id="b", name="B")
+    assert a.tasks == [spec]
+    assert b.tasks == []
 
 
 def test_agent_knowledge_defaults():

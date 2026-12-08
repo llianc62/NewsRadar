@@ -241,6 +241,18 @@ class AgentConfig:
 
 
 @dataclass
+class AgentTaskSpec:
+    """Agent 内部定时任务规格——挂在 AgentDefinition 上由 runner 装配。"""
+
+    name: str
+    times: list[str]                # ["09:00", "12:00", "20:00"]
+    instruction: str                 # 模板，含 {label} {start} {end} 占位
+    weekdays_only: bool = True
+    model: str = "quick"
+    session_title: str = "定时报告"
+
+
+@dataclass
 class AgentDefinition:
     """角色定义——运行时创建 Agent 的全部信息。"""
 
@@ -251,6 +263,7 @@ class AgentDefinition:
     tools: list[str] | None = field(default_factory=list)  # 工具名列表;None=全部
     knowledge_id: str | None = None  # 关联知识库 UUID
     memory_type: str = "long"  # 记忆类型:long | short
+    tasks: list[AgentTaskSpec] = field(default_factory=list)  # 定时任务
     metadata: dict = field(default_factory=dict)
     created_at: str = ""  # ISO format
     updated_at: str = ""
