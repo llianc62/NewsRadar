@@ -34,6 +34,7 @@ from utils import format_date_today
 _db: PostgreSQL | None = None
 _analyzer = None  # JiebaAnalyzer | None，复用抓取管线的 jieba 分析器
 _embedding = None  # EmbeddingClient | None，语义检索工具用
+_blacklist: list = []  # notification.black_list，get_incremental_news 下推 SQL
 
 
 def _sentiment_label(score: int) -> str:
@@ -47,12 +48,14 @@ def _sentiment_label(score: int) -> str:
 
 def init_db(config_path: str = "config/config.yaml") -> None:
     """初始化数据库连接（FastMCP lifespan 中调用）。"""
-    global _db, _analyzer, _embedding
+    global _db, _analyzer, _embedding, _blacklist
     from config import load_config
 
     cfg = load_config(config_path)
     _db = PostgreSQL(cfg["postgresql"])
     _db.connect()
+    _blacklist = list(
+        cfg.get("notification", {}).get("black_list", []) or [])
     # 固定用 JiebaAnalyzer，不随 analyzer.backend 走：backend=agent 时
     # analyze_sentiment MCP 工具对任意裸文本触发 LLM 提炼是不可接受的。
     try:
@@ -271,6 +274,51 @@ def analyze_sentiment(text: str) -> dict:
         "label": _sentiment_label(score),
         "detail": f"正面词{pos_count}个，负面词{neg_count}个（兜底词典）",
     }
+
+
+# get_incremental_news 材料字符预算：超预算按 heat 序截断并注明覆盖度
+_INCREMENTAL_BUDGET = 120_000
+
+
+@mcp.tool()
+def get_incremental_news(start: str, end: str, max_items: int = 500) -> str:
+    """拉取时间窗 [start, end) 内的增量新闻原料（报告 agent 专用）。
+
+    返回**预渲染纯文本**（非 JSON）：首行原料头，逐条一行标题 +
+    摘要/关键事实（服务端 _render_item 同款格式，未提炼条目仅标题行），
+    尾注条数。黑名单下推 SQL、按热度倒序；材料超字符预算时按热度
+    截断并在尾注注明覆盖度。
+
+    Args:
+        start: 窗口起点（YYYY-MM-DD HH:MM）
+        end: 窗口终点（YYYY-MM-DD HH:MM，不含）
+        max_items: 返回条数上限（默认 500，最大 500）
+    """
+    if _db is None or not _db.is_connected:
+        raise RuntimeError("数据库未连接")
+
+    from news.notifier import _render_item
+
+    max_items = max(1, min(max_items, 500))
+    items = _db.get_news_in_window(
+        start, end, max_items,
+        source_id_blacklist=_blacklist, include_distilled=True,
+    )
+    header = f"【定时报告】原料 · {start} – {end}"
+    rendered = [_render_item(i + 1, it) for i, it in enumerate(items)]
+    kept_chars = len(header)
+    kept = 0
+    for i, line in enumerate(rendered):
+        if kept_chars + len(line) + 1 > _INCREMENTAL_BUDGET:
+            break
+        kept_chars += len(line) + 1
+        kept = i + 1
+    if kept < len(items):
+        footer = (f"共 {len(items)} 条，已按热度取前 {kept} 条全量材料，"
+                  f"其余未提炼仅标题")
+    else:
+        footer = f"共 {len(items)} 条"
+    return "\n".join([header] + rendered[:kept] + [footer])
 
 
 @mcp.tool()
