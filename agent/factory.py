@@ -301,10 +301,16 @@ class AgentFactory:
         if defn.tasks:
             from .tasks import AgentTaskRunner
 
+            registered = {r.spec.name for r in self._task_runners}
             for spec in defn.tasks:
+                if spec.name in registered:
+                    logger.warning("task runner %r 已注册，跳过重复装配",
+                                   spec.name)
+                    continue
                 self._task_runners.append(
                     AgentTaskRunner(spec, lambda: agent, self._db,
                                     self._timezone))
+                registered.add(spec.name)
         return agent
 
     async def start_task_runners(self) -> None:

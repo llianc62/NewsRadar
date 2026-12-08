@@ -557,6 +557,43 @@ class TestAgentFactoryTaskRunners:
         assert runner._agent_getter() is agent
         assert runner._timezone == "Asia/Shanghai"
 
+    def test_rebuild_skips_duplicate_task_runner_name(self, caplog):
+        """同一 defn 连续 build：同名 task 只装一次，并留 warning。"""
+        from agent.data import AgentTaskSpec
+
+        db = MagicMock()
+        db.get_agent_knowledge.return_value = None
+        factory = AgentFactory(_models_cfg(), db, make_registry([]))
+        defn = AgentDefinition(
+            id="report", name="定时报告",
+            tasks=[AgentTaskSpec(name="weixin-notify", times=["09:00"],
+                                 instruction="i")])
+
+        factory.build(defn)
+        factory.build(defn)
+
+        assert len(factory._task_runners) == 1
+        assert "weixin-notify" in caplog.text
+        assert "已注册" in caplog.text
+
+    def test_distinct_task_names_assemble_separately(self):
+        from agent.data import AgentTaskSpec
+
+        db = MagicMock()
+        db.get_agent_knowledge.return_value = None
+        factory = AgentFactory(_models_cfg(), db, make_registry([]))
+        factory.build(AgentDefinition(
+            id="r1", name="报告一",
+            tasks=[AgentTaskSpec(name="task-a", times=["09:00"],
+                                 instruction="i")]))
+        factory.build(AgentDefinition(
+            id="r2", name="报告二",
+            tasks=[AgentTaskSpec(name="task-b", times=["10:00"],
+                                 instruction="i")]))
+
+        assert [r.spec.name for r in factory._task_runners] == \
+            ["task-a", "task-b"]
+
     def test_build_without_tasks_assembles_nothing(self):
         factory = AgentFactory(_models_cfg(), MagicMock(), make_registry([]))
         factory.build(AgentDefinition(id="a", name="n"))
