@@ -279,7 +279,7 @@ class TestEntityAndMarket:
             _insert_distilled(pg_db, url, "阿里巴巴发布新品",
                               entities=[{"name": "阿里巴巴", "type": "company"}])
 
-        rows = pg_db.get_entity_news("阿里巴巴", days=30, limit=10)
+        rows = pg_db.get_entity_news("阿里巴巴", days=30, limit=10)["items"]
         assert len(rows) >= 2
         # 时间线旧→新
         pub = [str(r["published_at"]) for r in rows]

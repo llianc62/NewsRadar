@@ -37,7 +37,8 @@ _CONTEXT_CAP_RESULT = (
 )
 
 #: 单条工具结果字符硬上限(未触预算时的固定常量)。
-MAX_LEN = 16384
+#: 24k：保真展平(key_facts/event_type)后每条约 850 字符，16k 只见约 19 条。
+MAX_LEN = 24576
 
 
 def _tool_calls_to_api(tool_calls: list[dict]) -> list[dict]:
@@ -93,9 +94,14 @@ def _flatten_items(items: list) -> str:
         line = f"{i}. {title}"
         if source:
             line += f" ({source})"
+        if item.get("event_type"):
+            line += f"（{item['event_type']}）"
         parts.append(line)
         if desc:
-            parts.append(f"   {desc[:300]}")
+            parts.append(f"   {desc[:500]}")
+        if item.get("key_facts"):
+            joined = "；".join(str(f) for f in item["key_facts"][:6])
+            parts.append(f"   关键事实: {joined[:400]}")
         for key in ("heat_score", "sentiment_score", "score", "price", "change"):
             val = item.get(key)
             if val is not None:

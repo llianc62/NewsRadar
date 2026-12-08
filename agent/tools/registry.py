@@ -40,12 +40,15 @@ class Registry:
             raise ValueError(f"Tool '{name}' is already registered")
         self._tools[name] = tool
 
-    def add_mcp(self, session: MCPClient, level_map: dict[str, int] | None = None) -> None:
+    def add_mcp(self, session: MCPClient, level_map: dict[str, int] | None = None,
+                exclude: set[str] | None = None) -> None:
         """将一个 MCPClient 的所有工具批量注册。
 
         Args:
             session: 已连接的 MCPClient 实例
             level_map: 可选，工具名到 level 的映射，未指定的工具默认 level=1
+            exclude: 可选，不进共享表的工具名（报告 agent 专用工具，
+                由 factory 按名单独挂到其子 registry）
 
         Raises:
             RuntimeError: MCPClient 未连接
@@ -59,6 +62,8 @@ class Registry:
             )
         for t in session.get_tools():
             name = t["name"]
+            if name in (exclude or ()):
+                continue
             if name not in self._tools:
                 level = (level_map or {}).get(name, 1)
                 self._tools[name] = MCPTool(session, t, level=level)
