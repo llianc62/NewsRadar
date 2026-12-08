@@ -1912,7 +1912,10 @@ class PostgreSQL:
         query_embedding: Optional[List[float]] = None,
         days: int = 0,
         event_type: str = "",
-        limit: int = 10,
+        start: str = "",
+        end: str = "",
+        limit: int = 30,
+        offset: int = 0,
     ) -> Dict[str, Any]:
         """双通道语义检索：向量近邻 + 词面 ILIKE，Python 侧 RRF 融合。
 
@@ -1926,9 +1929,14 @@ class PostgreSQL:
             query_embedding: 查询向量；``None`` 时只走词面通道
             days: 近 N 天窗口；``0`` 或负数 = 不限时间（全量历史）
             event_type: 只返回有该类提炼行的文章（空 = 不过滤）
-            limit: 返回条数上限（钳制到 1-50）
+            start: 窗口起点 ``YYYY-MM-DD HH:MM``（空 = 不加条件；
+                与 days 并存时取交集）
+            end: 窗口终点 ``YYYY-MM-DD HH:MM``（不含；空 = 不加条件）
+            limit: 返回条数上限（钳制到 1-100）
+            offset: 起始偏移（翻页；``total``/``next_offset`` 供步进）
         """
-        limit = max(1, min(limit, 50))
+        limit = max(1, min(limit, 100))
+        offset = max(0, offset)
 
         # ① 向量通道
         vec_urls: List[str] = []
@@ -1945,7 +1953,15 @@ class PostgreSQL:
                     vec_sql += (" WHERE COALESCE(a.published_at, a.created_at)"
                                 " >= NOW() - make_interval(days => %s)")
                     vec_params.append(days)
-                vec_sql += " ORDER BY e.embedding <=> %s::vector LIMIT 50"
+                if start:
+                    vec_sql += (" AND COALESCE(a.published_at, a.created_at)"
+                                " >= %s")
+                    vec_params.append(start)
+                if end:
+                    vec_sql += (" AND COALESCE(a.published_at, a.created_at)"
+                                " < %s")
+                    vec_params.append(end)
+                vec_sql += " ORDER BY e.embedding <=> %s::vector LIMIT 100"
                 vec_params.append(q)
                 with self.get_conn() as conn:
                     with conn.cursor() as cur:
@@ -1975,13 +1991,19 @@ class PostgreSQL:
             condition += (" AND COALESCE(published_at, created_at)"
                           " >= NOW() - make_interval(days => %s)")
             params.append(days)
+        if start:
+            condition += " AND COALESCE(published_at, created_at) >= %s"
+            params.append(start)
+        if end:
+            condition += " AND COALESCE(published_at, created_at) < %s"
+            params.append(end)
         with self.get_conn() as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     f"""SELECT url FROM news_articles
                         WHERE {condition}
                         ORDER BY heat_score DESC NULLS LAST
-                        LIMIT 50""",
+                        LIMIT 100""",
                     tuple(params),
                 )
                 kw_urls = [r[0] for r in cur.fetchall()]
@@ -1998,10 +2020,13 @@ class PostgreSQL:
         for url in both:
             scores[url] += 1.0
         if not scores:
-            return {"mode": mode, "items": []}
+            return {"mode": mode, "total": 0, "next_offset": None,
+                    "items": []}
         candidates = sorted(scores, key=scores.get, reverse=True)
+        total = len(candidates)
+        next_offset = offset + limit if offset + limit < total else None
 
-        # ④ 水合（LEFT JOIN：无提炼行的命中也返回）+ event_type 过滤
+        # ④ 水合（LEFT JOIN：无提炼行的命中也返回）+ event_type/窗口过滤
         hydrate_sql = f"""
             SELECT a.url, a.title, {_SUMMARY_HYDRATE},
                    d.event_type, d.entities, d.key_facts,
@@ -2014,38 +2039,63 @@ class PostgreSQL:
         if event_type:
             hydrate_sql += " AND d.event_type = %s"
             hparams.append(event_type)
+        if start:
+            hydrate_sql += (" AND COALESCE(a.published_at, a.created_at)"
+                            " >= %s")
+            hparams.append(start)
+        if end:
+            hydrate_sql += (" AND COALESCE(a.published_at, a.created_at)"
+                            " < %s")
+            hparams.append(end)
         with self.get_conn() as conn:
             with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
                 cur.execute(hydrate_sql, tuple(hparams))
                 by_url = {r["url"]: dict(r) for r in cur.fetchall()}
 
-        items = [by_url[u] for u in candidates if u in by_url][:limit]
-        return {"mode": mode, "items": items}
+        items = [by_url[u] for u in candidates if u in by_url][
+            offset:offset + limit]
+        # total/next_offset 前置：即使 items 超长被展平层截断，分页元数据也不丢
+        return {"mode": mode, "total": total, "next_offset": next_offset,
+                "items": items}
 
     def get_entity_news(
         self,
         entity: str,
         days: int = 7,
         limit: int = 20,
-    ) -> List[Dict[str, Any]]:
-        """实体新闻时间线（旧→新）。实体名已由 LLM 归一，GIN 点查。"""
+        offset: int = 0,
+    ) -> Dict[str, Any]:
+        """实体新闻时间线（旧→新）。实体名已由 LLM 归一，GIN 点查。
+
+        返回 ``{"items": [...], "total": N, "next_offset": M}``；
+        limit 钳制 1-100。
+        """
+        limit = max(1, min(limit, 100))
+        offset = max(0, offset)
         entity_filter = psycopg2.extras.Json([{"name": entity}])
+        base = f"""
+            FROM news_articles a
+            {_DISTILLED_FRESH_JOIN}
+            WHERE COALESCE(a.published_at, a.created_at)
+                  >= NOW() - make_interval(days => %s)
+              AND d.entities @> %s"""
+        params: List[Any] = [days, entity_filter]
         with self.get_conn() as conn:
             with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                cur.execute(f"SELECT COUNT(*) AS n {base}", tuple(params))
+                total = int(cur.fetchone()["n"])
                 cur.execute(
                     f"""SELECT a.title, {_SUMMARY_HYDRATE},
                                a.published_at, a.url, a.source_name,
                                a.sentiment_score, d.significance
-                        FROM news_articles a
-                        {_DISTILLED_FRESH_JOIN}
-                        WHERE COALESCE(a.published_at, a.created_at)
-                              >= NOW() - make_interval(days => %s)
-                          AND d.entities @> %s
+                        {base}
                         ORDER BY a.published_at
-                        LIMIT %s""",
-                    (days, entity_filter, limit),
+                        LIMIT %s OFFSET %s""",
+                    tuple(params) + (limit, offset),
                 )
-                return [dict(r) for r in cur.fetchall()]
+                items = [dict(r) for r in cur.fetchall()]
+        next_offset = offset + limit if offset + limit < total else None
+        return {"total": total, "next_offset": next_offset, "items": items}
 
     def get_market_summary(
         self,
