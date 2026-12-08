@@ -116,3 +116,56 @@ class TestNormalizeBackwardCompat:
         assert "score: 80" in result
         assert "label: 正面" in result
         assert "detail: jieba 词典" in result
+
+
+class TestFlattenItemsFidelity:
+    """_flatten_items 保真：key_facts / event_type / summary 500。"""
+
+    def test_key_facts_rendered_and_capped_at_six(self):
+        from agent.executor import _flatten_items
+
+        items = [{"title": "标题", "key_facts": [f"事实{i}" for i in range(1, 9)]}]
+        out = _flatten_items(items)
+        assert "关键事实: 事实1；事实2；事实3；事实4；事实5；事实6" in out
+        assert "事实7" not in out and "事实8" not in out
+
+    def test_key_facts_joined_truncated_at_400_chars(self):
+        from agent.executor import _flatten_items
+
+        long_facts = ["超长事实" * 100, "第二条" * 100]
+        out = _flatten_items([{"title": "t", "key_facts": long_facts}])
+        line = next(ln for ln in out.splitlines() if "关键事实" in ln)
+        assert len(line) <= len("   关键事实: ") + 400
+
+    def test_event_type_annotated_on_title_line(self):
+        from agent.executor import _flatten_items
+
+        out = _flatten_items([{"title": "央行降准", "event_type": "policy"}])
+        assert "1. 央行降准（policy）" in out
+        assert "event_type" not in out, "标注行内展示，不再走标量 key 循环"
+
+    def test_summary_truncated_at_500(self):
+        from agent.executor import _flatten_items
+
+        summary = "长" * 600
+        out = _flatten_items([{"title": "t", "summary": summary}])
+        assert "长" * 500 in out
+        assert "长" * 501 not in out
+
+    def test_item_without_new_fields_unchanged(self):
+        """无 key_facts/event_type 的条目输出与旧版一致（回归锚）。"""
+        from agent.executor import _flatten_items
+
+        item = {"title": "标题A", "source": "来源A", "summary": "摘要A",
+                "heat_score": 88}
+        out = _flatten_items([dict(item)])
+        assert "1. 标题A (来源A)" in out
+        assert "   摘要A" in out
+        assert "   heat_score: 88" in out
+        assert "关键事实" not in out
+        assert "（）" not in out
+
+    def test_max_len_raised_to_24576(self):
+        from agent.executor import MAX_LEN
+
+        assert MAX_LEN == 24576
