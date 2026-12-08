@@ -539,6 +539,39 @@ class TestSearchNewsEntityChannel:
             r_emb()
         db.get_entity_news.assert_not_called()
 
+    def test_entity_with_event_type_rejected(self):
+        """entity 通道不支持组合过滤：显式 ValueError，不静默丢弃参数。"""
+        db = MagicMock()
+        db.is_connected = True
+        r_db, r_emb = _set_db(db), _set_embedding(None)
+        try:
+            with pytest.raises(ValueError) as excinfo:
+                srv.search_news("阿里近况", entity="阿里巴巴",
+                                event_type="policy")
+        finally:
+            r_db()
+            r_emb()
+        msg = str(excinfo.value)
+        assert "days/limit/offset" in msg
+        assert "不传 entity" in msg
+        db.get_entity_news.assert_not_called()
+
+    def test_entity_with_start_rejected(self):
+        db = MagicMock()
+        db.is_connected = True
+        r_db, r_emb = _set_db(db), _set_embedding(None)
+        try:
+            with pytest.raises(ValueError) as excinfo:
+                srv.search_news("阿里近况", entity="阿里巴巴",
+                                start="2026-12-08 09:00")
+        finally:
+            r_db()
+            r_emb()
+        msg = str(excinfo.value)
+        assert "days/limit/offset" in msg
+        assert "不传 entity" in msg
+        db.get_entity_news.assert_not_called()
+
 
 class TestGetIncrementalNews:
     """报告 agent 拉料工具：预渲染纯文本 + 黑名单下推 + 预算截断。"""

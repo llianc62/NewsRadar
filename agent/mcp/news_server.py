@@ -122,7 +122,9 @@ def search_news(query: str, days: int = 0, event_type: str = "",
         query: 查询语句（自然语言即可）
         days: 时间窗口（近 N 天；默认 0=不限时间，搜全量历史）
         event_type: 可选过滤（market|policy|funding|product|person|tech|macro|other）
-        entity: 可选实体规范名（如 "阿里巴巴"、"美联储"），走实体索引通道
+        entity: 可选实体规范名（如 "阿里巴巴"、"美联储"），走实体索引通道；
+            entity 模式仅支持 days/limit/offset，与 event_type/start/end
+            同传会抛 ValueError（组合过滤请不传 entity）
         start: 窗口起点（YYYY-MM-DD HH:MM，默认空=不限）
         end: 窗口终点（YYYY-MM-DD HH:MM，不含；默认空=不限；与 days 并存取交集）
         limit: 返回条数上限（默认 30，最大 100）
@@ -132,9 +134,13 @@ def search_news(query: str, days: int = 0, event_type: str = "",
         raise RuntimeError("数据库未连接")
 
     limit = max(1, min(limit, 100))
-    if entity.strip():
+    entity = entity.strip()
+    if entity:
+        if event_type or start or end:
+            raise ValueError(
+                "entity 模式仅支持 days/limit/offset，组合过滤请不传 entity")
         result = _db.get_entity_news(
-            entity=entity.strip(), days=days, limit=limit, offset=offset)
+            entity=entity, days=days, limit=limit, offset=offset)
         if result["items"]:
             return result
         prefix = "entity-fallback-"
