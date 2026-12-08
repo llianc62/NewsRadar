@@ -17,31 +17,12 @@ Channel 模式（Go-style signal + data carrier）::
 import asyncio
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, time, timedelta
+from datetime import datetime
 from typing import Any, Callable
 
+from agent.tasks import _parse_times, next_trigger
+
 _DRAIN_TIMEOUT = 5  # 关闭时等运行中 job 落完 persist 的上界（秒）
-
-
-def _parse_times(times: list[str]) -> list[time]:
-    """解析去重排序后的 HH:MM 列表（乱序/重复输入安全）。"""
-    parsed = sorted({time.fromisoformat(t) for t in times})
-    return parsed
-
-
-def next_trigger(now: datetime, times: list[str]) -> datetime:
-    """此刻之后 *times* 中最早的触发时刻；今天都过了取明天第一个。
-
-    与 *now* 同 tzinfo 返回（naive 进 naive 出）。
-    """
-    points = _parse_times(times)
-    naive = now.replace(tzinfo=None)
-    for day in (naive.date(), naive.date() + timedelta(days=1)):
-        for point in points:
-            candidate = datetime.combine(day, point)
-            if candidate > naive:
-                return candidate.replace(tzinfo=now.tzinfo)
-    raise ValueError("times 为空，无法计算下一触发时刻")
 
 
 class TaskScheduler:
