@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -530,6 +532,61 @@ class TestAgentFactoryBuild:
 
         assert isinstance(agent.memory, ShortTermMemory)
         assert agent.tools is factory.registry
+
+
+class TestAgentFactoryTaskRunners:
+    """build() 按 defn.tasks 装配 AgentTaskRunner；start/stop 管理循环。"""
+
+    def test_build_assembles_task_runners(self):
+        from agent.data import AgentTaskSpec
+        from agent.tasks import AgentTaskRunner
+
+        db = MagicMock()
+        db.get_agent_knowledge.return_value = None
+        factory = AgentFactory(_models_cfg(), db, make_registry([]),
+                               timezone="Asia/Shanghai")
+        spec = AgentTaskSpec(name="weixin-notify", times=["09:00"],
+                             instruction="i")
+        agent = factory.build(AgentDefinition(
+            id="report", name="定时报告", tasks=[spec]))
+
+        assert len(factory._task_runners) == 1
+        runner = factory._task_runners[0]
+        assert isinstance(runner, AgentTaskRunner)
+        assert runner.spec is spec
+        assert runner._agent_getter() is agent
+        assert runner._timezone == "Asia/Shanghai"
+
+    def test_build_without_tasks_assembles_nothing(self):
+        factory = AgentFactory(_models_cfg(), MagicMock(), make_registry([]))
+        factory.build(AgentDefinition(id="a", name="n"))
+        assert factory._task_runners == []
+
+    @pytest.mark.asyncio
+    async def test_start_then_stop_task_runners(self):
+        class _FakeRunner:
+            def __init__(self):
+                self.spec = SimpleNamespace(name="r")
+                self.started = False
+                self.stopped = False
+
+            async def start(self):
+                self.started = True
+
+            async def stop(self):
+                self.stopped = True
+
+        runner = _FakeRunner()
+        factory = AgentFactory(_models_cfg(), MagicMock(), make_registry([]))
+        factory._task_runners = [runner]
+        await factory.start_task_runners()
+        await asyncio.sleep(0)  # 让任务体跑完
+        assert runner.started is True
+        # 幂等：重复 start 不创建新任务
+        await factory.start_task_runners()
+        await factory.stop_task_runners()
+        assert runner.stopped is True
+        assert factory._runner_tasks == []
 
 
 def test_default_assistant_definition():

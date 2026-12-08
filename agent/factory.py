@@ -113,6 +113,7 @@ class AgentFactory:
         compress_threshold: float = 0.7,
         compress_target: float = 0.5,
         min_window: int = 2,
+        timezone: str | None = None,
     ):
         self._models_config = models_config
         self._db = db
@@ -126,6 +127,10 @@ class AgentFactory:
         self._compress_threshold = compress_threshold
         self._compress_target = compress_target
         self._min_window = min_window
+        # agent 内部定时任务（build 时按 defn.tasks 装配，start_task_runners 拉起）
+        self._timezone = timezone
+        self._task_runners: list = []
+        self._runner_tasks: list[asyncio.Task] = []
         # 记忆/知识库共用的 embedding 客户端（无 key 时为 None → 词面兜底）
         self._embedding_client = self._build_embedding_client()
         # web 层经 app.state.agent_factory.memory_extractor 消费
@@ -225,7 +230,35 @@ class AgentFactory:
             min_window=self._min_window,
             window_size=self._window_size,
         )
+        if defn.tasks:
+            from .tasks import AgentTaskRunner
+
+            for spec in defn.tasks:
+                self._task_runners.append(
+                    AgentTaskRunner(spec, lambda: agent, self._db,
+                                    self._timezone))
         return agent
+
+    async def start_task_runners(self) -> None:
+        """拉起所有已装配的定时任务循环（幂等：仅在未启动时创建任务）。"""
+        if self._runner_tasks:
+            return
+        self._runner_tasks = [
+            asyncio.create_task(runner.start(),
+                                 name=f"task_{runner.spec.name}")
+            for runner in self._task_runners]
+
+    async def stop_task_runners(self) -> None:
+        """停掉全部定时任务循环并取消在跑 fire（freeze/rebuild/shutdown 用）。"""
+        for runner in self._task_runners:
+            await runner.stop()
+        for task in self._runner_tasks:
+            if not task.done():
+                task.cancel()
+        if self._runner_tasks:
+            await asyncio.gather(*self._runner_tasks,
+                                  return_exceptions=True)
+        self._runner_tasks = []
 
     def _seed_default_assistant(self) -> None:
         """把默认助手种进 ``agent_definitions``(幂等,启动时调用)。
