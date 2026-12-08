@@ -82,7 +82,7 @@ def test_distill_skip_sources_defaults_to_empty_list(tmp_path):
 
 def test_distill_skip_sources_loaded_from_production_yaml():
     cfg = load_config("config/config.yaml")["analyzer"]["distill"]
-    assert cfg["skip_sources"] == ["中国新闻网", "观察者网", "少数派", "稀土掘金"]
+    assert cfg["skip_sources"] == ["中国新闻网", "观察者网", "爱范儿", "少数派", "稀土掘金"]
 
 
 # ── weixin.notifier ─────────────────────────────────────────────
