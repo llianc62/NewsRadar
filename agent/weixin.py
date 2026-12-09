@@ -289,6 +289,33 @@ class IlinkClient:
             raise IlinkError(f"sendmessage 返回错误码 {code}")
 
 
+async def push_text_to_owner(weixin_cfg: dict, text: str) -> int:
+    """主动推送文本给主人微信（owner_user_id），返回发送分片数。
+
+    MCP ``weixin_notify`` 工具与 daemon/web 程序调用共用。账号每次现读
+    （与 daemon 轮询共用账号，重新 login 后下一次推送生效）；通道停用、
+    未登录或发送失败抛 :class:`IlinkError`，由调用方决定如何呈现。
+    """
+    if not weixin_cfg.get("enabled"):
+        raise IlinkError("微信通道已停用")
+    account = load_account(account_path(weixin_cfg["account_file"]))
+    if not account or not account.get("owner_user_id"):
+        raise IlinkError("微信通道未就绪（未登录或账号缺失）")
+    client = IlinkClient(
+        base_url=account.get("base_url") or ILINK_BASE_URL,
+        token=account["token"],
+    )
+    max_chars = max(200, int(weixin_cfg.get("max_message_chars", 3000)))
+    chunks = _split_message(_plain_text(text), max_chars)
+    try:
+        for chunk in chunks:
+            await client.send_text(
+                recipient=str(account["owner_user_id"]), text=chunk)
+    finally:
+        await client.close()
+    return len(chunks)
+
+
 def _print_qr(qr_url: str) -> None:
     """Render the QR URL in a terminal, with a link fallback."""
     if not qr_url:
