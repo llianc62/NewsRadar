@@ -44,7 +44,7 @@ def test_env_file_fills_empty_but_not_set_vars(monkeypatch, tmp_path):
     assert os.environ["KEEP"] == "from_shell"
 
 
-def test_weixin_channel_defaults_to_owner_only(monkeypatch):
+def test_weixin_defaults_to_owner_only(monkeypatch):
     # 断言 yaml 默认(opt-in);本地 .env 的 WEIXIN_ENABLED=true 属环境覆盖,
     # 固定 env 让测试不依赖开发者本机的 .env
     monkeypatch.setenv("WEIXIN_ENABLED", "false")

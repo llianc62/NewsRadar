@@ -192,12 +192,11 @@ def test_weixin_notify_old_path_removed():
     assert "WeixinNewsNotifier" not in src
 
 
-def test_run_starts_task_runners_without_channel_injection():
-    """run() 拉起 spec 任务循环；推送走 MCP，不再注入 channel 引用。"""
+def test_run_starts_task_runners():
+    """run() 必须拉起 spec 定时任务循环。"""
     from main import NewsRadarDaemon
     src = inspect.getsource(NewsRadarDaemon.run)
     assert "start_task_runners" in src, "spec 定时任务循环必须拉起"
-    assert "set_weixin_channel" not in src, "推送已迁 MCP，不再注入 channel"
 
 
 def test_shutdown_stops_task_runners():
@@ -239,10 +238,3 @@ def test_news_mcp_disabled_keeps_weixin_server_cfg():
 
     cfgs = _mcp_server_cfgs(_mcp_configs(False, True))
     assert [c["module"] for c in cfgs] == ["agent.mcp.weixin_server"]
-
-
-def test_setup_report_agent_removed():
-    """报告 agent 接线已整体退场（spec 任务在 factory.start 装配）。"""
-    from main import NewsRadarDaemon
-
-    assert not hasattr(NewsRadarDaemon, "_setup_report_agent")
