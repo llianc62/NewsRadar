@@ -145,58 +145,6 @@ def parse_task_spec_file(path: Path, models: dict) -> "AgentTaskSpec | None":
     )
 
 
-# 微信定时报告助手固定 ID（代码内置定义，不入库种子行——非聊天角色）
-REPORT_ASSISTANT_ID = str(
-    uuid.uuid5(uuid.NAMESPACE_URL, "newsradar/report-assistant"))
-
-# 报告任务指令模板：runner 按 {label}/{start}/{end} 渲染成一行指令
-REPORT_TASK_INSTRUCTION = (
-    "执行微信定时推送（{label}）：时间窗 {start} – {end}。\n"
-    "调用 get_incremental_news 拉取该窗口增量原料，"
-    "按你的系统提示词要求汇总成报告，\n"
-    "再用 push_weixin_text 推送最终报告全文。"
-    "窗口内无增量则简短说明后结束，不要推送。"
-)
-
-
-def report_task_from_config(cfg: dict) -> "AgentTaskSpec":
-    """由 daemon config 的 weixin.notifier 生成报告任务 spec。"""
-    from .data import AgentTaskSpec
-
-    notifier = cfg["weixin"]["notifier"]
-    return AgentTaskSpec(
-        name="weixin-notify",
-        times=list(notifier["times"]),
-        instruction=REPORT_TASK_INSTRUCTION,
-        weekdays_only=notifier["weekdays_only"],
-        model=notifier["model"],
-        session_title="定时报告",
-    )
-
-
-def _load_report_prompt() -> str:
-    """读取报告 agent 专属提示词 ``agent/ReportAgent.md``（缺失返回空串）。"""
-    path = Path(__file__).parent / "ReportAgent.md"
-    if not path.exists():
-        return ""
-    return path.read_text(encoding="utf-8").strip()
-
-
-def report_assistant_definition(cfg: dict) -> AgentDefinition:
-    """内置报告 agent 定义:白名单工具 + 由 config 生成的定时任务。
-
-    独立 system prompt（不拼 Agent.md 基座）;short 记忆保存报告
-    assistant 行到专属会话（执行时定:报告是任务会话而非人格角色）。
-    """
-    return AgentDefinition(
-        id=REPORT_ASSISTANT_ID, name="定时报告",
-        system_prompt=_load_report_prompt(),
-        tools=["get_incremental_news", "push_weixin_text"],
-        memory_type="short",
-        tasks=[report_task_from_config(cfg)],
-    )
-
-
 class AgentFactory:
     """从 :class:`AgentDefinition` 组装 :class:`DefaultAgent` 实例。
 
@@ -429,13 +377,7 @@ class AgentFactory:
         )
 
     def _full_prompt(self, defn: AgentDefinition) -> str:
-        """拼接基座提示词与角色个性；任一侧为空时只用另一侧。
-
-        报告 agent 例外：独立 system prompt，不拼 Agent.md 基座
-        （轻量前缀 + 不依赖基座里的聊天室工具指引）。
-        """
-        if defn.id == REPORT_ASSISTANT_ID:
-            return defn.system_prompt
+        """拼接基座提示词与角色个性；任一侧为空时只用另一侧。"""
         if not self._base_prompt:
             return defn.system_prompt
         if not defn.system_prompt:

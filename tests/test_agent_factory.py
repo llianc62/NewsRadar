@@ -626,76 +626,32 @@ class TestAgentFactoryTaskRunners:
         assert factory._runner_tasks == []
 
 
-class TestReportAssistantDefinition:
-    """内置报告 agent：白名单工具 + config 生成任务 spec + 独立 prompt。"""
+@pytest.mark.asyncio
+async def test_register_mcp_tools_includes_all_tools():
+    """共享 registry 含 get_incremental_news / weixin_notify（排除已删）。"""
+    from agent.factory import _register_mcp_tools
+    from agent.mcp import MCPClient
 
-    def _cfg(self, **notifier):
-        n = {"enabled": True, "times": ["09:00", "20:00"],
-             "weekdays_only": False, "model": "distill", "max_items": 30}
-        n.update(notifier)
-        return {"weixin": {"notifier": n}}
+    client = MCPClient()
+    client._connected = True
+    client._tools = [
+        {"name": "search_news", "description": "", "inputSchema": {}},
+        {"name": "get_incremental_news", "description": "",
+         "inputSchema": {}},
+        {"name": "weixin_notify", "description": "", "inputSchema": {}},
+    ]
 
-    def test_from_config_generates_spec(self):
-        from agent.factory import (REPORT_ASSISTANT_ID,
-                                   report_assistant_definition)
+    async def fake_connector(mcp_cfg):
+        return client
 
-        d = report_assistant_definition(self._cfg())
-        assert d.id == REPORT_ASSISTANT_ID
-        assert d.name == "定时报告"
-        assert d.tools == ["get_incremental_news", "push_weixin_text"]
-        spec = d.tasks[0]
-        assert spec.name == "weixin-notify"
-        assert spec.times == ["09:00", "20:00"]
-        assert spec.weekdays_only is False
-        assert spec.model == "distill"
-        assert spec.session_title == "定时报告"
-        for ph in ("{label}", "{start}", "{end}",
-                   "get_incremental_news", "push_weixin_text"):
-            assert ph in spec.instruction, f"指令模板缺: {ph}"
+    reg = Registry()
+    import agent.factory as factory_mod
+    with patch.object(factory_mod, "_create_agent_connector", fake_connector):
+        got = await _register_mcp_tools(reg, {"enabled": True})
 
-    def test_system_prompt_loaded_from_report_agent_md(self):
-        from agent.factory import report_assistant_definition
-
-        d = report_assistant_definition(self._cfg())
-        assert "定时报告" in d.system_prompt
-        assert "get_incremental_news" in d.system_prompt
-
-    def test_full_prompt_skips_base(self):
-        """设计约定：报告 agent 独立 system prompt，不拼 Agent.md 基座。"""
-        from agent.factory import report_assistant_definition
-
-        factory = AgentFactory(_models_cfg(), MagicMock(), make_registry([]),
-                                base_prompt="# 基座提示")
-        d = report_assistant_definition(self._cfg())
-        assert factory._full_prompt(d) == d.system_prompt
-
-    @pytest.mark.asyncio
-    async def test_register_mcp_tools_includes_all_tools(self):
-        """共享 registry 含 get_incremental_news / weixin_notify（排除已删）。"""
-        from agent.factory import _register_mcp_tools
-        from agent.mcp import MCPClient
-
-        client = MCPClient()
-        client._connected = True
-        client._tools = [
-            {"name": "search_news", "description": "", "inputSchema": {}},
-            {"name": "get_incremental_news", "description": "",
-             "inputSchema": {}},
-            {"name": "weixin_notify", "description": "", "inputSchema": {}},
-        ]
-
-        async def fake_connector(mcp_cfg):
-            return client
-
-        reg = Registry()
-        import agent.factory as factory_mod
-        with patch.object(factory_mod, "_create_agent_connector",
-                          fake_connector):
-            got = await _register_mcp_tools(reg, {"enabled": True})
-
-        assert got is client
-        assert {"search_news", "get_incremental_news",
-                "weixin_notify"} <= set(reg.list_tools())
+    assert got is client
+    assert {"search_news", "get_incremental_news",
+            "weixin_notify"} <= set(reg.list_tools())
 
 
 def test_weixin_notify_level_is_one():
@@ -1053,7 +1009,13 @@ def _install_stub_brain(agent: DefaultAgent, client: _StubLLM) -> None:
 
 
 def _models_cfg() -> dict:
-    return {"default": {"protocol": "openai", "model": "gpt-4o-mini", "api_key": "sk-test"}}
+    return {
+        "default": {"protocol": "openai", "model": "gpt-4o-mini",
+                    "api_key": "sk-test"},
+        # 真实 weixin_report.md 的 model 档位（start() 会解析该文件）
+        "distill": {"protocol": "openai", "model": "gpt-4o-mini",
+                    "api_key": "sk-test"},
+    }
 
 
 @pytest.mark.asyncio

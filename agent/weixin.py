@@ -560,8 +560,8 @@ class WeixinChannel:
         """主动推送文本给主人（owner_user_id），供定时推送 job 使用。
 
         通道未就绪（未登录/未轮询）抛 :class:`IlinkError`，由调用方
-        （报告 agent 的 push_weixin_text 工具）捕获转错误文本；分片
-        沿用私聊回复的 ``_split_message`` 语义。
+        捕获转错误文本；分片沿用私聊回复的 ``_split_message`` 语义。
+        MCP 推送走模块级 :func:`push_text_to_owner`（不依赖轮询实例）。
         """
         owner = ""
         if self.account is not None:
