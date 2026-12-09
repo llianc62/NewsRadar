@@ -737,21 +737,6 @@ class PostgreSQL:
         finally:
             self._pool.putconn(conn)
 
-    def get_session_by_title(self, title: str) -> Optional[Dict]:
-        """按标题精确匹配取最新一条会话（多行取 id 最大）；无命中返回 None。"""
-        conn = self._pool.getconn()
-        try:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT id, title FROM agent_sessions "
-                    "WHERE title = %s ORDER BY id DESC LIMIT 1",
-                    (title,),
-                )
-                row = cur.fetchone()
-                return {"id": row[0], "title": row[1]} if row else None
-        finally:
-            self._pool.putconn(conn)
-
     def delete_agent_session(self, session_id: int) -> bool:
         """删除会话及其消息（CASCADE）。返回是否成功删除。"""
         conn = self._pool.getconn()

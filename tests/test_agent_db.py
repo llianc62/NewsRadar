@@ -74,21 +74,6 @@ class TestGetAgentSessions:
         assert params == (10, 5)
 
 
-class TestGetSessionByTitle:
-    def test_returns_latest_exact_match(self, pg_agent):
-        mock_cursor = pg_agent._pool.getconn.return_value.cursor.return_value.__enter__.return_value
-        mock_cursor.fetchone.return_value = [42, "定时报告"]
-        result = pg_agent.get_session_by_title("定时报告")
-        assert result == {"id": 42, "title": "定时报告"}
-        sql, params = capture_sql(mock_cursor)
-        assert "WHERE title = %s" in sql
-        assert "ORDER BY id DESC" in sql
-        assert params == ("定时报告",)
-
-    def test_returns_none_when_not_found(self, pg_agent):
-        assert pg_agent.get_session_by_title("不存在") is None
-
-
 class TestDeleteAgentSession:
     def test_delete_returns_true_when_found(self, pg_agent):
         mock_cursor = pg_agent._pool.getconn.return_value.cursor.return_value.__enter__.return_value
