@@ -89,10 +89,7 @@ flowchart LR
    - A（推荐）：解除排除、进共享 registry——它是只读新闻数据，所有本地 agent 可见无害；`weixin_notify` 也不设排除（同主人意图）。
    - B：default agent 显式白名单加它——多一条特殊装配路径，违背"spec 引用的工具都在共享命名空间"的方向。
    - 选 A。
-6. **报告轮与记忆提炼**。报告轮进主会话后，MemoryExtractor 会把指令与报告当材料提炼成长期记忆（item 42 之前的旧痛：新闻原料进"用户材料"）。注意粒度：前缀只在指令那行 user 消息上，报告本体是 assistant 消息、无前缀——**只滤那一行不够**。
-   - A（推荐）：过滤粒度是**报告轮整段**——遇到 `REPORT_PREFIX` 前缀的 user 行时，跳过该行到下一条非报告 user 行之前的全部行（指令 + 报告本体 + 将来的中间行），在消费侧（`get_session_messages_since` 之后）按轮切。
-   - B：只滤指令行——报告本体照样进提炼批次（提炼提示词明确要求长文本无论出自谁都提炼），目标达不到。
-   - 选 A。
+6. **报告轮与记忆提炼**（item 49 已撤销本决策）。原方案是过滤报告轮整段（A 案：`REPORT_PREFIX` user 行起、到下一条非报告 user 行止）。复核提炼提示词后改为**不过滤**——facts 通道本就挡住"替用户脑补"，唯一暴露面是会话小结会带新闻复盘，主人定调先不过滤、有真实需求再议；`_drop_report_turns`、相关用例与"批界极窄窗口"问题一并删除。
 
 ## 5. 技术上下文（衔接点）
 
@@ -111,13 +108,13 @@ flowchart LR
 | `get_incremental_news` | agent/mcp/news_server.py:310 | 覆盖度说明从尾注移到首部（先算 kept 再拼首行） |
 | supervisor/MCP client | agent/mcp/supervisor.py、factory.py:471-477,179,245-257 | 多进程管理（start/看门狗/stop 循环化）；`start_mcp_server` 模块名参数化（现硬编码 `-m agent.mcp.news_server`，factory.py:473），`--host/--port` 随模块一并传；client 双 server 双连接，`close()` 双关（`self._mcp_client` 现是单连接字段）；每个 server 注册失败沿用显式失败（3 次失败 RuntimeError 拒启，factory.py:239-242），**不做失败降级启动** |
 | `REPORT_PREFIX`/`ensure_default_agent` | agent/agent.py:249,:280 | 复用；`_fire` 用它预存指令行 |
-| MemoryExtractor | agent/memory.py | 报告轮整段过滤：`REPORT_PREFIX` user 行起到下一条非报告 user 行止 |
+| MemoryExtractor | agent/memory.py | 报告轮不特殊处理（item 49 撤销过滤，随正常对话提炼） |
 | LEVEL_MAP | agent/factory.py:40 | 加 `weixin_notify: 1`（全模式免审批，理由见边界 9） |
 | MCP host 三层打通 | news_server.py:99,422、weixin_server.py（新）、factory.py:471-477、config.py | 两个 server 都加 `--host`、`mcp.settings.host` 覆盖、`start_mcp_server` 传参、config 默认 `127.0.0.1`、启动日志打实际绑定 |
 | `weixin.notifier` 配置 | config.py:351,385 + config.yaml | 删除子段与校验；weixin 通道段保留（account_file/allow_from/max_message_chars），MCP server 读它 |
 | `agent/ReportAgent.md` | agent/ | 删除；报告格式文案并入 weixin_report.md 正文 |
 
-测试面：test_agent_factory（报告 agent 定义删除、make_push_tool/_resolve_tools 特判删除、LEVEL_MAP 新条目、spec 解析在 factory 侧且 model 档位校验、MCP client 双 server 注册）、test_agent_tasks（spec 解析含 enabled/缺失/坏文件、具名占位渲染对正文花括号免疫、主会话 fire、fire 重置 running_mode=normal（strict 轮之后定点仍推送）、rebuild 沿用缓存 spec）、executor per-tool cap（走 `run_stream`/`_execute_tool_calls` 真实路径、断言材料实际长度 > 24576）、test_config（notifier 子段删除、mcp host 默认 127.0.0.1、mcp_weixin 新段与三档启动行为：微信关不拉进程不注册、MCP 层关 weixin_server 照常、双开双注册）、supervisor 多进程管理（weixin_server 启动/崩溃重启/关停）、test_agent_tools（make_push_tool 删除）、test_weixin（推送函数调 `_plain_text` 剥 markdown、读 weixin.enabled）、weixin_notify MCP 工具、MemoryExtractor 报告轮整段过滤、两个 server 的 `--host` 参数与启动日志实际绑定。
+测试面：test_agent_factory（报告 agent 定义删除、make_push_tool/_resolve_tools 特判删除、LEVEL_MAP 新条目、spec 解析在 factory 侧且 model 档位校验、MCP client 双 server 注册）、test_agent_tasks（spec 解析含 enabled/缺失/坏文件、具名占位渲染对正文花括号免疫、主会话 fire、fire 重置 running_mode=normal（strict 轮之后定点仍推送）、rebuild 沿用缓存 spec）、executor per-tool cap（走 `run_stream`/`_execute_tool_calls` 真实路径、断言材料实际长度 > 24576）、test_config（notifier 子段删除、mcp host 默认 127.0.0.1、mcp_weixin 新段与三档启动行为：微信关不拉进程不注册、MCP 层关 weixin_server 照常、双开双注册）、supervisor 多进程管理（weixin_server 启动/崩溃重启/关停）、test_agent_tools（make_push_tool 删除）、test_weixin（推送函数调 `_plain_text` 剥 markdown、读 weixin.enabled）、weixin_notify MCP 工具、两个 server 的 `--host` 参数与启动日志实际绑定。
 
 ## 6. 边界与错误处理
 
@@ -127,7 +124,7 @@ flowchart LR
 4. **主会话未激活**（`ensure_default_agent` 未完成）时 runner 不 fire，记日志跳过，下一定点再来。
 5. **spec 文件的开关与运行期语义**：文件缺失 → 不装配任务、info 日志（操作员删文件即安全停用，不挡 daemon 启动）；文件存在但 frontmatter 格式坏或字段非法（times 非法时刻、model 非法档位、`times: []`）→ 启动 fail fast；`enabled: false` → 不装配。**开关层级与 weixin_server 启动条件**：config 新段 `mcp_weixin: {enabled, host(默认 127.0.0.1), port}`，`mcp_weixin.enabled` 缺省跟 `weixin.enabled`；`mcp_server.enabled` 只管 news_server，两段独立。三档行为写死：① 微信关（`weixin.enabled: false`）→ weixin_server 子进程不拉、`weixin_notify` 不注册（spec 任务照常 fire，模型调不到工具返回错误文本、报告轮如实说明失败——操作员关通道就该同时关 spec）；② MCP 层关而微信开（`mcp_server.enabled: false`、`mcp_weixin.enabled: true`）→ news_server 不跑，weixin_server 照常跑、工具注册，推送不受影响（推送不再依赖 news MCP 层）；③ 都开 → 双 server 双注册。`weixin.enabled` 管整条微信通道（收发+推送）；spec `enabled` 只管任务装配，开关彼此独立。**运行期改坏**：主会话归档会触发 rebuild → `factory.build(default_assistant_definition())`（agent/agent.py:300-315），若 rebuild 时重新解析 spec 而文件已坏，归档请求会 500——定义是 **build 缓存启动时已解析的 spec，rebuild 沿用缓存不重读文件**，spec 改动统一"重启 daemon 生效"（与现有配置语义一致）。**解析位置**：spec 解析放 factory 侧（有 `_models_config` 做 model 档位校验；`default_assistant_definition()` 保持无参纯函数——它被 web 非主会话路径（web/agent.py:339）与微信默认/降级路径（agent/weixin.py:674,677）复用，不能塞文件解析；只有主会话构建装配任务）。`AgentTaskSpec.session_title` 随之成为死字段：解析器不再设置、dataclass 字段保留避免破坏性变更，文档写死"主会话由 `ensure_default_agent` 定位，session_title 不再使用"。
 6. **材料到达量**：per-tool 上限 120k 会被预算公式按当前上下文进一步收窄（上限约 90k，主会话已很长时更少）——这是预算机制的预期行为；覆盖度说明在材料首部，任何一层截断都不会丢它。
-7. **报告轮与记忆提炼**：MemoryExtractor 按**报告轮整段**过滤（备选 6 的 A 方案：从 `REPORT_PREFIX` 前缀的 user 行起、到下一条非报告 user 行止，指令与报告本体都不进提炼），报告不进长期记忆（item 42 之前"记忆提炼把原料当用户材料"的教训不复发）。
+7. **报告轮与记忆提炼**（item 49 撤销）：不过滤，报告轮随正常对话进长期记忆；原"报告轮整段过滤"（备选 6 的 A 方案）已删除。
 8. **push 的暴露面**：两个 MCP server 都无鉴权，host 收紧必须三层打通（备选 4：server `--host` 参数、`start_mcp_server` 传参、config 默认 `127.0.0.1`，news_server 与 weixin_server 都适用），验收看实际绑定地址；要远程 MCP 客户端时显式配置覆盖。
 9. **push 工具的审批等级**：MCP 工具等级来自 `LEVEL_MAP`（agent/factory.py:40-47，未命中默认 level=1；level≥threshold 在 web strict 模式弹审批、微信入口拒用）。按主人"任何 agent 有推送需求可直接调用"的定调，`LEVEL_MAP` 给 `weixin_notify` 显式加 `1`（全模式免审批）——与"程序接口也要能随时发"一致。`get_incremental_news` 维持现映射的 `2` 不动。
 10. **失败轮的孤儿行**：轮内异常被吞（现语义保留），主会话会留下一条没有回复的【定时报告】指令行——**属预期，不是 bug**，免得日后误查。

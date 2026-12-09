@@ -423,7 +423,7 @@ NewsRadar 的 agent 仅用于 **AI 聊天室**场景：每个 session **严格�
 - **会话**：每个微信发送者对应一个 PG 会话（标题取首条消息截断 20 字 `微信 · <text>`，`/agent` 命令/空文本回退 `微信私聊`；openid 只留在映射不进标题），映射持久在 account.json；与网页聊天共用 `AgentFactory`/`agent_messages`，但**不经 `web/agent.py` 的 ChatSession**（无 WS/SSE/审批 UI，`running_mode="normal"` 下需审批工具直接拒绝）。
 - **agent 选择**：`weixin.agent_id` 设通道默认角色（空 = 默认助手，查不到回退并告警）；微信内文本命令切换——`/agent 名字或ID`、`/agent 默认` 切回、`/agent` 列角色。命令走代码路由不进 LLM；切换语义同 `_switch_agent`（freeze 旧→build/复用→activate 重载同一会话历史，缓存 key = `sender|defn_id`）。
 - **记忆提炼**：微信会话无 open/close 生命周期，每轮回复后 `factory.memory_extractor.poke("weixin", session_id)` fire-and-forget，否则微信对话永不进 `agent_memories`。
-- **定时推送**：`agent/weixin_report.md`（YAML frontmatter + 多行指令）是 default agent 的自动化任务 spec——`AgentFactory.start()` 解析并缓存，`build()` 把它挂到默认助手，`AgentTaskRunner`（`agent/tasks.py`）定点在**主会话** fire（持 `default_lock`、锁内重置 `running_mode="normal"`、以 `【定时报告】` 前缀预存指令行）。推送工具 `weixin_notify` 由独立 `agent/mcp/weixin_server.py` 子进程承载（`mcp_weixin` 段，缺省跟 `weixin.enabled`），底层与程序调用共用 `agent/weixin.py` 的 `push_text_to_owner`；报告轮整段不进记忆提炼。
+- **定时推送**：`agent/weixin_report.md`（YAML frontmatter + 多行指令）是 default agent 的自动化任务 spec——`AgentFactory.start()` 解析并缓存，`build()` 把它挂到默认助手，`AgentTaskRunner`（`agent/tasks.py`）定点在**主会话** fire（持 `default_lock`、锁内重置 `running_mode="normal"`、以 `【定时报告】` 前缀预存指令行）。推送工具 `weixin_notify` 由独立 `agent/mcp/weixin_server.py` 子进程承载（`mcp_weixin` 段，缺省跟 `weixin.enabled`），底层与程序调用共用 `agent/weixin.py` 的 `push_text_to_owner`；报告轮随正常对话进记忆提炼（item 49 撤销了报告轮过滤）。
 - 回复聚合后去 Markdown、按行边界切块（`weixin.max_message_chars`，默认 3000）逐条 `send_text`；消息处理串行，长回合会阻塞同轮其他发送者。
 
 ## Web refactoring (`web/`)

@@ -701,24 +701,6 @@ async def _backfill_embeddings(db, embedding) -> None:
         extract_logger.warning("memory embedding backfill failed: %s", e)
 
 
-def _drop_report_turns(rows: list[dict]) -> list[dict]:
-    """剔除定时报告整轮（REPORT_PREFIX user 行起、到下一条非报告 user 行止）。
-
-    前缀只在指令那一行 user 上，报告本体是 assistant 消息——只滤指令行
-    不够，跳过态一直持续到下一个真人 user 轮。
-    """
-    from .agent import REPORT_PREFIX
-
-    kept: list[dict] = []
-    skipping = False
-    for row in rows:
-        if row.get("role") == "user":
-            skipping = (row.get("content") or "").startswith(REPORT_PREFIX)
-        if not skipping:
-            kept.append(row)
-    return kept
-
-
 async def extract_new_memories(
     db, models_config: dict, llm_chat=None, embedding=None,
 ) -> int:
@@ -754,16 +736,8 @@ async def extract_new_memories(
             )
             if not raw_rows:
                 continue
-            rows = _drop_report_turns(raw_rows)
-            if not rows:
-                # 全是报告轮：不调 LLM，但游标照推（否则每轮重读）
-                await asyncio.to_thread(
-                    db.commit_memory_extraction,
-                    session_id, raw_rows[-1]["id"], [])
-                continue
 
-            commit_failed = False
-            for batch in _split_batches(rows, role_names):
+            for batch in _split_batches(raw_rows, role_names):
                 messages = [
                     {"role": "system", "content": _EXTRACT_SYSTEM_PROMPT},
                     {"role": "user",
@@ -838,15 +812,9 @@ async def extract_new_memories(
                             db.commit_memory_extraction,
                             session_id, raw_rows[-1]["id"], [])
                         _commit_failures.pop(session_id, None)
-                    commit_failed = True
                     break  # 失败即停止该 session 剩余子批，下轮从游标续跑
                 _commit_failures.pop(session_id, None)
                 total += len(records)
-            if not commit_failed and rows[-1]["id"] != raw_rows[-1]["id"]:
-                # 报告轮在尾部：游标推进到最后一条已读消息，避免每轮重读
-                await asyncio.to_thread(
-                    db.commit_memory_extraction,
-                    session_id, raw_rows[-1]["id"], [])
         except Exception as e:
             extract_logger.warning(
                 "memory extract failed for session %s: %s", session_id, e)
