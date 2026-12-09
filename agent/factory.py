@@ -9,11 +9,14 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import subprocess
 import time
 import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING
+
+import yaml
 
 from .agent import DefaultAgent
 from .executor import ReActExecutor
@@ -86,6 +89,58 @@ def default_assistant_definition() -> AgentDefinition:
     return AgentDefinition(
         id=DEFAULT_ASSISTANT_ID, name="默认助手", system_prompt="",
         tools=None, knowledge_id=None, memory_type="long",
+    )
+
+
+# spec frontmatter 的 times 时刻格式（HH:MM，24 小时制）
+_SPEC_TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+
+
+def parse_task_spec_file(path: Path, models: dict) -> "AgentTaskSpec | None":
+    """解析 spec 文件（YAML frontmatter + 多行指令正文）为 ``AgentTaskSpec``。
+
+    文件缺失或 ``enabled: false`` 返回 None（操作员据此安全停用）；
+    frontmatter 非法、times 非 HH:MM 或 model 不在档位表 → ValueError。
+    """
+    path = Path(path)
+    if not path.exists():
+        logger.info("任务 spec 文件缺失，跳过装配: %s", path)
+        return None
+    text = path.read_text(encoding="utf-8")
+    parts = text.split("---", 2)
+    if len(parts) < 3:
+        raise ValueError(f"任务 spec 缺少 YAML frontmatter: {path}")
+    meta = yaml.safe_load(parts[1]) or {}
+    if not isinstance(meta, dict):
+        raise ValueError(f"任务 spec frontmatter 必须是映射: {path}")
+    if not meta.get("enabled", True):
+        return None
+
+    times = meta.get("times", [])
+    if not isinstance(times, list):
+        times = [times]
+    times = [str(t).strip() for t in times if str(t).strip()]
+    if not times:
+        raise ValueError(f"任务 spec times 为空: {path}")
+    for t in times:
+        if not _SPEC_TIME_RE.match(t):
+            raise ValueError(
+                f"任务 spec times 含非法时刻 {t!r}（须为 HH:MM，如 \"09:00\"）")
+
+    model = str(meta.get("model", "quick"))
+    if model not in models:
+        raise ValueError(
+            f"任务 spec model={model!r} 不是 agent.models 已有档位"
+            f"（可选: {', '.join(models)}）")
+
+    from .data import AgentTaskSpec
+
+    return AgentTaskSpec(
+        name=str(meta.get("name") or path.stem),
+        times=times,
+        instruction=parts[2].strip(),
+        weekdays_only=bool(meta.get("weekdays_only", True)),
+        model=model,
     )
 
 
