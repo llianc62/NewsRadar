@@ -48,11 +48,8 @@ LEVEL_MAP = {
     "analyze_sentiment": 1,
     "get_source_stats": 1,
     "get_incremental_news": 2,
+    "weixin_notify": 1,  # 主人定调：任何 agent 有推送需求可直接调用
 }
-
-# 报告 agent 专用 MCP 工具：不进共享 registry（普通助手不可见），
-# 由 build() 按名单独挂到报告 agent 的子 registry
-REPORT_ONLY_MCP_TOOLS = {"get_incremental_news"}
 
 
 def _build_summarizer(hub: ModelHub):
@@ -210,7 +207,8 @@ class AgentFactory:
         models_config: 模型配置 dict（``config["agent"]["models"]``）。
         db: ``PostgreSQL`` 实例，用于知识库查询与记忆存储。
         registry: 全局工具注册表（``Registry``）；``None`` 时自建内置工具表。
-        mcp_cfg: ``config["mcp_server"]``，``start()`` 时按它注册 MCP 工具。
+        mcp_cfg: ``config["mcp_server"]``，``start()`` 时按它注册新闻 MCP 工具。
+        mcp_weixin_cfg: ``config["mcp_weixin"]``，``start()`` 时注册微信推送工具。
         top_k: 知识库检索返回片段数，默认 5。
         window_size: 记忆加载窗口(最近 N 条)，默认 20。
     """
@@ -222,6 +220,7 @@ class AgentFactory:
         registry: Registry | None = None,
         *,
         mcp_cfg: dict | None = None,
+        mcp_weixin_cfg: dict | None = None,
         base_prompt: str = "",
         top_k: int = 5,
         window_size: int = 20,
@@ -235,7 +234,9 @@ class AgentFactory:
         self._db = db
         self._registry = registry if registry is not None else setup_builtin_tools()
         self._mcp_cfg = mcp_cfg
-        self._mcp_client: MCPClient | None = None  # start() 建立并保留,close() 释放
+        self._mcp_weixin_cfg = mcp_weixin_cfg
+        # start() 建立并保留的共享连接,close() 逐个释放
+        self._mcp_clients: list[MCPClient] = []
         self._base_prompt = base_prompt
         self._top_k = top_k
         self._window_size = window_size
@@ -248,8 +249,6 @@ class AgentFactory:
         self._main_task_specs: list = []  # start() 解析并缓存，rebuild 不重读文件
         self._task_runners: list = []
         self._runner_tasks: list[asyncio.Task] = []
-        # 微信通道后置注入（channel 构建需 factory，push 工具闭包读取）
-        self._weixin_channel = None
         # 记忆/知识库共用的 embedding 客户端（无 key 时为 None → 词面兜底）
         self._embedding_client = self._build_embedding_client()
         # web 层经 app.state.agent_factory.memory_extractor 消费
@@ -260,15 +259,6 @@ class AgentFactory:
         self.default_agent: DefaultAgent | None = None
         self.default_session_id: int = 0
         self.default_lock: asyncio.Lock = asyncio.Lock()
-
-    def set_weixin_channel(self, channel) -> None:
-        """注入微信通道（main 在 channel 创建后调用；报告 agent 推送用）。"""
-        self._weixin_channel = channel
-
-    @property
-    def weixin_channel(self):
-        """当前注入的微信通道（未注入为 None）。"""
-        return self._weixin_channel
 
     def _build_embedding_client(self):
         """按 ``KNOWLEDGE_EMBEDDING_*`` 构造 embedding 客户端；未配置返回 None。"""
@@ -298,25 +288,27 @@ class AgentFactory:
         await asyncio.to_thread(self._seed_default_assistant)
         spec = parse_task_spec_file(_MAIN_TASK_SPEC_PATH, self._models_config)
         self._main_task_specs = [spec] if spec is not None else []
-        if self._mcp_cfg and self._mcp_cfg.get("enabled"):
-            client = await _register_mcp_tools(self._registry, self._mcp_cfg)
+        for cfg, label in ((self._mcp_cfg, "MCP"),
+                           (self._mcp_weixin_cfg, "微信 MCP")):
+            if not cfg or not cfg.get("enabled"):
+                continue
+            client = await _register_mcp_tools(self._registry, cfg)
             if client is None:
-                raise RuntimeError("MCP 工具注册失败: 3 次尝试仍失败")
-            self._mcp_client = client
+                raise RuntimeError(f"{label} 工具注册失败: 3 次尝试仍失败")
+            self._mcp_clients.append(client)
 
     async def close(self) -> None:
         """关闭共享 MCP 连接(幂等;失败只记录,不抛)。
 
         释放客户端会让其长期 owner 任务正常退出,否则 shutdown 的
-        gather 会等到超时。子进程由 daemon 的 ``_stop_mcp_server`` 负责。
+        gather 会等到超时。子进程由 daemon 的 supervisor 负责。
         """
-        client, self._mcp_client = self._mcp_client, None
-        if client is None:
-            return
-        try:
-            await client.close()
-        except Exception:
-            logger.exception("AgentFactory 关闭共享 MCP 连接失败")
+        clients, self._mcp_clients = self._mcp_clients, []
+        for client in clients:
+            try:
+                await client.close()
+            except Exception:
+                logger.exception("AgentFactory 关闭共享 MCP 连接失败")
 
     @property
     def registry(self) -> Registry:
@@ -454,36 +446,16 @@ class AgentFactory:
         """从全局注册表按名解析工具，创建子注册表。
 
         ``None`` 表示使用全部工具，直接返回全局 registry 同一对象
-        （executor 只读，不拷贝）。未知工具名静默跳过（不阻断构建），
-        例外：push_weixin_text 现场构造（channel 后置注入，不进共享表）、
-        报告专用 MCP 工具经共享连接单独挂载（普通助手不可见）。
+        （executor 只读，不拷贝）。未知工具名静默跳过（不阻断构建）。
         """
         if tool_names is None:
             return self._registry
-        from .tools.tools import make_push_tool
-
         reg = Registry()
         for name in tool_names:
             tool = self._registry.get_tool(name)
-            if tool is None and name == "push_weixin_text":
-                tool = make_push_tool(lambda: self._weixin_channel)
-            if tool is None:
-                tool = self._mcp_tool(name)
             if tool is not None:
                 reg.add_tool(tool)
         return reg
-
-    def _mcp_tool(self, name: str):
-        """共享 MCP 连接上的单个工具（REPORT_ONLY_MCP_TOOLS 用）。"""
-        if self._mcp_client is None:
-            return None
-        for t in self._mcp_client.get_tools():
-            if t["name"] == name:
-                from .mcp import MCPTool
-
-                return MCPTool(self._mcp_client, t,
-                               level=LEVEL_MAP.get(name, 1))
-        return None
 
     def _resolve_knowledge(
         self, knowledge_id: str | None
@@ -527,17 +499,19 @@ def load_base_prompt() -> str:
     return text
 
 
-async def start_mcp_server(mcp_cfg: dict) -> subprocess.Popen:
-    """启动 MCP Server 作为 SSE 服务，返回子进程句柄。
+async def start_mcp_server(module: str, mcp_cfg: dict) -> subprocess.Popen:
+    """启动指定 MCP Server 子进程（SSE），返回子进程句柄。
 
     Args:
-        mcp_cfg: ``config["mcp_server"]``，含 host/port/transport
+        module: 模块入口，如 ``agent.mcp.news_server``。
+        mcp_cfg: 该 server 的配置段，含 host/port/transport。
     """
     # stdout/stderr 无人 drain:用 PIPE 会被子进程写满 64KB 后阻塞,proc.wait()
     # 永不返回。就绪由 TCP 探针判定,管道不承载信号,直接丢弃。
     proc = await asyncio.create_subprocess_exec(
-        "python", "-m", "agent.mcp.news_server",
+        "python", "-m", module,
         "--transport", mcp_cfg["transport"],
+        "--host", mcp_cfg["host"],
         "--port", str(mcp_cfg["port"]),
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -612,8 +586,7 @@ async def _register_mcp_tools(registry: Registry, mcp_cfg: dict) -> MCPClient | 
         client: MCPClient | None = None
         try:
             client = await _create_agent_connector(mcp_cfg)
-            registry.add_mcp(client, level_map=LEVEL_MAP,
-                            exclude=REPORT_ONLY_MCP_TOOLS)
+            registry.add_mcp(client, level_map=LEVEL_MAP)
             tool_names = [t["name"] for t in client.get_tools()]
             logger.info(
                 "Registered %d MCP tools (attempt %d): %s",

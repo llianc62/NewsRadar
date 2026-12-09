@@ -192,12 +192,12 @@ def test_weixin_notify_old_path_removed():
     assert "WeixinNewsNotifier" not in src
 
 
-def test_run_sets_weixin_channel_and_starts_runners():
-    """run() 在 channel 创建后注入，notifier 启用时装配 task runner。"""
+def test_run_starts_task_runners_without_channel_injection():
+    """run() 拉起 spec 任务循环；推送走 MCP，不再注入 channel 引用。"""
     from main import NewsRadarDaemon
     src = inspect.getsource(NewsRadarDaemon.run)
-    assert "set_weixin_channel" in src, "channel 创建后必须注入 factory"
-    assert "start_task_runners" in src, "报告 agent 定时循环必须拉起"
+    assert "start_task_runners" in src, "spec 定时任务循环必须拉起"
+    assert "set_weixin_channel" not in src, "推送已迁 MCP，不再注入 channel"
 
 
 def test_shutdown_stops_task_runners():

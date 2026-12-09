@@ -96,7 +96,7 @@ mcp = FastMCP(
         "话题、查看新闻详情、分析情感倾向、获取来源统计，或走新闻提炼"
         "层做当日市场汇总（提炼层为空时返回 available=false）。"
     ),
-    host="0.0.0.0",
+    host="127.0.0.1",
     port=8001,
     sse_path="/sse",
     message_path="/messages/",
@@ -404,6 +404,8 @@ def main() -> None:
         default="stdio",
         help="传输模式 (default: stdio)",
     )
+    parser.add_argument("--host", default="127.0.0.1",
+                        help="SSE 模式监听地址 (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8001, help="SSE 模式监听端口 (default: 8001)")
     parser.add_argument(
         "--config",
@@ -417,8 +419,10 @@ def main() -> None:
 
     if args.transport == "sse":
         # 用 CLI 参数覆盖 FastMCP 构造时的默认值
+        mcp.settings.host = args.host
         mcp.settings.port = args.port
-        print(f"[MCP Server] Starting SSE on http://0.0.0.0:{args.port}/sse")
+        print(f"[MCP Server] Starting SSE on "
+              f"http://{args.host}:{args.port}/sse")
         mcp.run(transport="sse")
     else:
         # stdio 模式：标准输入输出
