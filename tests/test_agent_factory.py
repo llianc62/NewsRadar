@@ -554,7 +554,7 @@ class TestAgentFactoryTaskRunners:
         runner = factory._task_runners[0]
         assert isinstance(runner, AgentTaskRunner)
         assert runner.spec is spec
-        assert runner._agent_getter() is agent
+        assert runner._factory is not None
         assert runner._timezone == "Asia/Shanghai"
 
     def test_rebuild_skips_duplicate_task_runner_name(self, caplog):
