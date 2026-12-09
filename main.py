@@ -30,6 +30,18 @@ from daemon import TaskScheduler
 _SHUTDOWN_TIMEOUT = 10  # seconds to wait for async tasks to finish
 
 
+def _mcp_server_cfgs(config: dict) -> list[dict]:
+    """按两段 enabled 过滤出 supervisor 的子进程配置（news 与 weixin 独立）。"""
+    cfgs = []
+    news = config.get("mcp_server", {})
+    if news.get("enabled"):
+        cfgs.append({**news, "module": "agent.mcp.news_server"})
+    weixin = config.get("mcp_weixin", {})
+    if weixin.get("enabled"):
+        cfgs.append({**weixin, "module": "agent.mcp.weixin_server"})
+    return cfgs
+
+
 class NewsRadarDaemon:
     """Orchestrates the local NewsRadar service."""
 
@@ -42,7 +54,7 @@ class NewsRadarDaemon:
         self._uvicorn_server = None
         self._agent_factory = None
         self._weixin_task = None
-        self._supervisor = MCPSupervisor(self.config.get("mcp_server", {}))
+        self._supervisor = MCPSupervisor(_mcp_server_cfgs(self.config))
 
     # ── Database init (fast, synchronous) ────────────────────────
 
@@ -97,6 +109,7 @@ class NewsRadarDaemon:
                 agent_cfg["models"],
                 self.db,
                 mcp_cfg=mcp_cfg,
+                mcp_weixin_cfg=self.config.get("mcp_weixin", {}),
                 base_prompt=base_prompt,
                 window_size=agent_cfg["window_size"],
                 max_context_tokens=agent_cfg["max_context_tokens"],
@@ -156,9 +169,8 @@ class NewsRadarDaemon:
             )
             self._weixin_task = asyncio.create_task(channel.run(), name="weixin")
 
-        # 微信定时推送：agent 内部定时任务（channel 后置注入，push 工具
-        # 闭包读取；未启用 weixin 时 channel=None，推送工具返回错误文本）
-        agent_factory.set_weixin_channel(channel)
+        # 微信定时推送：agent 内部定时任务（spec 装配在 factory.start，
+        # weixin_notify 走独立 MCP 子进程，不依赖 channel 引用）
         self._setup_report_agent()
         await agent_factory.start_task_runners()
 

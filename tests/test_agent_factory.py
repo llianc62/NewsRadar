@@ -134,7 +134,7 @@ class TestAgentFactoryStart:
         assert len(calls) == 1
         assert calls[0][0] is factory.registry, "必须注册进工厂自己的 registry"
         assert calls[0][1] is mcp_cfg
-        assert factory._mcp_client is fake_client, "工厂必须保留共享连接以便 close()"
+        assert factory._mcp_clients == [fake_client], "工厂必须保留共享连接以便 close()"
 
         await AgentFactory(
             _models_cfg(), MagicMock(), Registry(), mcp_cfg={"enabled": False},
@@ -173,10 +173,10 @@ class TestAgentFactoryStart:
                 self.closed = True
 
         client = _FakeClient()
-        factory._mcp_client = client
+        factory._mcp_clients = [client]
         await factory.close()
         assert client.closed is True
-        assert factory._mcp_client is None
+        assert factory._mcp_clients == []
 
         await factory.close()  # 无客户端 -> no-op
 
@@ -184,9 +184,9 @@ class TestAgentFactoryStart:
             async def close(self):
                 raise RuntimeError("boom")
 
-        factory._mcp_client = _BoomClient()
+        factory._mcp_clients = [_BoomClient()]
         await factory.close()  # 不得抛
-        assert factory._mcp_client is None
+        assert factory._mcp_clients == []
 
 
 @pytest.mark.asyncio
@@ -669,31 +669,9 @@ class TestReportAssistantDefinition:
         d = report_assistant_definition(self._cfg())
         assert factory._full_prompt(d) == d.system_prompt
 
-    def test_build_resolves_report_tools_without_polluting_shared(self):
-        """get_incremental_news/push 只挂报告 agent 子 registry，共享表不见。"""
-        from agent.factory import report_assistant_definition
-        from agent.mcp import MCPClient
-
-        client = MCPClient()
-        client._connected = True
-        client._tools = [{
-            "name": "get_incremental_news", "description": "窗口增量",
-            "inputSchema": {"type": "object"},
-        }]
-        db = MagicMock()
-        db.get_agent_knowledge.return_value = None
-        factory = AgentFactory(_models_cfg(), db, make_registry([]))
-        factory._mcp_client = client
-
-        agent = factory.build(report_assistant_definition(self._cfg()))
-
-        names = agent.tools.list_tools()
-        assert set(names) == {"get_incremental_news", "push_weixin_text"}
-        assert "get_incremental_news" not in factory.registry.list_tools()
-        assert "push_weixin_text" not in factory.registry.list_tools()
-
     @pytest.mark.asyncio
-    async def test_add_mcp_excludes_report_only_tools(self):
+    async def test_register_mcp_tools_includes_all_tools(self):
+        """共享 registry 含 get_incremental_news / weixin_notify（排除已删）。"""
         from agent.factory import _register_mcp_tools
         from agent.mcp import MCPClient
 
@@ -703,6 +681,7 @@ class TestReportAssistantDefinition:
             {"name": "search_news", "description": "", "inputSchema": {}},
             {"name": "get_incremental_news", "description": "",
              "inputSchema": {}},
+            {"name": "weixin_notify", "description": "", "inputSchema": {}},
         ]
 
         async def fake_connector(mcp_cfg):
@@ -715,16 +694,15 @@ class TestReportAssistantDefinition:
             got = await _register_mcp_tools(reg, {"enabled": True})
 
         assert got is client
-        assert "search_news" in reg.list_tools()
-        assert "get_incremental_news" not in reg.list_tools(), \
-            "报告专用 MCP 工具不得进共享 registry（普通助手不可见）"
+        assert {"search_news", "get_incremental_news",
+                "weixin_notify"} <= set(reg.list_tools())
 
-    def test_set_weixin_channel_stores_reference(self):
-        factory = AgentFactory(_models_cfg(), MagicMock(), make_registry([]))
-        assert factory.weixin_channel is None
-        channel = object()
-        factory.set_weixin_channel(channel)
-        assert factory.weixin_channel is channel
+
+def test_weixin_notify_level_is_one():
+    from agent.factory import LEVEL_MAP
+
+    assert LEVEL_MAP["weixin_notify"] == 1
+    assert LEVEL_MAP["get_incremental_news"] == 2
 
 
 def test_default_assistant_definition():
@@ -771,6 +749,7 @@ async def test_start_mcp_server_kills_child_when_server_not_ready(monkeypatch):
     captured = {}
 
     async def fake_exec(*args, **kwargs):
+        captured["args"] = args
         captured.update(kwargs)
         return child
 
@@ -782,7 +761,8 @@ async def test_start_mcp_server_kills_child_when_server_not_ready(monkeypatch):
 
     with pytest.raises(RuntimeError, match="port not ready"):
         await factory_mod.start_mcp_server(
-            {"transport": "sse", "port": 8001, "host": "localhost"}
+            "agent.mcp.news_server",
+            {"transport": "sse", "port": 8001, "host": "localhost"},
         )
 
     assert child.terminated is True
@@ -819,10 +799,117 @@ async def test_start_mcp_server_keeps_original_error_when_cleanup_fails(monkeypa
 
     with pytest.raises(RuntimeError, match="port not ready"):
         await factory_mod.start_mcp_server(
-            {"transport": "sse", "port": 8001, "host": "localhost"}
+            "agent.mcp.news_server",
+            {"transport": "sse", "port": 8001, "host": "localhost"},
         )
 
     assert child.killed is True
+
+
+@pytest.mark.asyncio
+async def test_start_mcp_server_passes_host_and_module(monkeypatch):
+    """命令行必须带模块名、--host 与实际端口。"""
+    import agent.factory as factory_mod
+
+    child = _FakeMCPChild()
+    captured = {}
+
+    async def fake_exec(*args, **kwargs):
+        captured["args"] = args
+        return child
+
+    async def fake_wait_for_server(port, timeout=10.0):
+        return None
+
+    monkeypatch.setattr(factory_mod.asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setattr(factory_mod, "_wait_for_server", fake_wait_for_server)
+
+    await factory_mod.start_mcp_server(
+        "agent.mcp.weixin_server",
+        {"transport": "sse", "host": "127.0.0.1", "port": 8002})
+
+    assert captured["args"] == (
+        "python", "-m", "agent.mcp.weixin_server",
+        "--transport", "sse", "--host", "127.0.0.1", "--port", "8002")
+
+
+class TestStartRegistersBothServers:
+    """start() 按两段 enabled 独立注册；任一失败显式 RuntimeError。"""
+
+    @pytest.mark.asyncio
+    async def test_dual_server_registration(self, monkeypatch):
+        import agent.factory as factory_mod
+        from agent.mcp import MCPClient
+
+        calls = []
+
+        async def fake_register(registry, cfg):
+            calls.append(cfg)
+            client = MCPClient()
+            client._connected = True
+            return client
+
+        monkeypatch.setattr(factory_mod, "_register_mcp_tools", fake_register)
+        db = MagicMock()
+        db.get_agent_definition.return_value = default_assistant_definition()
+        factory = AgentFactory(
+            _models_cfg(), db, Registry(),
+            mcp_cfg={"enabled": True, "host": "127.0.0.1", "port": 8001,
+                     "transport": "sse"},
+            mcp_weixin_cfg={"enabled": True, "host": "127.0.0.1",
+                            "port": 8002, "transport": "sse"},
+        )
+
+        await factory.start()
+
+        assert [c["port"] for c in calls] == [8001, 8002]
+        assert len(factory._mcp_clients) == 2
+
+    @pytest.mark.asyncio
+    async def test_weixin_disabled_skips_its_registration(self, monkeypatch):
+        import agent.factory as factory_mod
+        from agent.mcp import MCPClient
+
+        calls = []
+
+        async def fake_register(registry, cfg):
+            calls.append(cfg)
+            client = MCPClient()
+            client._connected = True
+            return client
+
+        monkeypatch.setattr(factory_mod, "_register_mcp_tools", fake_register)
+        db = MagicMock()
+        db.get_agent_definition.return_value = default_assistant_definition()
+        factory = AgentFactory(
+            _models_cfg(), db, Registry(),
+            mcp_cfg={"enabled": True, "host": "127.0.0.1", "port": 8001,
+                     "transport": "sse"},
+            mcp_weixin_cfg={"enabled": False},
+        )
+
+        await factory.start()
+
+        assert [c["port"] for c in calls] == [8001]
+
+    @pytest.mark.asyncio
+    async def test_register_failure_raises_not_degrades(self, monkeypatch):
+        import agent.factory as factory_mod
+
+        async def fake_register(registry, cfg):
+            return None
+
+        monkeypatch.setattr(factory_mod, "_register_mcp_tools", fake_register)
+        db = MagicMock()
+        db.get_agent_definition.return_value = default_assistant_definition()
+        factory = AgentFactory(
+            _models_cfg(), db, Registry(),
+            mcp_cfg={"enabled": True, "host": "127.0.0.1", "port": 8001,
+                     "transport": "sse"},
+        )
+
+        with pytest.raises(RuntimeError, match="3 次尝试仍失败"):
+            await factory.start()
 
 
 class TestBackwardCompatibility:
