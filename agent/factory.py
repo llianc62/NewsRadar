@@ -13,6 +13,7 @@ import re
 import subprocess
 import time
 import uuid
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -94,6 +95,9 @@ def default_assistant_definition() -> AgentDefinition:
 
 # spec frontmatter 的 times 时刻格式（HH:MM，24 小时制）
 _SPEC_TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+
+# default agent 的自动化任务 spec（start 时解析并缓存，改文件重启生效）
+_MAIN_TASK_SPEC_PATH = Path(__file__).parent / "weixin_report.md"
 
 
 def parse_task_spec_file(path: Path, models: dict) -> "AgentTaskSpec | None":
@@ -241,6 +245,7 @@ class AgentFactory:
         self._min_window = min_window
         # agent 内部定时任务（build 时按 defn.tasks 装配，start_task_runners 拉起）
         self._timezone = timezone
+        self._main_task_specs: list = []  # start() 解析并缓存，rebuild 不重读文件
         self._task_runners: list = []
         self._runner_tasks: list[asyncio.Task] = []
         # 微信通道后置注入（channel 构建需 factory，push 工具闭包读取）
@@ -291,6 +296,8 @@ class AgentFactory:
                 无 MCP 工具的 daemon(角色 agent 会因此退化成 DSML 纯文本)。
         """
         await asyncio.to_thread(self._seed_default_assistant)
+        spec = parse_task_spec_file(_MAIN_TASK_SPEC_PATH, self._models_config)
+        self._main_task_specs = [spec] if spec is not None else []
         if self._mcp_cfg and self._mcp_cfg.get("enabled"):
             client = await _register_mcp_tools(self._registry, self._mcp_cfg)
             if client is None:
@@ -330,6 +337,9 @@ class AgentFactory:
         Returns:
             已装配的 :class:`DefaultAgent` 实例。
         """
+        if defn.id == DEFAULT_ASSISTANT_ID and self._main_task_specs:
+            # 缓存启动时解析的 spec：rebuild 不重读文件，运行期改坏不影响归档
+            defn = replace(defn, tasks=self._main_task_specs)
         tools = self._resolve_tools(defn.tools)
         knowledge, _kb_namespace = self._resolve_knowledge(defn.knowledge_id)
         brain = ModelHub(self._models_config)
@@ -363,8 +373,7 @@ class AgentFactory:
                                    spec.name)
                     continue
                 self._task_runners.append(
-                    AgentTaskRunner(spec, lambda: agent, self._db,
-                                    self._timezone))
+                    AgentTaskRunner(spec, self, self._db, self._timezone))
                 registered.add(spec.name)
         return agent
 
@@ -372,6 +381,9 @@ class AgentFactory:
         """拉起所有已装配的定时任务循环（幂等：仅在未启动时创建任务）。"""
         if self._runner_tasks:
             return
+        for runner in self._task_runners:
+            print(f"[TaskRunner/{runner.spec.name}] daily at "
+                  f"{', '.join(runner.spec.times)}")
         self._runner_tasks = [
             asyncio.create_task(runner.start(),
                                  name=f"task_{runner.spec.name}")
