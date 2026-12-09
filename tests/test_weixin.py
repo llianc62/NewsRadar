@@ -565,3 +565,56 @@ async def test_main_turn_sends_outside_lock(tmp_path: Path):
     await channel._handle_message(_msg("你好"))
     assert channel.client.sent, "应有回复发送"
     assert not any(lock_states), "send_text 不得在跨端锁内执行"
+
+
+# ── push_text_to_owner（Task 6） ────────────────────────────────
+
+
+def test_push_text_to_owner_disabled_raises():
+    from agent.weixin import IlinkError, push_text_to_owner
+
+    with pytest.raises(IlinkError, match="停用"):
+        asyncio.run(push_text_to_owner({"enabled": False}, "hi"))
+
+
+def test_push_text_to_owner_no_account_raises(tmp_path: Path):
+    from agent.weixin import IlinkError, push_text_to_owner
+
+    with pytest.raises(IlinkError, match="未就绪"):
+        asyncio.run(push_text_to_owner(
+            {"enabled": True, "account_file": str(tmp_path / "none.json")},
+            "hi"))
+
+
+def test_push_text_to_owner_strips_markdown_and_chunks(
+        monkeypatch, tmp_path: Path):
+    import agent.weixin as weixin_mod
+    from agent.weixin import push_text_to_owner
+
+    account_file = tmp_path / "account.json"
+    save_account(account_file, {
+        "token": "secret", "account_id": "bot-1",
+        "owner_user_id": OWNER, "agent_sessions": {},
+    })
+    sent = []
+
+    class RecordingClient:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+        async def send_text(self, **kwargs):
+            sent.append(kwargs)
+
+        async def close(self):
+            pass
+
+    monkeypatch.setattr(weixin_mod, "IlinkClient", RecordingClient)
+
+    cfg = {"enabled": True, "account_file": str(account_file),
+           "max_message_chars": 200}
+    n = asyncio.run(push_text_to_owner(cfg, "**加粗**" + "长" * 500))
+
+    assert n == len(sent) > 1
+    assert all("**" not in c["text"] for c in sent)
+    assert all(len(c["text"]) <= 200 for c in sent)
+    assert all(c["recipient"] == OWNER for c in sent)
