@@ -30,6 +30,18 @@ from daemon import TaskScheduler
 _SHUTDOWN_TIMEOUT = 10  # seconds to wait for async tasks to finish
 
 
+def _mcp_server_cfgs(config: dict) -> list[dict]:
+    """按两段 enabled 过滤出 supervisor 的子进程配置（news 与 weixin 独立）。"""
+    cfgs = []
+    news = config.get("mcp_server", {})
+    if news.get("enabled"):
+        cfgs.append({**news, "module": "agent.mcp.news_server"})
+    weixin = config.get("mcp_weixin", {})
+    if weixin.get("enabled"):
+        cfgs.append({**weixin, "module": "agent.mcp.weixin_server"})
+    return cfgs
+
+
 class NewsRadarDaemon:
     """Orchestrates the local NewsRadar service."""
 
@@ -42,7 +54,7 @@ class NewsRadarDaemon:
         self._uvicorn_server = None
         self._agent_factory = None
         self._weixin_task = None
-        self._supervisor = MCPSupervisor(self.config.get("mcp_server", {}))
+        self._supervisor = MCPSupervisor(_mcp_server_cfgs(self.config))
 
     # ── Database init (fast, synchronous) ────────────────────────
 
@@ -67,22 +79,6 @@ class NewsRadarDaemon:
                           stop_event=self._scheduler.stop_event)
         return await self._scheduler.run_blocking(crawler, crawler.sync_cycle)
 
-    def _setup_report_agent(self) -> None:
-        """weixin.notifier 启用时构建报告 agent（装配定时任务 runner）。
-
-        定时推送是 agent 内部自动化：报告 agent 专属会话 + 白名单工具
-        （get_incremental_news / push_weixin_text），不再经 scheduler 拼
-        巨型 prompt 调主会话。channel 由 run() 先行注入 factory。
-        """
-        notifier = self.config.get("weixin", {}).get("notifier", {})
-        if not (notifier.get("enabled") and notifier.get("times")):
-            return
-        from agent.factory import report_assistant_definition
-
-        self._agent_factory.build(report_assistant_definition(self.config))
-        print(f"[Startup] Report agent scheduled at "
-              f"{', '.join(notifier['times'])}")
-
     # ── Agent factory ────────────────────────────────────────────
 
     async def _build_agent_factory(self, mcp_cfg: dict, base_prompt: str) -> AgentFactory:
@@ -97,6 +93,7 @@ class NewsRadarDaemon:
                 agent_cfg["models"],
                 self.db,
                 mcp_cfg=mcp_cfg,
+                mcp_weixin_cfg=self.config.get("mcp_weixin", {}),
                 base_prompt=base_prompt,
                 window_size=agent_cfg["window_size"],
                 max_context_tokens=agent_cfg["max_context_tokens"],
@@ -156,10 +153,8 @@ class NewsRadarDaemon:
             )
             self._weixin_task = asyncio.create_task(channel.run(), name="weixin")
 
-        # 微信定时推送：agent 内部定时任务（channel 后置注入，push 工具
-        # 闭包读取；未启用 weixin 时 channel=None，推送工具返回错误文本）
-        agent_factory.set_weixin_channel(channel)
-        self._setup_report_agent()
+        # 微信定时推送：agent 内部定时任务（spec 装配在 factory.start，
+        # weixin_notify 走独立 MCP 子进程，不依赖 channel 引用）
         await agent_factory.start_task_runners()
 
         # 4. 创建 Web 应用（注册 Agent 路由）
@@ -183,8 +178,8 @@ class NewsRadarDaemon:
         self._scheduler.register("Sync", self._sync_job, sync_interval)
         await self._scheduler.start()
 
-        # 6. MCP 子进程看门狗(崩溃自动重启;未启用时不注册)
-        if mcp_cfg.get("enabled"):
+        # 6. MCP 子进程看门狗(崩溃自动重启;两段都关时不注册)
+        if _mcp_server_cfgs(self.config):
             asyncio.create_task(self._supervisor.watch(), name="mcp_watch")
 
         # 7. 启动即触发抓取和同步任务

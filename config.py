@@ -17,7 +17,6 @@ would shadow this module under the same ``config`` name.
 from __future__ import annotations
 
 import os
-import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -304,7 +303,7 @@ def _load_mcp_server_config(raw: Dict) -> Dict:
         mcp_server:
           enabled: true                  # 启动时拉起 MCP Server 子进程
           transport: sse                 # sse（推荐）| stdio（仅调试）
-          host: "0.0.0.0"
+          host: "127.0.0.1"
           port: 8001
 
     ``transport`` 和 ``port`` 通过子进程 CLI 参数传递。
@@ -313,8 +312,30 @@ def _load_mcp_server_config(raw: Dict) -> Dict:
     return {
         "enabled": mcp.get("enabled", True),
         "transport": mcp.get("transport", "sse"),
-        "host": mcp.get("host", "0.0.0.0"),
+        "host": mcp.get("host", "127.0.0.1"),
         "port": mcp.get("port", 8001),
+    }
+
+
+def _load_mcp_weixin_config(raw: Dict, weixin_enabled: bool) -> Dict:
+    """加载微信通道 MCP 服务配置段（独立子进程，与 ``mcp_server`` 互不影响）。
+
+    config.yaml::
+
+        mcp_weixin:
+          enabled: true                  # 缺省跟 weixin.enabled
+          host: "127.0.0.1"
+          port: 8002
+
+    ``enabled: false`` 时子进程不拉、``weixin_notify`` 不注册。
+    """
+    mcp = raw.get("mcp_weixin", {}) or {}
+    enabled = mcp.get("enabled")
+    return {
+        "enabled": weixin_enabled if enabled is None else bool(enabled),
+        "transport": mcp.get("transport", "sse"),
+        "host": mcp.get("host", "127.0.0.1"),
+        "port": mcp.get("port", 8002),
     }
 
 
@@ -343,46 +364,7 @@ def _load_weixin_config(raw: Dict) -> Dict:
         "model": _get_env_str("WEIXIN_MODEL") or weixin.get("model", "quick"),
         "max_message_chars": _get_env_int("WEIXIN_MAX_MESSAGE_CHARS")
         or weixin.get("max_message_chars", 3000),
-        "notifier": _load_weixin_notifier_config(weixin),
     }
-
-
-def _load_weixin_notifier_config(weixin: Dict) -> Dict:
-    """归一化 weixin.notifier 定时推送子段（暂无 env 覆盖）。
-
-    只做类型归一；times 格式与 model 档位校验在 load_config 主体
-    （需 agent.models，且仅在 enabled 时才拒绝无效值）。
-    """
-    notifier = weixin.get("notifier", {}) or {}
-    times = notifier.get("times", []) or []
-    if not isinstance(times, list):
-        times = [times]
-    return {
-        "enabled": bool(notifier.get("enabled", False)),
-        "times": [str(t).strip() for t in times if str(t).strip()],
-        "weekdays_only": bool(notifier.get("weekdays_only", True)),
-        "model": str(notifier.get("model", "distill") or "distill"),
-        "max_items": int(notifier.get("max_items", 30) or 30),
-    }
-
-
-_TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
-
-
-def _validate_weixin_notifier(config: Dict) -> None:
-    """enabled 时校验 times 格式与 model 档位（fail fast，拒绝坏配置上 daemon）。"""
-    notifier = config["weixin"]["notifier"]
-    if not notifier["enabled"]:
-        return
-    for t in notifier["times"]:
-        if not _TIME_RE.match(t):
-            raise ValueError(
-                f"weixin.notifier.times 含非法时刻 {t!r}（须为 HH:MM，"
-                f"如 \"09:00\"）")
-    if notifier["model"] not in config["agent"]["models"]:
-        raise ValueError(
-            f"weixin.notifier.model={notifier['model']!r} 不是 agent.models "
-            f"已有档位（可选: {', '.join(config['agent']['models'])}）")
 
 
 # =========================================================================
@@ -409,6 +391,7 @@ def load_config(path: str = "config/config.yaml") -> Dict[str, Any]:
 
     print(f"Config loaded: {config_path}")
 
+    weixin_cfg = _load_weixin_config(raw)
     config = {
         "app": _load_app_config(raw),
         "crawler": _load_crawler_config(raw),
@@ -420,10 +403,10 @@ def load_config(path: str = "config/config.yaml") -> Dict[str, Any]:
         "agent": _load_agent_config(raw),
         "knowledge": _load_knowledge_config(raw),
         "mcp_server": _load_mcp_server_config(raw),
-        "weixin": _load_weixin_config(raw),
+        "mcp_weixin": _load_mcp_weixin_config(raw, weixin_cfg["enabled"]),
+        "weixin": weixin_cfg,
     }
 
-    _validate_weixin_notifier(config)
     _print_config_sources(config)
     return config
 

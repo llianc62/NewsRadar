@@ -1,5 +1,8 @@
 # 微信定时推送 agent 内部自动化重构 — 实施文档
 
+> **历史文档**：已被 `docs/specs/2026-12-09-agent-automation-task-weixin-mcp.md` 取代（item 42 → item 45），本文件仅作历史记录。
+
+
 一句话目标：把微信定时推送从"外部拼巨型 prompt 调 chat"重构为"agent 内部定时任务 + 工具调用"，报告 prompt 不再以 user 身份落库。方案与取舍全文见 `docs/specs/2026-12-09-weixin-notify-agent-task.md`（两份文档一起读，以设计文档为准）。
 
 ## 全局约束（逐条照抄，不得偏离）

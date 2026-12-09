@@ -1,7 +1,5 @@
 """config.py 回归测试。"""
 
-import pytest
-
 from config import load_config
 
 
@@ -46,7 +44,7 @@ def test_env_file_fills_empty_but_not_set_vars(monkeypatch, tmp_path):
     assert os.environ["KEEP"] == "from_shell"
 
 
-def test_weixin_channel_defaults_to_owner_only(monkeypatch):
+def test_weixin_defaults_to_owner_only(monkeypatch):
     # 断言 yaml 默认(opt-in);本地 .env 的 WEIXIN_ENABLED=true 属环境覆盖,
     # 固定 env 让测试不依赖开发者本机的 .env
     monkeypatch.setenv("WEIXIN_ENABLED", "false")
@@ -85,11 +83,11 @@ def test_distill_skip_sources_loaded_from_production_yaml():
     assert cfg["skip_sources"] == ["中国新闻网", "观察者网", "爱范儿", "少数派", "稀土掘金"]
 
 
-# ── weixin.notifier ─────────────────────────────────────────────
+# ── mcp_weixin / host 收紧 ──────────────────────────────────────
 
-def _write_config(tmp_path, notifier_yaml: str):
-    """最小可加载 yaml：weixin.notifier 可控，agent.models 提供一个档位。"""
-    path = tmp_path / "config.yaml"
+def _write_config(tmp_path, extra_yaml: str = "", name="config.yaml"):
+    """最小可加载 yaml：weixin/mcp_weixin 可控，agent.models 提供一个档位。"""
+    path = tmp_path / name
     path.write_text(
         "agent:\n"
         "  models:\n"
@@ -97,73 +95,49 @@ def _write_config(tmp_path, notifier_yaml: str):
         "      protocol: openai\n"
         "      model: deepseek-v4-flash\n"
         "      api_key: \"k\"\n"
-        f"weixin:\n"
-        f"{notifier_yaml}",
+        f"{extra_yaml}",
         encoding="utf-8",
     )
     return path
 
 
-def test_weixin_notifier_defaults(tmp_path, monkeypatch):
+def test_mcp_weixin_defaults_follow_weixin_enabled(tmp_path, monkeypatch):
     monkeypatch.delenv("WEIXIN_ENABLED", raising=False)
-    cfg = load_config(str(_write_config(tmp_path, "  enabled: false\n")))["weixin"]
-    assert cfg["notifier"] == {
-        "enabled": False,
-        "times": [],
-        "weekdays_only": True,
-        "model": "distill",
-        "max_items": 30,
-    }
+    on = load_config(str(_write_config(
+        tmp_path, "weixin:\n  enabled: true\n", "on.yaml")))["mcp_weixin"]
+    assert on == {"enabled": True, "transport": "sse",
+                  "host": "127.0.0.1", "port": 8002}
+
+    off = load_config(str(_write_config(
+        tmp_path, "weixin:\n  enabled: false\n", "off.yaml")))["mcp_weixin"]
+    assert off["enabled"] is False
 
 
-def test_weixin_notifier_passes_through_values(tmp_path, monkeypatch):
-    monkeypatch.delenv("WEIXIN_ENABLED", raising=False)
-    cfg = load_config(str(_write_config(tmp_path, (
-        "  enabled: false\n"
-        "  notifier:\n"
-        "    enabled: true\n"
-        "    times: [\"08:30\", \"21:00\"]\n"
-        "    weekdays_only: false\n"
-        "    model: distill\n"
-        "    max_items: 15\n"
-    ))))["weixin"]
-    assert cfg["notifier"]["times"] == ["08:30", "21:00"]
-    assert cfg["notifier"]["weekdays_only"] is False
-    assert cfg["notifier"]["max_items"] == 15
-
-
-def test_weixin_notifier_rejects_bad_time_format(tmp_path, monkeypatch):
-    monkeypatch.delenv("WEIXIN_ENABLED", raising=False)
-    path = _write_config(tmp_path, (
-        "  enabled: true\n"
-        "  notifier:\n"
-        "    enabled: true\n"
-        "    times: [\"9:00\"]\n"
-    ))
-    with pytest.raises(ValueError, match="times"):
-        load_config(str(path))
-
-
-def test_weixin_notifier_rejects_unknown_model_tier(tmp_path, monkeypatch):
-    monkeypatch.delenv("WEIXIN_ENABLED", raising=False)
-    path = _write_config(tmp_path, (
-        "  enabled: true\n"
-        "  notifier:\n"
-        "    enabled: true\n"
-        "    times: [\"09:00\"]\n"
-        "    model: 不存在档\n"
-    ))
-    with pytest.raises(ValueError, match="model"):
-        load_config(str(path))
-
-
-def test_weixin_notifier_disabled_skips_model_validation(tmp_path, monkeypatch):
-    """enabled: false 允许暂存无效 model/times（不注册任务，无副作用）。"""
+def test_mcp_weixin_explicit_enabled_wins(tmp_path, monkeypatch):
     monkeypatch.delenv("WEIXIN_ENABLED", raising=False)
     cfg = load_config(str(_write_config(tmp_path, (
-        "  enabled: false\n"
-        "  notifier:\n"
-        "    enabled: false\n"
-        "    model: 不存在档\n"
-    ))))["weixin"]
-    assert cfg["notifier"]["model"] == "不存在档"
+        "weixin:\n  enabled: true\n"
+        "mcp_weixin:\n  enabled: false\n"
+    ))))["mcp_weixin"]
+    assert cfg["enabled"] is False
+
+
+def test_mcp_server_host_defaults_localhost(tmp_path, monkeypatch):
+    monkeypatch.delenv("WEIXIN_ENABLED", raising=False)
+    cfg = load_config(str(_write_config(tmp_path)))
+    assert cfg["mcp_server"]["host"] == "127.0.0.1"
+    assert cfg["mcp_weixin"]["host"] == "127.0.0.1"
+
+
+def test_weixin_notifier_section_gone(tmp_path, monkeypatch):
+    monkeypatch.delenv("WEIXIN_ENABLED", raising=False)
+    cfg = load_config(str(_write_config(
+        tmp_path, "weixin:\n  enabled: true\n  notifier:\n    times: []\n")))
+    assert "notifier" not in cfg["weixin"]
+
+
+def test_production_yaml_mcp_sections():
+    cfg = load_config("config/config.yaml")
+    assert cfg["mcp_server"]["host"] == "127.0.0.1"
+    assert cfg["mcp_weixin"]["port"] == 8002
+    assert "notifier" not in cfg["weixin"]

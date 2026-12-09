@@ -592,7 +592,7 @@ class TestGetIncrementalNews:
         finally:
             restore()
 
-    def test_renders_plain_text_header_items_footer(self):
+    def test_renders_plain_text_header_items_no_footer(self):
         db = MagicMock()
         db.is_connected = True
         db.get_news_in_window.return_value = [
@@ -612,7 +612,7 @@ class TestGetIncrementalNews:
         assert "摘要：一句话摘要" in out
         assert "关键事实：事实A；事实B" in out
         assert "标题2" in out
-        assert out.endswith("共 2 条")
+        assert not out.endswith("共 2 条"), "覆盖度已前移首行，不再有尾注"
 
     def test_db_called_with_blacklist_and_distilled(self):
         db = MagicMock()
@@ -629,7 +629,7 @@ class TestGetIncrementalNews:
             "2026-12-08 20:00", "2026-12-09 09:00", 500,
             source_id_blacklist=["people", "xinhua"], include_distilled=True)
 
-    def test_zero_items_header_and_footer(self):
+    def test_zero_items_header_only(self):
         db = MagicMock()
         db.is_connected = True
         db.get_news_in_window.return_value = []
@@ -641,10 +641,27 @@ class TestGetIncrementalNews:
             r_db()
             r_bl()
         assert out == ("【定时报告】原料 · 2026-12-08 20:00 – 2026-12-09 09:00"
-                       "\n共 0 条")
+                       " · 共 0 条")
 
-    def test_budget_truncates_by_heat_and_notes_coverage(self):
-        """超 120k 预算：按 heat 序截断，尾注注明覆盖度。"""
+    def test_incremental_header_carries_counts(self):
+        """全量：首行含总条数，且不再有尾注。"""
+        db = MagicMock()
+        db.is_connected = True
+        db.get_news_in_window.return_value = [self._item(1), self._item(2)]
+        r_db, r_bl = _set_db(db), _set_blacklist([])
+        try:
+            out = srv.get_incremental_news("2026-12-08 20:00",
+                                           "2026-12-09 09:00")
+        finally:
+            r_db()
+            r_bl()
+        lines = out.splitlines()
+        assert lines[0] == ("【定时报告】原料 · 2026-12-08 20:00 – "
+                            "2026-12-09 09:00 · 共 2 条")
+        assert not lines[-1].startswith("共 ")
+
+    def test_incremental_header_carries_truncation_coverage(self):
+        """超 120k 预算：首行注明覆盖度，截断后首行仍在。"""
         long_items = [
             self._item(i, summary="长" * 600, heat=100 - i) for i in range(300)
         ]
@@ -658,10 +675,11 @@ class TestGetIncrementalNews:
         finally:
             r_db()
             r_bl()
-        assert len(out) <= 120_000 + 60  # 预算 + 尾注余量
-        assert out.startswith("【定时报告】原料")
-        assert "共 300 条，已按热度取前" in out
-        assert "其余未提炼仅标题" in out
+        assert len(out) <= 120_000 + 80  # 预算 + 首行覆盖度余量
+        first = out.splitlines()[0]
+        assert first.startswith("【定时报告】原料")
+        assert "· 共 300 条（已按热度取前 " in first
+        assert "其余未提炼仅标题" not in out
         # 保留的是 heat 最高的前缀（items 本身按 heat 倒序）
         assert "标题1\n" in out or "标题1（" in out
         assert f"标题{len(long_items)}" not in out
