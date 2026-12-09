@@ -21,7 +21,7 @@
 - config 新段 `mcp_weixin: {enabled, host, port}`，`enabled` 缺省跟 `weixin.enabled`；`mcp_server.enabled` 只管 news_server，两段独立。
 - `LEVEL_MAP` 加 `"weixin_notify": 1`；`get_incremental_news` 维持 `2`。
 - 报告轮 fire：现取 `factory.default_agent`/`factory.default_session_id`；持 `factory.default_lock`；锁内 `agent.running_mode = "normal"`；指令以 `REPORT_PREFIX`（"【定时报告】"，agent/agent.py:249）前缀用 `db.save_agent_message(sid, "user", ...)` 预存。
-- MemoryExtractor 跳过 `REPORT_PREFIX` 起的整轮（user 行起、到下一条非报告 user 行止）。
+- MemoryExtractor 不过滤报告轮（item 49 撤销原"跳过整轮"方案，报告随正常对话进提炼）。
 - spec 解析在 factory 侧（有 `_models_config` 校验 model 档位）；`default_assistant_definition()` 保持**无参纯函数**；解析结果 build 时缓存，rebuild 沿用缓存不重读文件；`AgentTaskSpec.session_title` 不再设置（死字段，dataclass 保留）。
 - 推送函数读 `weixin.enabled`（false 抛错）、account file **每次现读**、调 `_plain_text` 剥 markdown；MCP 工具层捕获转 `[Error]` 文本不 raise。
 - 注释只写代码看不出的 why，一行；提交用 conventional commits（`feat:`/`fix:`/`test:`/`docs:`/`refactor:`），每个任务一个 commit。
@@ -488,42 +488,9 @@ git add main.py tests/test_main_daemon.py
 git commit -m "refactor(main): 双 MCP server 装配，报告 agent 接线退场"
 ```
 
-### Task 11: MemoryExtractor 报告轮整段过滤
+### Task 11: MemoryExtractor 报告轮过滤（已撤销）
 
-**Files:**
-- Modify: `agent/memory.py`（提炼消费循环 :730-750 区域，`get_session_messages_since` 取回 rows 之后）
-- Test: `tests/test_agent_memory.py`
-
-**Interfaces:**
-- Consumes: `REPORT_PREFIX`（agent/agent.py:249，模块级 import）。
-- Produces: 过滤后的 rows 进 `_split_batches`——报告轮（指令 user 行起、到下一条非报告 user 行止）不进提炼。
-
-- [ ] **Step 1: 写失败测试**
-
-```python
-def test_report_turns_excluded_from_extraction():
-    # rows: 普通 user 轮 + 【定时报告】前缀 user 行 + assistant 报告 + 普通新 user 轮
-    # 过滤后只剩两个普通轮；REPORT_PREFIX 行与报告 assistant 行都被剔除
-
-def test_all_report_rows_removed():
-    # 全部为报告轮 → 过滤后 rows 为空：不调 LLM，但游标仍提交推进
-    # （沿用 memory.py 零记录也提交只推游标的既有原则，避免每轮重读）
-```
-
-- [ ] **Step 2: 跑测试确认失败**（`python -m pytest tests/test_agent_memory.py -k report -v`）
-
-- [ ] **Step 3: 实现**
-
-在 rows 循环消费处新增纯函数 `_drop_report_turns(rows) -> list`：遍历，遇 `role=="user" and content.startswith(REPORT_PREFIX)` 进入跳过态直到下一条不以该前缀开头的 user 行；跳过态中所有行丢弃。接入提炼消费点；过滤后 rows 为空 → **仍提交游标**（records=[]，与零记录也推游标的既有语义一致），不调 LLM。
-
-- [ ] **Step 4: 跑测试确认通过**
-
-- [ ] **Step 5: Commit**
-
-```bash
-git add agent/memory.py tests/test_agent_memory.py
-git commit -m "feat(memory): 提炼跳过定时报告整轮，新闻报告不进长期记忆"
-```
+**item 49 撤销**：报告轮不做提炼过滤，`_drop_report_turns` 与相关用例已删除，报告随正常对话进长期记忆。本节仅存档。
 
 ### Task 12: spec 文案落盘 + 全量退场清理 + 文档同步
 
