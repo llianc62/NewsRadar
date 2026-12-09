@@ -14,6 +14,7 @@ import logging
 from datetime import datetime, time, timedelta
 
 from agent.data import AgentTaskSpec
+from agent.factory import DEFAULT_ASSISTANT_ID
 from utils import get_configured_time
 
 logger = logging.getLogger(__name__)
@@ -48,29 +49,27 @@ def _period_label(now: datetime) -> str:
     return _PERIOD_LABELS.get(now.hour) or f"{now:%H:%M} 推送"
 
 
-def ensure_task_session(db, title: str) -> int:
-    """按标题精确匹配取最新会话（多行取 id 最大），无则新建并返回 id。"""
-    row = db.get_session_by_title(title)
-    if row:
-        return row["id"]
-    return db.create_agent_session(title)
+def _render_instruction(template: str, label: str, start: str,
+                        end: str) -> str:
+    """具名替换三个占位（不用 str.format，正文可含其他花括号）。"""
+    return (template.replace("{label}", label)
+            .replace("{start}", start).replace("{end}", end))
 
 
 class AgentTaskRunner:
-    """单条 AgentTaskSpec 的定点执行器。
+    """单条 AgentTaskSpec 的定点执行器（主会话模式）。
 
     与 TaskScheduler 的关系：scheduler 是 app 粘合剂（crawl/sync），
-    本 runner 是 agent 功能——fire 出的报告轮跑在 agent 专属会话，
-    不占 ``factory.default_lock``，不 poke 记忆提炼器。错过不补跑，
-    窗口按上一定点回溯天然不丢新闻；忙时跳过本次（与 scheduler
-    锁语义一致）；LLM/agent 异常 ``logger.exception`` 后吞掉，
-    下一定点继续。
+    本 runner 是 agent 功能——fire 出的报告轮跑在 default agent 主会话，
+    持 ``factory.default_lock`` 与真人轮排队。错过不补跑，窗口按上一定点
+    回溯天然不丢新闻；忙时跳过本次（与 scheduler 锁语义一致）；
+    LLM/agent 异常 ``logger.exception`` 后吞掉，下一定点继续。
     """
 
-    def __init__(self, spec: AgentTaskSpec, agent_getter, db,
+    def __init__(self, spec: AgentTaskSpec, factory, db,
                  timezone: str | None = None):
         self.spec = spec
-        self._agent_getter = agent_getter
+        self._factory = factory
         self._db = db
         self._timezone = timezone
         self._shutdown_event = asyncio.Event()
@@ -79,8 +78,6 @@ class AgentTaskRunner:
 
     async def start(self) -> None:
         """定点循环：睡到 *spec.times* 下一个点，fire 后继续。"""
-        print(f"[TaskRunner/{self.spec.name}] daily at "
-              f"{', '.join(self.spec.times)}")
         while not self._shutdown_event.is_set():
             if self._timezone:
                 now = get_configured_time(self._timezone)
@@ -122,18 +119,31 @@ class AgentTaskRunner:
 
             start, end = notify_window(now, self.spec.times,
                                         self.spec.weekdays_only)
-            instruction = self.spec.instruction.format(
-                label=_period_label(now),
-                start=start.strftime("%Y-%m-%d %H:%M"),
-                end=end.strftime("%Y-%m-%d %H:%M"))
-            sid = await asyncio.to_thread(
-                ensure_task_session, self._db, self.spec.session_title)
-            agent = self._agent_getter()
+            instruction = _render_instruction(
+                self.spec.instruction, _period_label(now),
+                start.strftime("%Y-%m-%d %H:%M"),
+                end.strftime("%Y-%m-%d %H:%M"))
+            sid = self._factory.default_session_id
+            agent = self._factory.default_agent
+            if sid < 1 or agent is None:
+                logger.info("[%s] 主会话未激活，跳过本次触发",
+                            self.spec.name)
+                return
+            from .agent import REPORT_PREFIX
+
             parts: list[str] = []
-            async for token in agent.chat_stream(
-                    instruction, session_id=str(sid),
-                    model_name=self.spec.model):
-                parts.append(token)
+            async with self._factory.default_lock:
+                # 三端共享实例：web 每轮可能留下 strict 模式与审批回调，
+                # 不重置会让报告轮等审批超时后被拒。
+                agent.running_mode = "normal"
+                await asyncio.to_thread(
+                    self._db.save_agent_message, sid, "user",
+                    f"{REPORT_PREFIX}{instruction}",
+                    agent_id=DEFAULT_ASSISTANT_ID)
+                async for token in agent.chat_stream(
+                        instruction, session_id=str(sid),
+                        model_name=self.spec.model):
+                    parts.append(token)
             merged = "".join(parts)
             if "[Error]" in merged:
                 # 推送失败不再静默：错误文本已轮内可见，这里留日志痕迹

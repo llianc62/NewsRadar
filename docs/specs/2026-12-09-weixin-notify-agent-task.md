@@ -1,5 +1,8 @@
 # 微信定时推送 agent 内部自动化重构 — 技术设计文档
 
+> **历史文档**：已被 `docs/specs/2026-12-09-agent-automation-task-weixin-mcp.md` 取代（item 42 → item 45），本文件仅作历史记录。
+
+
 日期：2026-12-09 · item 42 · 状态：主人已批准范围（五块）
 
 ## 1. 背景与痛点

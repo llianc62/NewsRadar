@@ -192,12 +192,11 @@ def test_weixin_notify_old_path_removed():
     assert "WeixinNewsNotifier" not in src
 
 
-def test_run_sets_weixin_channel_and_starts_runners():
-    """run() 在 channel 创建后注入，notifier 启用时装配 task runner。"""
+def test_run_starts_task_runners():
+    """run() 必须拉起 spec 定时任务循环。"""
     from main import NewsRadarDaemon
     src = inspect.getsource(NewsRadarDaemon.run)
-    assert "set_weixin_channel" in src, "channel 创建后必须注入 factory"
-    assert "start_task_runners" in src, "报告 agent 定时循环必须拉起"
+    assert "start_task_runners" in src, "spec 定时任务循环必须拉起"
 
 
 def test_shutdown_stops_task_runners():
@@ -206,44 +205,36 @@ def test_shutdown_stops_task_runners():
     assert "stop_task_runners" in src, "关闭时必须停定时任务循环"
 
 
-def _report_daemon(weixin_cfg):
-    from main import NewsRadarDaemon
-
-    daemon = object.__new__(NewsRadarDaemon)
-    daemon.db = MagicMock()
-    daemon._agent_factory = MagicMock()
-    daemon.config = {
-        "app": {"timezone": "Asia/Shanghai"},
-        "notification": {"black_list": []},
-        "weixin": weixin_cfg,
-        "agent": {"models": {"distill": {"protocol": "openai",
-                                         "model": "m", "api_key": "k"}}},
+def _mcp_configs(news_enabled: bool, weixin_enabled: bool) -> dict:
+    return {
+        "mcp_server": {"enabled": news_enabled, "transport": "sse",
+                       "host": "127.0.0.1", "port": 8001},
+        "mcp_weixin": {"enabled": weixin_enabled, "transport": "sse",
+                       "host": "127.0.0.1", "port": 8002},
     }
-    return daemon
 
 
-def test_report_agent_built_when_enabled_with_times():
-    daemon = _report_daemon({"enabled": True,
-                            "notifier": {"enabled": True, "times": ["09:00"],
-                                         "weekdays_only": True,
-                                         "model": "distill"}})
-    daemon._setup_report_agent()
-    defn = daemon._agent_factory.build.call_args.args[0]
-    assert defn.name == "定时报告"
-    assert defn.tools == ["get_incremental_news", "push_weixin_text"]
-    assert defn.tasks[0].times == ["09:00"]
+def test_supervisor_gets_both_server_cfgs():
+    """两段都开 -> news + weixin 两个子进程。"""
+    from main import _mcp_server_cfgs
+
+    cfgs = _mcp_server_cfgs(_mcp_configs(True, True))
+    assert [c["module"] for c in cfgs] == [
+        "agent.mcp.news_server", "agent.mcp.weixin_server"]
+    assert [c["port"] for c in cfgs] == [8001, 8002]
 
 
-def test_report_agent_not_built_when_notifier_disabled():
-    daemon = _report_daemon({"enabled": True,
-                            "notifier": {"enabled": False,
-                                         "times": ["09:00"]}})
-    daemon._setup_report_agent()
-    daemon._agent_factory.build.assert_not_called()
+def test_weixin_disabled_skips_weixin_server_cfg():
+    """微信关 -> 只拉 news（weixin_notify 不注册）。"""
+    from main import _mcp_server_cfgs
+
+    cfgs = _mcp_server_cfgs(_mcp_configs(True, False))
+    assert [c["module"] for c in cfgs] == ["agent.mcp.news_server"]
 
 
-def test_report_agent_not_built_when_times_empty():
-    daemon = _report_daemon({"enabled": True,
-                            "notifier": {"enabled": True, "times": []}})
-    daemon._setup_report_agent()
-    daemon._agent_factory.build.assert_not_called()
+def test_news_mcp_disabled_keeps_weixin_server_cfg():
+    """MCP 层关而微信开 -> weixin server 照常跑。"""
+    from main import _mcp_server_cfgs
+
+    cfgs = _mcp_server_cfgs(_mcp_configs(False, True))
+    assert [c["module"] for c in cfgs] == ["agent.mcp.weixin_server"]

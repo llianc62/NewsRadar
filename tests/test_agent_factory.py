@@ -134,7 +134,7 @@ class TestAgentFactoryStart:
         assert len(calls) == 1
         assert calls[0][0] is factory.registry, "必须注册进工厂自己的 registry"
         assert calls[0][1] is mcp_cfg
-        assert factory._mcp_client is fake_client, "工厂必须保留共享连接以便 close()"
+        assert factory._mcp_clients == [fake_client], "工厂必须保留共享连接以便 close()"
 
         await AgentFactory(
             _models_cfg(), MagicMock(), Registry(), mcp_cfg={"enabled": False},
@@ -173,10 +173,10 @@ class TestAgentFactoryStart:
                 self.closed = True
 
         client = _FakeClient()
-        factory._mcp_client = client
+        factory._mcp_clients = [client]
         await factory.close()
         assert client.closed is True
-        assert factory._mcp_client is None
+        assert factory._mcp_clients == []
 
         await factory.close()  # 无客户端 -> no-op
 
@@ -184,9 +184,9 @@ class TestAgentFactoryStart:
             async def close(self):
                 raise RuntimeError("boom")
 
-        factory._mcp_client = _BoomClient()
+        factory._mcp_clients = [_BoomClient()]
         await factory.close()  # 不得抛
-        assert factory._mcp_client is None
+        assert factory._mcp_clients == []
 
 
 @pytest.mark.asyncio
@@ -554,7 +554,7 @@ class TestAgentFactoryTaskRunners:
         runner = factory._task_runners[0]
         assert isinstance(runner, AgentTaskRunner)
         assert runner.spec is spec
-        assert runner._agent_getter() is agent
+        assert runner._factory is not None
         assert runner._timezone == "Asia/Shanghai"
 
     def test_rebuild_skips_duplicate_task_runner_name(self, caplog):
@@ -603,7 +603,7 @@ class TestAgentFactoryTaskRunners:
     async def test_start_then_stop_task_runners(self):
         class _FakeRunner:
             def __init__(self):
-                self.spec = SimpleNamespace(name="r")
+                self.spec = SimpleNamespace(name="r", times=["09:00"])
                 self.started = False
                 self.stopped = False
 
@@ -626,105 +626,39 @@ class TestAgentFactoryTaskRunners:
         assert factory._runner_tasks == []
 
 
-class TestReportAssistantDefinition:
-    """内置报告 agent：白名单工具 + config 生成任务 spec + 独立 prompt。"""
+@pytest.mark.asyncio
+async def test_register_mcp_tools_includes_all_tools():
+    """共享 registry 含 get_incremental_news / weixin_notify（排除已删）。"""
+    from agent.factory import _register_mcp_tools
+    from agent.mcp import MCPClient
 
-    def _cfg(self, **notifier):
-        n = {"enabled": True, "times": ["09:00", "20:00"],
-             "weekdays_only": False, "model": "distill", "max_items": 30}
-        n.update(notifier)
-        return {"weixin": {"notifier": n}}
+    client = MCPClient()
+    client._connected = True
+    client._tools = [
+        {"name": "search_news", "description": "", "inputSchema": {}},
+        {"name": "get_incremental_news", "description": "",
+         "inputSchema": {}},
+        {"name": "weixin_notify", "description": "", "inputSchema": {}},
+    ]
 
-    def test_from_config_generates_spec(self):
-        from agent.factory import (REPORT_ASSISTANT_ID,
-                                   report_assistant_definition)
+    async def fake_connector(mcp_cfg):
+        return client
 
-        d = report_assistant_definition(self._cfg())
-        assert d.id == REPORT_ASSISTANT_ID
-        assert d.name == "定时报告"
-        assert d.tools == ["get_incremental_news", "push_weixin_text"]
-        spec = d.tasks[0]
-        assert spec.name == "weixin-notify"
-        assert spec.times == ["09:00", "20:00"]
-        assert spec.weekdays_only is False
-        assert spec.model == "distill"
-        assert spec.session_title == "定时报告"
-        for ph in ("{label}", "{start}", "{end}",
-                   "get_incremental_news", "push_weixin_text"):
-            assert ph in spec.instruction, f"指令模板缺: {ph}"
+    reg = Registry()
+    import agent.factory as factory_mod
+    with patch.object(factory_mod, "_create_agent_connector", fake_connector):
+        got = await _register_mcp_tools(reg, {"enabled": True})
 
-    def test_system_prompt_loaded_from_report_agent_md(self):
-        from agent.factory import report_assistant_definition
+    assert got is client
+    assert {"search_news", "get_incremental_news",
+            "weixin_notify"} <= set(reg.list_tools())
 
-        d = report_assistant_definition(self._cfg())
-        assert "定时报告" in d.system_prompt
-        assert "get_incremental_news" in d.system_prompt
 
-    def test_full_prompt_skips_base(self):
-        """设计约定：报告 agent 独立 system prompt，不拼 Agent.md 基座。"""
-        from agent.factory import report_assistant_definition
+def test_weixin_notify_level_is_one():
+    from agent.factory import LEVEL_MAP
 
-        factory = AgentFactory(_models_cfg(), MagicMock(), make_registry([]),
-                                base_prompt="# 基座提示")
-        d = report_assistant_definition(self._cfg())
-        assert factory._full_prompt(d) == d.system_prompt
-
-    def test_build_resolves_report_tools_without_polluting_shared(self):
-        """get_incremental_news/push 只挂报告 agent 子 registry，共享表不见。"""
-        from agent.factory import report_assistant_definition
-        from agent.mcp import MCPClient
-
-        client = MCPClient()
-        client._connected = True
-        client._tools = [{
-            "name": "get_incremental_news", "description": "窗口增量",
-            "inputSchema": {"type": "object"},
-        }]
-        db = MagicMock()
-        db.get_agent_knowledge.return_value = None
-        factory = AgentFactory(_models_cfg(), db, make_registry([]))
-        factory._mcp_client = client
-
-        agent = factory.build(report_assistant_definition(self._cfg()))
-
-        names = agent.tools.list_tools()
-        assert set(names) == {"get_incremental_news", "push_weixin_text"}
-        assert "get_incremental_news" not in factory.registry.list_tools()
-        assert "push_weixin_text" not in factory.registry.list_tools()
-
-    @pytest.mark.asyncio
-    async def test_add_mcp_excludes_report_only_tools(self):
-        from agent.factory import _register_mcp_tools
-        from agent.mcp import MCPClient
-
-        client = MCPClient()
-        client._connected = True
-        client._tools = [
-            {"name": "search_news", "description": "", "inputSchema": {}},
-            {"name": "get_incremental_news", "description": "",
-             "inputSchema": {}},
-        ]
-
-        async def fake_connector(mcp_cfg):
-            return client
-
-        reg = Registry()
-        import agent.factory as factory_mod
-        with patch.object(factory_mod, "_create_agent_connector",
-                          fake_connector):
-            got = await _register_mcp_tools(reg, {"enabled": True})
-
-        assert got is client
-        assert "search_news" in reg.list_tools()
-        assert "get_incremental_news" not in reg.list_tools(), \
-            "报告专用 MCP 工具不得进共享 registry（普通助手不可见）"
-
-    def test_set_weixin_channel_stores_reference(self):
-        factory = AgentFactory(_models_cfg(), MagicMock(), make_registry([]))
-        assert factory.weixin_channel is None
-        channel = object()
-        factory.set_weixin_channel(channel)
-        assert factory.weixin_channel is channel
+    assert LEVEL_MAP["weixin_notify"] == 1
+    assert LEVEL_MAP["get_incremental_news"] == 2
 
 
 def test_default_assistant_definition():
@@ -771,6 +705,7 @@ async def test_start_mcp_server_kills_child_when_server_not_ready(monkeypatch):
     captured = {}
 
     async def fake_exec(*args, **kwargs):
+        captured["args"] = args
         captured.update(kwargs)
         return child
 
@@ -782,7 +717,8 @@ async def test_start_mcp_server_kills_child_when_server_not_ready(monkeypatch):
 
     with pytest.raises(RuntimeError, match="port not ready"):
         await factory_mod.start_mcp_server(
-            {"transport": "sse", "port": 8001, "host": "localhost"}
+            "agent.mcp.news_server",
+            {"transport": "sse", "port": 8001, "host": "localhost"},
         )
 
     assert child.terminated is True
@@ -819,10 +755,117 @@ async def test_start_mcp_server_keeps_original_error_when_cleanup_fails(monkeypa
 
     with pytest.raises(RuntimeError, match="port not ready"):
         await factory_mod.start_mcp_server(
-            {"transport": "sse", "port": 8001, "host": "localhost"}
+            "agent.mcp.news_server",
+            {"transport": "sse", "port": 8001, "host": "localhost"},
         )
 
     assert child.killed is True
+
+
+@pytest.mark.asyncio
+async def test_start_mcp_server_passes_host_and_module(monkeypatch):
+    """命令行必须带模块名、--host 与实际端口。"""
+    import agent.factory as factory_mod
+
+    child = _FakeMCPChild()
+    captured = {}
+
+    async def fake_exec(*args, **kwargs):
+        captured["args"] = args
+        return child
+
+    async def fake_wait_for_server(port, timeout=10.0):
+        return None
+
+    monkeypatch.setattr(factory_mod.asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setattr(factory_mod, "_wait_for_server", fake_wait_for_server)
+
+    await factory_mod.start_mcp_server(
+        "agent.mcp.weixin_server",
+        {"transport": "sse", "host": "127.0.0.1", "port": 8002})
+
+    assert captured["args"] == (
+        "python", "-m", "agent.mcp.weixin_server",
+        "--transport", "sse", "--host", "127.0.0.1", "--port", "8002")
+
+
+class TestStartRegistersBothServers:
+    """start() 按两段 enabled 独立注册；任一失败显式 RuntimeError。"""
+
+    @pytest.mark.asyncio
+    async def test_dual_server_registration(self, monkeypatch):
+        import agent.factory as factory_mod
+        from agent.mcp import MCPClient
+
+        calls = []
+
+        async def fake_register(registry, cfg):
+            calls.append(cfg)
+            client = MCPClient()
+            client._connected = True
+            return client
+
+        monkeypatch.setattr(factory_mod, "_register_mcp_tools", fake_register)
+        db = MagicMock()
+        db.get_agent_definition.return_value = default_assistant_definition()
+        factory = AgentFactory(
+            _models_cfg(), db, Registry(),
+            mcp_cfg={"enabled": True, "host": "127.0.0.1", "port": 8001,
+                     "transport": "sse"},
+            mcp_weixin_cfg={"enabled": True, "host": "127.0.0.1",
+                            "port": 8002, "transport": "sse"},
+        )
+
+        await factory.start()
+
+        assert [c["port"] for c in calls] == [8001, 8002]
+        assert len(factory._mcp_clients) == 2
+
+    @pytest.mark.asyncio
+    async def test_weixin_disabled_skips_its_registration(self, monkeypatch):
+        import agent.factory as factory_mod
+        from agent.mcp import MCPClient
+
+        calls = []
+
+        async def fake_register(registry, cfg):
+            calls.append(cfg)
+            client = MCPClient()
+            client._connected = True
+            return client
+
+        monkeypatch.setattr(factory_mod, "_register_mcp_tools", fake_register)
+        db = MagicMock()
+        db.get_agent_definition.return_value = default_assistant_definition()
+        factory = AgentFactory(
+            _models_cfg(), db, Registry(),
+            mcp_cfg={"enabled": True, "host": "127.0.0.1", "port": 8001,
+                     "transport": "sse"},
+            mcp_weixin_cfg={"enabled": False},
+        )
+
+        await factory.start()
+
+        assert [c["port"] for c in calls] == [8001]
+
+    @pytest.mark.asyncio
+    async def test_register_failure_raises_not_degrades(self, monkeypatch):
+        import agent.factory as factory_mod
+
+        async def fake_register(registry, cfg):
+            return None
+
+        monkeypatch.setattr(factory_mod, "_register_mcp_tools", fake_register)
+        db = MagicMock()
+        db.get_agent_definition.return_value = default_assistant_definition()
+        factory = AgentFactory(
+            _models_cfg(), db, Registry(),
+            mcp_cfg={"enabled": True, "host": "127.0.0.1", "port": 8001,
+                     "transport": "sse"},
+        )
+
+        with pytest.raises(RuntimeError, match="3 次尝试仍失败"):
+            await factory.start()
 
 
 class TestBackwardCompatibility:
@@ -966,7 +1009,13 @@ def _install_stub_brain(agent: DefaultAgent, client: _StubLLM) -> None:
 
 
 def _models_cfg() -> dict:
-    return {"default": {"protocol": "openai", "model": "gpt-4o-mini", "api_key": "sk-test"}}
+    return {
+        "default": {"protocol": "openai", "model": "gpt-4o-mini",
+                    "api_key": "sk-test"},
+        # 真实 weixin_report.md 的 model 档位（start() 会解析该文件）
+        "distill": {"protocol": "openai", "model": "gpt-4o-mini",
+                    "api_key": "sk-test"},
+    }
 
 
 @pytest.mark.asyncio
@@ -1075,3 +1124,158 @@ async def test_role_agent_prior_session_summary_e2e():
     for m in msgs:
         if m["role"] in ("user", "assistant"):
             assert "上一会话" not in m["content"]
+
+# ── spec 文件解析（Task 1） ─────────────────────────────────────
+
+
+class TestParseTaskSpecFile:
+    """agent/weixin_report.md 式 spec：frontmatter + 多行指令正文。"""
+
+    def _write(self, tmp_path, body: str = "", front: str | None = None):
+        front = front if front is not None else (
+            "name: weixin-report\n"
+            "enabled: true\n"
+            'times: ["09:00", "12:00", "20:00"]\n'
+            "weekdays_only: true\n"
+            "model: distill\n"
+        )
+        f = tmp_path / "weixin_report.md"
+        f.write_text(f"---\n{front}---\n{body}", encoding="utf-8")
+        return f
+
+    def test_parse_task_spec_file_full(self, tmp_path):
+        from agent.factory import parse_task_spec_file
+
+        body = (
+            "执行微信定时推送（{label}）：时间窗 {start} – {end}。\n"
+            "调用 get_incremental_news 后用 weixin_notify 推送。\n"
+            '示例 {"a": 1} 花括号原样保留。\n'
+        )
+        spec = parse_task_spec_file(
+            self._write(tmp_path, body), {"distill": {}, "quick": {}})
+        assert spec.name == "weixin-report"
+        assert spec.times == ["09:00", "12:00", "20:00"]
+        assert spec.weekdays_only is True
+        assert spec.model == "distill"
+        assert '示例 {"a": 1}' in spec.instruction
+        assert spec.session_title == "定时报告"  # 死字段，走 dataclass 默认
+
+    def test_parse_task_spec_file_missing_returns_none(self, tmp_path):
+        from agent.factory import parse_task_spec_file
+
+        assert parse_task_spec_file(
+            tmp_path / "nope.md", {"distill": {}}) is None
+
+    def test_parse_task_spec_file_disabled_returns_none(self, tmp_path):
+        from agent.factory import parse_task_spec_file
+
+        f = self._write(
+            tmp_path, "正文\n",
+            front="name: x\nenabled: false\ntimes: [\"09:00\"]\nmodel: distill\n")
+        assert parse_task_spec_file(f, {"distill": {}}) is None
+
+    def test_parse_task_spec_file_bad_times_raises(self, tmp_path):
+        from agent.factory import parse_task_spec_file
+
+        f = self._write(
+            tmp_path, "正文\n",
+            front="name: x\nenabled: true\ntimes: [\"9:00\"]\nmodel: distill\n")
+        with pytest.raises(ValueError, match="times"):
+            parse_task_spec_file(f, {"distill": {}})
+
+    def test_parse_task_spec_file_bad_model_raises(self, tmp_path):
+        from agent.factory import parse_task_spec_file
+
+        f = self._write(
+            tmp_path, "正文\n",
+            front="name: x\nenabled: true\ntimes: [\"09:00\"]\nmodel: nope\n")
+        with pytest.raises(ValueError, match="model"):
+            parse_task_spec_file(f, {"distill": {}})
+
+    def test_parse_task_spec_file_empty_times_raises(self, tmp_path):
+        from agent.factory import parse_task_spec_file
+
+        f = self._write(
+            tmp_path, "正文\n",
+            front="name: x\nenabled: true\ntimes: []\nmodel: distill\n")
+        with pytest.raises(ValueError, match="times"):
+            parse_task_spec_file(f, {"distill": {}})
+
+
+# ── factory 装载 spec 到 default agent（Task 3） ────────────────
+
+
+class TestFactoryMainTaskSpecs:
+    """default agent 的定时任务来自 spec 文件，start 时解析缓存。"""
+
+    def _write_spec(self, tmp_path, times="09:00"):
+        f = tmp_path / "weixin_report.md"
+        f.write_text(
+            "---\n"
+            "name: weixin-report\n"
+            "enabled: true\n"
+            f'times: ["{times}"]\n'
+            "weekdays_only: true\n"
+            "model: default\n"
+            "---\n"
+            "执行微信定时推送（{label}）：{start} – {end}\n",
+            encoding="utf-8")
+        return f
+
+    @pytest.mark.asyncio
+    async def test_build_default_agent_attaches_spec_tasks(
+            self, tmp_path, monkeypatch):
+        import agent.factory as factory_mod
+
+        monkeypatch.setattr(
+            factory_mod, "_MAIN_TASK_SPEC_PATH", self._write_spec(tmp_path))
+        db = MagicMock()
+        db.get_agent_knowledge.return_value = None
+        factory = AgentFactory(_models_cfg(), db, make_registry([]))
+        await factory.start()
+
+        factory.build(default_assistant_definition())
+
+        assert len(factory._task_runners) == 1
+        runner = factory._task_runners[0]
+        assert runner.spec.name == "weixin-report"
+        assert runner.spec.times == ["09:00"]
+        assert runner._factory is factory
+
+    @pytest.mark.asyncio
+    async def test_rebuild_uses_cached_specs(self, tmp_path, monkeypatch):
+        """start 后改文件再 build 不重读（重启才生效）。"""
+        import agent.factory as factory_mod
+
+        path = self._write_spec(tmp_path, times="09:00")
+        monkeypatch.setattr(factory_mod, "_MAIN_TASK_SPEC_PATH", path)
+        db = MagicMock()
+        db.get_agent_knowledge.return_value = None
+        factory = AgentFactory(_models_cfg(), db, make_registry([]))
+        await factory.start()
+
+        path.write_text(
+            path.read_text(encoding="utf-8").replace("09:00", "20:00"),
+            encoding="utf-8")
+        monkeypatch.setattr(
+            factory_mod, "parse_task_spec_file",
+            lambda *a, **k: pytest.fail("rebuild 不应重读 spec 文件"))
+
+        factory.build(default_assistant_definition())  # 不抛即走缓存
+        assert factory._task_runners[0].spec.times == ["09:00"]
+
+    @pytest.mark.asyncio
+    async def test_non_default_definition_gets_no_tasks(
+            self, tmp_path, monkeypatch):
+        import agent.factory as factory_mod
+
+        monkeypatch.setattr(
+            factory_mod, "_MAIN_TASK_SPEC_PATH", self._write_spec(tmp_path))
+        db = MagicMock()
+        db.get_agent_knowledge.return_value = None
+        factory = AgentFactory(_models_cfg(), db, make_registry([]))
+        await factory.start()
+
+        factory.build(AgentDefinition(id="other", name="别人"))
+
+        assert factory._task_runners == []

@@ -392,7 +392,8 @@ agent:
 mcp_server:
   enabled: true
   transport: sse                       # sse（推荐）| stdio（仅调试）
-  host: "0.0.0.0"
+  # 无鉴权默认只听本地；需要远程 MCP 客户端时显式改 host
+  host: "127.0.0.1"
   port: 8001
 
 # 微信 ClawBot：直接通过腾讯 iLink 接入个人微信私聊。
@@ -405,18 +406,13 @@ weixin:
   agent_id: ""                   # 通道默认角色（agent_definitions 的 ID；空 = 默认助手）；微信内发 /agent 名字 可临时切换
   model: "quick"                 # agent.models 中的模型档位
   max_message_chars: 3000
-  # 定时新闻推送 — 定点把增量新闻汇总推给扫码本人（owner）。
-  # 新管线：agent 内部自动化任务（AgentTaskRunner + 专属报告 agent，
-  # 见 agent/tasks.py 与 agent/ReportAgent.md）——报告 agent 调
-  # get_incremental_news 拉料成文后调 push_weixin_text 推送；
-  # agent 中途失败无降级直发，下个定点窗口自动回溯。
-  # 需 weixin.enabled 同时为 true；手动触发无入口（重启 daemon 生效配置）。
-  notifier:
-    enabled: true               # 开关（true 时 times/model 会被校验）
-    times: ["09:00", "12:00", "20:00"]  # 每日触发时刻（HH:MM），空列表 = 不注册任务
-    weekdays_only: true          # false 则每天推（不识别法定节假日）
-    model: "distill"             # 报告轮的 agent.models 档位（model_name）
-    max_items: 500               # 送入报告的条数安全上限（窗口内按热度降序，全量时几乎不触发截断）
+
+# 微信通道 MCP Server（weixin_notify 推送工具，独立子进程）。
+# 定时推送的时刻与指令在 agent/weixin_report.md（spec 文件），不在此配置。
+mcp_weixin:
+  enabled: true                # 缺省跟 weixin.enabled；false 时子进程不拉、工具不注册
+  host: "127.0.0.1"
+  port: 8002
 
 # 知识库（Phase 3，pgvector 语义检索）- 支撑角色扮演 agent 的专业知识来源。
 # 需先换 docker-compose 镜像为 pgvector/pgvector:pg16，并配 embedding API key。

@@ -96,7 +96,7 @@ mcp = FastMCP(
         "话题、查看新闻详情、分析情感倾向、获取来源统计，或走新闻提炼"
         "层做当日市场汇总（提炼层为空时返回 available=false）。"
     ),
-    host="0.0.0.0",
+    host="127.0.0.1",
     port=8001,
     sse_path="/sse",
     message_path="/messages/",
@@ -310,10 +310,10 @@ _INCREMENTAL_BUDGET = 120_000
 def get_incremental_news(start: str, end: str, max_items: int = 500) -> str:
     """拉取时间窗 [start, end) 内的增量新闻原料（报告 agent 专用）。
 
-    返回**预渲染纯文本**（非 JSON）：首行原料头，逐条一行标题 +
-    摘要/关键事实（服务端 _render_item 同款格式，未提炼条目仅标题行），
-    尾注条数。黑名单下推 SQL、按热度倒序；材料超字符预算时按热度
-    截断并在尾注注明覆盖度。
+    返回**预渲染纯文本**（非 JSON）：首行原料头（含总条数与覆盖度），
+    逐条一行标题 + 摘要/关键事实（服务端 _render_item 同款格式，未提炼
+    条目仅标题行）。黑名单下推 SQL、按热度倒序；材料超字符预算时按热度
+    截断，覆盖度在首行（任何一层截断都不丢）。
 
     Args:
         start: 窗口起点（YYYY-MM-DD HH:MM）
@@ -330,8 +330,8 @@ def get_incremental_news(start: str, end: str, max_items: int = 500) -> str:
         start, end, max_items,
         source_id_blacklist=_blacklist, include_distilled=True,
     )
-    header = f"【定时报告】原料 · {start} – {end}"
     rendered = [_render_item(i + 1, it) for i, it in enumerate(items)]
+    header = f"【定时报告】原料 · {start} – {end} · 共 {len(items)} 条"
     kept_chars = len(header)
     kept = 0
     for i, line in enumerate(rendered):
@@ -340,11 +340,9 @@ def get_incremental_news(start: str, end: str, max_items: int = 500) -> str:
         kept_chars += len(line) + 1
         kept = i + 1
     if kept < len(items):
-        footer = (f"共 {len(items)} 条，已按热度取前 {kept} 条全量材料，"
-                  f"其余未提炼仅标题")
-    else:
-        footer = f"共 {len(items)} 条"
-    return "\n".join([header] + rendered[:kept] + [footer])
+        # 覆盖度在首部：后续截断/压缩都不会把它挤出材料
+        header += f"（已按热度取前 {kept} 条）"
+    return "\n".join([header] + rendered[:kept])
 
 
 @mcp.tool()
@@ -406,6 +404,8 @@ def main() -> None:
         default="stdio",
         help="传输模式 (default: stdio)",
     )
+    parser.add_argument("--host", default="127.0.0.1",
+                        help="SSE 模式监听地址 (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8001, help="SSE 模式监听端口 (default: 8001)")
     parser.add_argument(
         "--config",
@@ -419,8 +419,10 @@ def main() -> None:
 
     if args.transport == "sse":
         # 用 CLI 参数覆盖 FastMCP 构造时的默认值
+        mcp.settings.host = args.host
         mcp.settings.port = args.port
-        print(f"[MCP Server] Starting SSE on http://0.0.0.0:{args.port}/sse")
+        print(f"[MCP Server] Starting SSE on "
+              f"http://{args.host}:{args.port}/sse")
         mcp.run(transport="sse")
     else:
         # stdio 模式：标准输入输出

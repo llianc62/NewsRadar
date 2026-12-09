@@ -40,6 +40,10 @@ _CONTEXT_CAP_RESULT = (
 #: 24k：保真展平(key_facts/event_type)后每条约 850 字符，16k 只见约 19 条。
 MAX_LEN = 24576
 
+#: 特定工具的结果字符上限（未命中走 ``MAX_LEN``）。
+#: 增量新闻原料需完整送达模型，24k 会截掉四分之三材料。
+TOOL_RESULT_CAPS: dict[str, int] = {"get_incremental_news": 120_000}
+
 
 def _tool_calls_to_api(tool_calls: list[dict]) -> list[dict]:
     """将存储格式 ``[{name, args, id}]`` 转为 API 格式 ``[{function: {name, arguments}}]``。
@@ -558,10 +562,11 @@ class ReActExecutor(Executor):
                         content=_CONTEXT_CAP_RESULT, name=tc.get("name", ""),
                     ))
                     continue
-                cap = MAX_LEN
+                base = TOOL_RESULT_CAPS.get(tc["name"], MAX_LEN)
+                cap = base
                 if ctx.last_input_tokens > 0:
                     # 同轮多工具共享剩余预算:减去已 append 的字符,防叠加过冲
-                    cap = min(MAX_LEN, max(
+                    cap = min(base, max(
                         0, budget - ctx.last_input_tokens - added))
                 msg = await self._execute_tool(tc, ctx, cap=cap)
                 ctx.messages.append(msg)

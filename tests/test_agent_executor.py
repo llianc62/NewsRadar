@@ -169,3 +169,94 @@ class TestFlattenItemsFidelity:
         from agent.executor import MAX_LEN
 
         assert MAX_LEN == 24576
+
+# ── per-tool 结果上限（Task 4） ─────────────────────────────────
+
+
+import pytest
+
+from agent.data import Context
+from agent.executor import (
+    MAX_LEN,
+    TOOL_RESULT_CAPS,
+    ReActExecutor,
+    _CONTEXT_CAP_RESULT,
+)
+from agent.memory import NullMemory
+from agent.tools import Registry
+from agent.tools.base import FunctionTool
+
+
+def _tool(name: str, payload: str, calls: list | None = None) -> FunctionTool:
+    def fn() -> str:
+        if calls is not None:
+            calls.append(name)
+        return payload
+
+    return FunctionTool(
+        name=name, description="stub", fn=fn,
+        input_schema={"type": "object", "properties": {}},
+    )
+
+
+def _executor(*tools) -> ReActExecutor:
+    reg = Registry()
+    for tool in tools:
+        reg.add_tool(tool)
+    return ReActExecutor(brain=None, memory=NullMemory(), tools=reg)
+
+
+async def _call_one(executor: ReActExecutor, name: str, ctx: Context) -> str:
+    await executor._execute_tool_calls(
+        [{"name": name, "args": {}, "id": "call-1"}], ctx)
+    return ctx.messages[-1].content
+
+
+def test_tool_result_caps_mapping():
+    assert TOOL_RESULT_CAPS["get_incremental_news"] == 120_000
+    assert MAX_LEN == 24576
+
+
+@pytest.mark.asyncio
+async def test_incremental_news_result_exceeds_24k_through_tool_calls():
+    """真实 _execute_tool_calls 路径：get_incremental_news 结果不被 24k 截断。"""
+    big = "新" * 60_000
+    executor = _executor(
+        _tool("get_incremental_news", big), _tool("get_hot_topics", big))
+    ctx = Context(last_input_tokens=0)
+
+    inc = await _call_one(executor, "get_incremental_news", ctx)
+    assert len(inc) > MAX_LEN
+    assert len(inc) <= 120_000
+
+    ctx2 = Context(last_input_tokens=0)
+    hot = await _call_one(executor, "get_hot_topics", ctx2)
+    assert len(hot) <= MAX_LEN
+    assert "[截断" in hot
+
+
+@pytest.mark.asyncio
+async def test_incremental_news_still_capped_by_budget():
+    """per-tool 上限仍与上下文预算取 min。"""
+    executor = _executor(_tool("get_incremental_news", "新" * 60_000))
+    ctx = Context(last_input_tokens=1000, max_context_tokens=2000,
+                  compress_threshold=0.7)  # budget = 1400 → cap 400
+
+    out = await _call_one(executor, "get_incremental_news", ctx)
+
+    assert len(out) <= 400
+    assert "[截断" in out
+
+
+@pytest.mark.asyncio
+async def test_budget_exhausted_still_backfills_cap_result():
+    """预算已满：工具不执行，回填停手提示（既有行为回归）。"""
+    calls: list = []
+    executor = _executor(_tool("get_incremental_news", "x", calls))
+    ctx = Context(last_input_tokens=1400, max_context_tokens=2000,
+                  compress_threshold=0.7)
+
+    out = await _call_one(executor, "get_incremental_news", ctx)
+
+    assert out == _CONTEXT_CAP_RESULT
+    assert calls == []
