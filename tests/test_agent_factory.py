@@ -1075,3 +1075,79 @@ async def test_role_agent_prior_session_summary_e2e():
     for m in msgs:
         if m["role"] in ("user", "assistant"):
             assert "上一会话" not in m["content"]
+
+# ── spec 文件解析（Task 1） ─────────────────────────────────────
+
+
+class TestParseTaskSpecFile:
+    """agent/weixin_report.md 式 spec：frontmatter + 多行指令正文。"""
+
+    def _write(self, tmp_path, body: str = "", front: str | None = None):
+        front = front if front is not None else (
+            "name: weixin-report\n"
+            "enabled: true\n"
+            'times: ["09:00", "12:00", "20:00"]\n'
+            "weekdays_only: true\n"
+            "model: distill\n"
+        )
+        f = tmp_path / "weixin_report.md"
+        f.write_text(f"---\n{front}---\n{body}", encoding="utf-8")
+        return f
+
+    def test_parse_task_spec_file_full(self, tmp_path):
+        from agent.factory import parse_task_spec_file
+
+        body = (
+            "执行微信定时推送（{label}）：时间窗 {start} – {end}。\n"
+            "调用 get_incremental_news 后用 weixin_notify 推送。\n"
+            '示例 {"a": 1} 花括号原样保留。\n'
+        )
+        spec = parse_task_spec_file(
+            self._write(tmp_path, body), {"distill": {}, "quick": {}})
+        assert spec.name == "weixin-report"
+        assert spec.times == ["09:00", "12:00", "20:00"]
+        assert spec.weekdays_only is True
+        assert spec.model == "distill"
+        assert '示例 {"a": 1}' in spec.instruction
+        assert spec.session_title == "定时报告"  # 死字段，走 dataclass 默认
+
+    def test_parse_task_spec_file_missing_returns_none(self, tmp_path):
+        from agent.factory import parse_task_spec_file
+
+        assert parse_task_spec_file(
+            tmp_path / "nope.md", {"distill": {}}) is None
+
+    def test_parse_task_spec_file_disabled_returns_none(self, tmp_path):
+        from agent.factory import parse_task_spec_file
+
+        f = self._write(
+            tmp_path, "正文\n",
+            front="name: x\nenabled: false\ntimes: [\"09:00\"]\nmodel: distill\n")
+        assert parse_task_spec_file(f, {"distill": {}}) is None
+
+    def test_parse_task_spec_file_bad_times_raises(self, tmp_path):
+        from agent.factory import parse_task_spec_file
+
+        f = self._write(
+            tmp_path, "正文\n",
+            front="name: x\nenabled: true\ntimes: [\"9:00\"]\nmodel: distill\n")
+        with pytest.raises(ValueError, match="times"):
+            parse_task_spec_file(f, {"distill": {}})
+
+    def test_parse_task_spec_file_bad_model_raises(self, tmp_path):
+        from agent.factory import parse_task_spec_file
+
+        f = self._write(
+            tmp_path, "正文\n",
+            front="name: x\nenabled: true\ntimes: [\"09:00\"]\nmodel: nope\n")
+        with pytest.raises(ValueError, match="model"):
+            parse_task_spec_file(f, {"distill": {}})
+
+    def test_parse_task_spec_file_empty_times_raises(self, tmp_path):
+        from agent.factory import parse_task_spec_file
+
+        f = self._write(
+            tmp_path, "正文\n",
+            front="name: x\nenabled: true\ntimes: []\nmodel: distill\n")
+        with pytest.raises(ValueError, match="times"):
+            parse_task_spec_file(f, {"distill": {}})
