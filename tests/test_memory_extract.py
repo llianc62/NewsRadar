@@ -644,3 +644,73 @@ async def test_db_failure_logged_not_raised(caplog):
         await extractor.poke("open", 5)           # 不得抛
 
     assert any("failed" in r.message for r in caplog.records)
+
+
+# ── 定时报告整轮过滤（Task 11） ─────────────────────────────────
+
+from agent.agent import REPORT_PREFIX
+from agent.memory import _drop_report_turns
+
+
+def _report_rows():
+    return [
+        {"id": 1, "session_id": 5, "role": "user", "agent_id": "0",
+         "content": "问题", "created_at": T1},
+        {"id": 2, "session_id": 5, "role": "assistant", "agent_id": "0",
+         "content": "回答", "created_at": T1},
+        {"id": 3, "session_id": 5, "role": "user",
+         "agent_id": "default", "content": REPORT_PREFIX + "指令",
+         "created_at": T2},
+        {"id": 4, "session_id": 5, "role": "assistant",
+         "agent_id": "default", "content": "报告本体", "created_at": T2},
+        {"id": 5, "session_id": 5, "role": "user", "agent_id": "0",
+         "content": "新问题", "created_at": T2},
+    ]
+
+
+def test_drop_report_turns_keeps_only_human_turns():
+    kept = _drop_report_turns(_report_rows())
+    assert [r["id"] for r in kept] == [1, 2, 5]
+
+
+@pytest.mark.asyncio
+async def test_report_turns_excluded_from_extraction():
+    sessions, messages = one_session(rows=_report_rows())
+    db = FakeDB(sessions=sessions, messages=messages)
+    calls = []
+
+    await extract_new_memories(db, {}, llm_chat=make_llm(json_reply(), calls))
+
+    rendered = calls[0][1]["content"]
+    assert "问题" in rendered and "新问题" in rendered
+    assert "报告本体" not in rendered
+    assert REPORT_PREFIX not in rendered
+    # 尾部无报告行：普通批提交即可覆盖全部已读
+    assert db.commits[-1][1] == 5
+
+
+@pytest.mark.asyncio
+async def test_all_report_rows_removed_still_advances_cursor():
+    rows = _report_rows()[2:4]  # 仅报告指令 + 报告本体
+    sessions, messages = one_session(rows=rows)
+    db = FakeDB(sessions=sessions, messages=messages)
+    calls = []
+
+    n = await extract_new_memories(db, {}, llm_chat=make_llm(json_reply(), calls))
+
+    assert n == 0
+    assert calls == [], "全报告轮不得调 LLM"
+    assert db.commits == [(5, 4, [])], "游标仍推进到最后一条已读"
+
+
+@pytest.mark.asyncio
+async def test_trailing_report_turn_advances_cursor_to_raw_tail():
+    """报告轮在尾部：先提交普通批，再把游标推到尾部报告消息。"""
+    rows = _report_rows()[:4]  # 普通轮 + 报告轮
+    sessions, messages = one_session(rows=rows)
+    db = FakeDB(sessions=sessions, messages=messages)
+
+    await extract_new_memories(db, {}, llm_chat=make_llm(json_reply()))
+
+    assert db.commits[-1] == (5, 4, [])
+    assert [c[1] for c in db.commits] == [2, 4]
