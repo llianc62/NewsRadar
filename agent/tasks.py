@@ -78,8 +78,6 @@ class AgentTaskRunner:
 
     async def start(self) -> None:
         """定点循环：睡到 *spec.times* 下一个点，fire 后继续。"""
-        print(f"[TaskRunner/{self.spec.name}] daily at "
-              f"{', '.join(self.spec.times)}")
         while not self._shutdown_event.is_set():
             if self._timezone:
                 now = get_configured_time(self._timezone)

@@ -603,7 +603,7 @@ class TestAgentFactoryTaskRunners:
     async def test_start_then_stop_task_runners(self):
         class _FakeRunner:
             def __init__(self):
-                self.spec = SimpleNamespace(name="r")
+                self.spec = SimpleNamespace(name="r", times=["09:00"])
                 self.started = False
                 self.stopped = False
 
@@ -1151,3 +1151,82 @@ class TestParseTaskSpecFile:
             front="name: x\nenabled: true\ntimes: []\nmodel: distill\n")
         with pytest.raises(ValueError, match="times"):
             parse_task_spec_file(f, {"distill": {}})
+
+
+# ── factory 装载 spec 到 default agent（Task 3） ────────────────
+
+
+class TestFactoryMainTaskSpecs:
+    """default agent 的定时任务来自 spec 文件，start 时解析缓存。"""
+
+    def _write_spec(self, tmp_path, times="09:00"):
+        f = tmp_path / "weixin_report.md"
+        f.write_text(
+            "---\n"
+            "name: weixin-report\n"
+            "enabled: true\n"
+            f'times: ["{times}"]\n'
+            "weekdays_only: true\n"
+            "model: default\n"
+            "---\n"
+            "执行微信定时推送（{label}）：{start} – {end}\n",
+            encoding="utf-8")
+        return f
+
+    @pytest.mark.asyncio
+    async def test_build_default_agent_attaches_spec_tasks(
+            self, tmp_path, monkeypatch):
+        import agent.factory as factory_mod
+
+        monkeypatch.setattr(
+            factory_mod, "_MAIN_TASK_SPEC_PATH", self._write_spec(tmp_path))
+        db = MagicMock()
+        db.get_agent_knowledge.return_value = None
+        factory = AgentFactory(_models_cfg(), db, make_registry([]))
+        await factory.start()
+
+        factory.build(default_assistant_definition())
+
+        assert len(factory._task_runners) == 1
+        runner = factory._task_runners[0]
+        assert runner.spec.name == "weixin-report"
+        assert runner.spec.times == ["09:00"]
+        assert runner._factory is factory
+
+    @pytest.mark.asyncio
+    async def test_rebuild_uses_cached_specs(self, tmp_path, monkeypatch):
+        """start 后改文件再 build 不重读（重启才生效）。"""
+        import agent.factory as factory_mod
+
+        path = self._write_spec(tmp_path, times="09:00")
+        monkeypatch.setattr(factory_mod, "_MAIN_TASK_SPEC_PATH", path)
+        db = MagicMock()
+        db.get_agent_knowledge.return_value = None
+        factory = AgentFactory(_models_cfg(), db, make_registry([]))
+        await factory.start()
+
+        path.write_text(
+            path.read_text(encoding="utf-8").replace("09:00", "20:00"),
+            encoding="utf-8")
+        monkeypatch.setattr(
+            factory_mod, "parse_task_spec_file",
+            lambda *a, **k: pytest.fail("rebuild 不应重读 spec 文件"))
+
+        factory.build(default_assistant_definition())  # 不抛即走缓存
+        assert factory._task_runners[0].spec.times == ["09:00"]
+
+    @pytest.mark.asyncio
+    async def test_non_default_definition_gets_no_tasks(
+            self, tmp_path, monkeypatch):
+        import agent.factory as factory_mod
+
+        monkeypatch.setattr(
+            factory_mod, "_MAIN_TASK_SPEC_PATH", self._write_spec(tmp_path))
+        db = MagicMock()
+        db.get_agent_knowledge.return_value = None
+        factory = AgentFactory(_models_cfg(), db, make_registry([]))
+        await factory.start()
+
+        factory.build(AgentDefinition(id="other", name="别人"))
+
+        assert factory._task_runners == []
