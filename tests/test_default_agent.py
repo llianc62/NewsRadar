@@ -4,7 +4,6 @@ import asyncio
 import pytest
 
 from agent.agent import (
-    REPORT_PREFIX,
     archive_default_agent,
     archive_title,
     create_default_agent,
@@ -169,25 +168,12 @@ async def test_archive_deletes_empty_old_session():
     assert factory.default_session_id == 9
 
 
-def test_archive_title_skips_report_prefix():
+def test_archive_title_first_user_message_plain():
+    """归档 title：首条 user 消息截 30 字，无任何前缀排除。"""
+    first = "第一条真人消息" + "长" * 40
     db = FakeDB(messages=[
-        (7, "user", REPORT_PREFIX + "早报 · 11-30 09:00 – 12-01 09:00 · 5 条"),
-        (7, "assistant", "报告正文……"),
-        (7, "user", "第二条真人消息" + "长" * 40),
+        (7, "user", first),
+        (7, "assistant", "回复"),
+        (7, "user", "第二条"),
     ])
-    title = archive_title(db, 7)
-    assert title == ("第二条真人消息" + "长" * 40)[:30]
-
-
-def test_archive_title_all_reports_falls_back():
-    """全是报告指令 → 退化为首条报告（含前缀）截 30 字。"""
-    first = REPORT_PREFIX + "早报 · 11-30 20:00 – 12-01 09:00 · 5 条"
-    db = FakeDB(messages=[(7, "user", first)])
     assert archive_title(db, 7) == first[:30]
-
-
-
-
-
-def test_report_prefix_constant():
-    assert REPORT_PREFIX == "【定时报告】"

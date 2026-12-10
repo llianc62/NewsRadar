@@ -22,8 +22,6 @@ from web.agent import (
     get_session,
 )
 
-from agent.agent import REPORT_PREFIX
-
 
 # ── Fakes ────────────────────────────────────────────────────────
 
