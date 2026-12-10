@@ -1545,3 +1545,14 @@ async def test_compress_injects_summary_block_under_threshold():
 
     await ctx.compress()  # 幂等:同题替换,不追加
     assert len([b for b in ctx.memories if b.title == "对话摘要"]) == 1
+
+@pytest.mark.asyncio
+async def test_ctx_persist_flag_refreshed_on_reuse(monkeypatch):
+    """persist 经 chat_stream 透传；复用 ctx 时按本轮参数刷新，不继承上一轮。"""
+    agent = _make_agent(monkeypatch)
+    [_ async for _ in agent.chat_stream("报告轮", session_id="1", persist=False)]
+    assert agent._ctx.persist is False
+    [_ async for _ in agent.chat_stream("真人轮", session_id="1")]   # 复用分支
+    assert agent._ctx.persist is True
+    await agent.activate("1")                                        # 重置 ctx 后回默认
+    assert agent._ctx.persist is True

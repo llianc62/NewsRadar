@@ -117,6 +117,7 @@ class Context:
     system_prompt: str = ""
     model_name: str = "default"
     running_mode: str = "normal"
+    persist: bool = True              # False = 本轮零落库，水位仍推进
     memories: list[MemoryBlock] = field(default_factory=list)
 
     # ── 执行区 ─────────────────────────────────

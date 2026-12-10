@@ -112,7 +112,7 @@ class DefaultAgent:
         self._running_mode = value
 
     async def _make_ctx(
-        self, user_input: str, session_id: str, model_name: str
+        self, user_input: str, session_id: str, model_name: str, persist: bool = True
     ) -> Context:
         """构建本次调用的 Context（仅基本字段，知识/记忆由 executor 注入）。"""
         return Context(
@@ -121,6 +121,7 @@ class DefaultAgent:
             system_prompt=self.system_prompt,
             model_name=model_name or "default",
             running_mode=self._running_mode,
+            persist=persist,
             max_context_tokens=self._max_context_tokens,
             compress_threshold=self._compress_threshold,
             raw_turns=self._window_size,
@@ -133,7 +134,7 @@ class DefaultAgent:
         )
 
     async def _get_or_create_ctx(
-        self, user_input: str, session_id: str, model_name: str
+        self, user_input: str, session_id: str, model_name: str, persist: bool = True
     ) -> Context:
         """复用已有 ctx;首次创建 + memory.load 恢复历史。
 
@@ -145,8 +146,9 @@ class DefaultAgent:
             ctx.user_input = user_input
             ctx.model_name = model_name or "default"
             ctx.running_mode = self._running_mode
+            ctx.persist = persist          # 复用必须按本轮刷新，否则报告轮 False 泄漏给真人轮
             return ctx
-        ctx = await self._make_ctx(user_input, session_id, model_name)
+        ctx = await self._make_ctx(user_input, session_id, model_name, persist)
         try:
             await self.memory.load(ctx)
         except Exception as e:
@@ -213,9 +215,10 @@ class DefaultAgent:
         user_input: str,
         session_id: str = "",
         model_name: str = "",
+        persist: bool = True,
     ) -> AgentResult:
         """执行一次完整的 Agent 调用（非流式）。"""
-        ctx = await self._get_or_create_ctx(user_input, session_id, model_name)
+        ctx = await self._get_or_create_ctx(user_input, session_id, model_name, persist)
         output = await self.executor.run(ctx)
         self._ctx_summary = ctx._summary
         self._ctx_summarized_turns = ctx._summarized_turns
@@ -231,9 +234,10 @@ class DefaultAgent:
         user_input: str,
         session_id: str = "",
         model_name: str = "",
+        persist: bool = True,
     ) -> AsyncIterator[str]:
         """流式版本 -- 逐 token 返回 LLM 输出。"""
-        ctx = await self._get_or_create_ctx(user_input, session_id, model_name)
+        ctx = await self._get_or_create_ctx(user_input, session_id, model_name, persist)
         try:
             async for token in self.executor.run_stream(ctx):
                 yield token
