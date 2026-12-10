@@ -207,14 +207,16 @@ class ShortTermMemory(Memory):
         if sid is None:
             return 0
         written = 0
+        persist = getattr(ctx, "persist", True)
         for i in range(self._saved_up_to, len(ctx.messages)):
             m = ctx.messages[i]
-            if m.role == "assistant" and m.content and m.content.strip():
+            if persist and m.role == "assistant" and m.content and m.content.strip():
                 await asyncio.to_thread(
                     self._db.save_agent_message, sid, "assistant", m.content,
                     agent_id=self._agent_id,
                 )
                 written += 1
+            # 水位在所有分支推进：否则下一轮会把本轮未写行当 delta 补写。
             self._saved_up_to = i + 1
         return written
 

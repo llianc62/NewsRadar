@@ -599,3 +599,28 @@ async def test_short_load_turn_semantic_recall(mock_db, mock_mem_storage):
     block = next(b for b in ctx.memories if b.title == "相关记忆")
     assert "画像命中" in block.content
     mock_mem_storage.semantic_search.assert_awaited_once_with([0.3, 0.4], top_k=5)
+
+
+class _RecDB:
+    def __init__(self):
+        self.saved = []
+    def save_agent_message(self, session_id, role, content, agent_id="0"):
+        self.saved.append((session_id, role, content, agent_id))
+
+@pytest.mark.asyncio
+async def test_save_skips_write_but_advances_watermark():
+    """persist=False：零 DB 写但水位推进；其后真人轮不补写报告轮行。"""
+    from agent.data import Context, Message
+    mem = ShortTermMemory(_RecDB())
+    ctx = Context(session_id="1", persist=False, messages=[
+        Message(role="user", content="指令"),
+        Message(role="assistant", content="报告"),
+    ])
+    written = await mem.save(ctx)
+    assert written == 0 and mem._db.saved == []
+    assert mem._saved_up_to == 2                    # 水位必须推进
+    ctx.persist = True                              # 下一真人轮
+    ctx.messages.append(Message(role="assistant", content="真人回复"))
+    written = await mem.save(ctx)
+    assert written == 1
+    assert [c for _, _, c, _ in mem._db.saved] == ["真人回复"]  # 只写新增行，不补 delta
