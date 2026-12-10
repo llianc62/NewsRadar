@@ -14,7 +14,6 @@ import logging
 from datetime import datetime, time, timedelta
 
 from agent.data import AgentTaskSpec
-from agent.factory import DEFAULT_ASSISTANT_ID
 from utils import get_configured_time
 
 logger = logging.getLogger(__name__)
@@ -66,11 +65,10 @@ class AgentTaskRunner:
     LLM/agent 异常 ``logger.exception`` 后吞掉，下一定点继续。
     """
 
-    def __init__(self, spec: AgentTaskSpec, factory, db,
+    def __init__(self, spec: AgentTaskSpec, factory,
                  timezone: str | None = None):
         self.spec = spec
         self._factory = factory
-        self._db = db
         self._timezone = timezone
         self._shutdown_event = asyncio.Event()
         self._busy = False
@@ -129,20 +127,15 @@ class AgentTaskRunner:
                 logger.info("[%s] 主会话未激活，跳过本次触发",
                             self.spec.name)
                 return
-            from .agent import REPORT_PREFIX
 
             parts: list[str] = []
             async with self._factory.default_lock:
                 # 三端共享实例：web 每轮可能留下 strict 模式与审批回调，
                 # 不重置会让报告轮等审批超时后被拒。
                 agent.running_mode = "normal"
-                await asyncio.to_thread(
-                    self._db.save_agent_message, sid, "user",
-                    f"{REPORT_PREFIX}{instruction}",
-                    agent_id=DEFAULT_ASSISTANT_ID)
                 async for token in agent.chat_stream(
                         instruction, session_id=str(sid),
-                        model_name=self.spec.model):
+                        model_name=self.spec.model, persist=False):
                     parts.append(token)
             merged = "".join(parts)
             if "[Error]" in merged:
