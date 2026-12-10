@@ -10,7 +10,7 @@ item 42 落地的现状：`report_assistant_definition`（agent/factory.py:129�
 主人 2026-12-09 纠偏（定稿方向）：
 
 1. **agent 即 bot**。唯一常驻的是 default agent（主会话），自动化任务是**指派给 agent 的 spec 数据**——执行时刻/周期 + 工作内容指令。管理后台创建任务、指派 agent 的模型是终态；本期先以 `agent/weixin_report.md` 文件承载首例 spec（管理后台与 agent 定义入库是后续待办，另立 item 46）。
-2. **任务轮在主会话执行**，不再有报告 agent 与任务会话：微信推送、web 聊天室都可见，与最初"主会话常驻 default agent 负责推送"的设计一致。
+2. **任务轮在主会话执行**（default agent 实例 + `default_lock`），不再有报告 agent 与任务会话：**会话与聊天室零可见、零落库，唯一输出微信推送**（2026-12-10 主人定）。
 3. **push 一步到位落 MCP tool**：推送工具（现名 `push_weixin_text`，主人 2026-12-09 定稿更名 `weixin_notify`）从 factory 闭包注入改为 MCP 命名空间，任何 agent 可按 spec 调用；同一实现**预留程序调用接口**，daemon/web 代码的通知需求可直调。
 4. `config.yaml` 的 `weixin.notifier` 子段退场（增量推送的时刻与指令进 spec）；weixin 通道段保留，转为 MCP server 读取的通道配置。
 
@@ -23,7 +23,7 @@ item 42 落地的现状：`report_assistant_definition`（agent/factory.py:129�
 **目标**
 
 1. 自动化任务抽象成型：spec = 执行时刻 + 指令模板（含汇总报告提示词）。agent 装配时解析自己的 spec、自建 `AgentTaskRunner`，后台定点执行自己的任务。
-2. 首例 spec `agent/weixin_report.md` 驱动微信增量新闻定时推送，任务轮跑在 default agent 的主会话；`REPORT_PREFIX`（agent/agent.py:249）区分报告轮与真人消息的机制复用。
+2. 首例 spec `agent/weixin_report.md` 驱动微信增量新闻定时推送，任务轮跑在 default agent 的主会话；指令不落库、以临时上下文（`persist=False`）进模型，报告轮对主会话零写入。
 3. `weixin_notify`（新工具名，主人 2026-12-09 定，取代原 push_weixin_text 命名）落地为 MCP tool，承载于新开的 `agent/mcp/weixin_server.py` 子进程（主人已定选 B）；同一实现提供程序调用入口（daemon/web 代码 import 直调）。
 4. 材料完整到达模型：`get_incremental_news` 结果上限提升到约 120k（per-tool 结果上限，executor 预算公式仍收口）。
 5. 退场清单：`report_assistant_definition`、`report_task_from_config`、`REPORT_TASK_INSTRUCTION`、`REPORT_ASSISTANT_ID`、`_load_report_prompt`、`_full_prompt` 里的 `REPORT_ASSISTANT_ID` 特判（agent/factory.py:378-379）、`agent/ReportAgent.md`（报告格式文案并入 spec，文案需主人过目）、`agent/tools/tools.py` 的 `make_push_tool`、factory 的 `set_weixin_channel` 与 `_resolve_tools` 里 `push_weixin_text` 的特判分支（agent/factory.py:396-403）、`main.py` 的 `_setup_report_agent`、config 的 `_load_weixin_notifier_config`/`_validate_weixin_notifier`；同批更新 CLAUDE.md 与 docs/ 里描述旧机制（报告 agent、weixin.notifier、推送装配路径）的段落。
@@ -57,7 +57,7 @@ flowchart LR
 
 三个变化点对现有骨架的映射：
 
-- **装配侧换对象**：`AgentTaskRunner` 的定点循环与窗口计算保留，`_fire` 改主会话模式。spec 来源从 config 硬拼改为解析 `agent/weixin_report.md`；fire 时**现取** `factory.default_agent` 与 `factory.default_session_id`（主会话会被归档/重建，build 时闭包会拿到过期引用）；报告轮持 `factory.default_lock`，与 web/微信真人轮排队；**锁内显式设 `agent.running_mode = "normal"`**——default agent 是三端共享实例，web 每轮都改它的 running_mode（可传 strict，web/agent.py:253/257）并覆盖 `executor._approval_callback`（web/agent.py:408），不重置的话主人刚用 strict 聊过、下一个定点报告轮就带着上轮的审批回调以 strict 跑，`get_incremental_news`（level 2）触发审批等超时后被拒，表现为"定点跑了一分多钟但没推送"；指令先以 `REPORT_PREFIX` 前缀的 user 消息落库（web 历史能看到触发语、归档标题排除机制对得上），再跑 `chat_stream`。
+- **装配侧换对象**：`AgentTaskRunner` 的定点循环与窗口计算保留，`_fire` 改主会话模式。spec 来源从 config 硬拼改为解析 `agent/weixin_report.md`；fire 时**现取** `factory.default_agent` 与 `factory.default_session_id`（主会话会被归档/重建，build 时闭包会拿到过期引用）；报告轮持 `factory.default_lock`，与 web/微信真人轮排队；**锁内显式设 `agent.running_mode = "normal"`**——default agent 是三端共享实例，web 每轮都改它的 running_mode（可传 strict，web/agent.py:253/257）并覆盖 `executor._approval_callback`（web/agent.py:408），不重置的话主人刚用 strict 聊过、下一个定点报告轮就带着上轮的审批回调以 strict 跑，`get_incremental_news`（level 2）触发审批等超时后被拒，表现为"定点跑了一分多钟但没推送"；指令不落库、以临时上下文进模型（`chat_stream(..., persist=False)`，报告轮零写入）。
 - **推送换通道层**：新开 `agent/mcp/weixin_server.py` MCP 子进程（主人已定选 B），进程内注册 `weixin_notify` 工具，复用 agent/weixin.py 的 `IlinkClient`/`load_account`/`_split_message`；实现收敛为 `agent/weixin.py` 的一个推送函数，MCP 工具与程序调用共用。配套：supervisor 多进程管理、MCP client 双 server 注册、weixin_server 独立端口。
 - **截断修复换 cap 语义**：executor 的工具结果 cap 从全局常量改为 per-tool 覆盖。MCP 工具元数据（name/description/inputSchema）传不到 daemon 侧，上限只能落在 executor 内的"工具名 → 结果上限"映射（`get_incremental_news` → 120_000，其余默认 24576）。**落点必须在 `_execute_tool_calls` 的 cap 计算处（executor.py:561-565，按 `tc["name"]` 取 per-tool 值再与预算取 min）**——`_execute_tool` 的 `cap is None` 兜底分支（:473）生产路径走不到，映射放那儿等于没修、且单测直调 `_execute_tool` 会假绿（item 44 原事故同款）。长上下文下预算公式天然收窄到约 90k 或更少，**属预期、不是缺陷**。验收用例必须走 `run_stream`/`_execute_tool_calls` 真实路径，断言材料实际长度 > 24576（不是只断言映射存在）；同时 `get_incremental_news` 的覆盖度说明从尾注改到**首部**——实现上先算 kept 条数再拼首行，测试断言首行含总条数、截断后仍在。
 
@@ -96,7 +96,7 @@ flowchart LR
 | 现有件 | 位置 | 变化 |
 |---|---|---|
 | `AgentTaskSpec` | agent/data.py:244 | 字段保留；`session_title` 成为死字段（解析器不再设置，主会话由 `ensure_default_agent` 定位） |
-| `AgentTaskRunner`/`_fire`/`notify_window` | agent/tasks.py | 定点循环/窗口计算不动；`_fire` 改主会话模式：fire 时现取 default agent 与主会话 id、持 default_lock、指令预存（REPORT_PREFIX 前缀） |
+| `AgentTaskRunner`/`_fire`/`notify_window` | agent/tasks.py | 定点循环/窗口计算不动；`_fire` 改主会话模式：fire 时现取 default agent 与主会话 id、持 default_lock、`chat_stream(..., persist=False)` 零落库 |
 | `REPORT_ONLY_MCP_TOOLS` 排除表 | agent/factory.py:51 | 删除 `get_incremental_news` 排除，进共享 registry |
 | `default_assistant_definition` | agent/factory.py | 保持无参纯函数（web/agent.py:339 与 agent/weixin.py:674,677 复用）；spec 解析放 factory 侧装配，只有主会话构建装配任务 |
 | `report_assistant_definition`/`report_task_from_config`/`REPORT_TASK_INSTRUCTION` | agent/factory.py:97-141 | 删除 |
@@ -107,8 +107,8 @@ flowchart LR
 | executor cap | agent/executor.py:561-565（`_execute_tool_calls`） | "工具名 → 结果上限"映射按 `tc["name"]` 取（get_incremental_news → 120_000），`cap = min(该值 or MAX_LEN, 预算公式)`；:473 的兜底分支生产走不到，不改 |
 | `get_incremental_news` | agent/mcp/news_server.py:310 | 覆盖度说明从尾注移到首部（先算 kept 再拼首行） |
 | supervisor/MCP client | agent/mcp/supervisor.py、factory.py:471-477,179,245-257 | 多进程管理（start/看门狗/stop 循环化）；`start_mcp_server` 模块名参数化（现硬编码 `-m agent.mcp.news_server`，factory.py:473），`--host/--port` 随模块一并传；client 双 server 双连接，`close()` 双关（`self._mcp_client` 现是单连接字段）；每个 server 注册失败沿用显式失败（3 次失败 RuntimeError 拒启，factory.py:239-242），**不做失败降级启动** |
-| `REPORT_PREFIX`/`ensure_default_agent` | agent/agent.py:249,:280 | 复用；`_fire` 用它预存指令行 |
-| MemoryExtractor | agent/memory.py | 报告轮不特殊处理（item 49 撤销过滤，随正常对话提炼） |
+| `ensure_default_agent` | agent/agent.py:280 | 复用：主会话定位/重建；`_fire` 不再预存指令行（persist=False） |
+| MemoryExtractor | agent/memory.py | 报告轮零行落库、无可提炼（提炼逻辑不动） |
 | LEVEL_MAP | agent/factory.py:40 | 加 `weixin_notify: 1`（全模式免审批，理由见边界 9） |
 | MCP host 三层打通 | news_server.py:99,422、weixin_server.py（新）、factory.py:471-477、config.py | 两个 server 都加 `--host`、`mcp.settings.host` 覆盖、`start_mcp_server` 传参、config 默认 `127.0.0.1`、启动日志打实际绑定 |
 | `weixin.notifier` 配置 | config.py:351,385 + config.yaml | 删除子段与校验；weixin 通道段保留（account_file/allow_from/max_message_chars），MCP server 读它 |
@@ -124,10 +124,10 @@ flowchart LR
 4. **主会话未激活**（`ensure_default_agent` 未完成）时 runner 不 fire，记日志跳过，下一定点再来。
 5. **spec 文件的开关与运行期语义**：文件缺失 → 不装配任务、info 日志（操作员删文件即安全停用，不挡 daemon 启动）；文件存在但 frontmatter 格式坏或字段非法（times 非法时刻、model 非法档位、`times: []`）→ 启动 fail fast；`enabled: false` → 不装配。**开关层级与 weixin_server 启动条件**：config 新段 `mcp_weixin: {enabled, host(默认 127.0.0.1), port}`，`mcp_weixin.enabled` 缺省跟 `weixin.enabled`；`mcp_server.enabled` 只管 news_server，两段独立。三档行为写死：① 微信关（`weixin.enabled: false`）→ weixin_server 子进程不拉、`weixin_notify` 不注册（spec 任务照常 fire，模型调不到工具返回错误文本、报告轮如实说明失败——操作员关通道就该同时关 spec）；② MCP 层关而微信开（`mcp_server.enabled: false`、`mcp_weixin.enabled: true`）→ news_server 不跑，weixin_server 照常跑、工具注册，推送不受影响（推送不再依赖 news MCP 层）；③ 都开 → 双 server 双注册。`weixin.enabled` 管整条微信通道（收发+推送）；spec `enabled` 只管任务装配，开关彼此独立。**运行期改坏**：主会话归档会触发 rebuild → `factory.build(default_assistant_definition())`（agent/agent.py:300-315），若 rebuild 时重新解析 spec 而文件已坏，归档请求会 500——定义是 **build 缓存启动时已解析的 spec，rebuild 沿用缓存不重读文件**，spec 改动统一"重启 daemon 生效"（与现有配置语义一致）。**解析位置**：spec 解析放 factory 侧（有 `_models_config` 做 model 档位校验；`default_assistant_definition()` 保持无参纯函数——它被 web 非主会话路径（web/agent.py:339）与微信默认/降级路径（agent/weixin.py:674,677）复用，不能塞文件解析；只有主会话构建装配任务）。`AgentTaskSpec.session_title` 随之成为死字段：解析器不再设置、dataclass 字段保留避免破坏性变更，文档写死"主会话由 `ensure_default_agent` 定位，session_title 不再使用"。
 6. **材料到达量**：per-tool 上限 120k 会被预算公式按当前上下文进一步收窄（上限约 90k，主会话已很长时更少）——这是预算机制的预期行为；覆盖度说明在材料首部，任何一层截断都不会丢它。
-7. **报告轮与记忆提炼**（item 49 撤销）：不过滤，报告轮随正常对话进长期记忆；原"报告轮整段过滤"（备选 6 的 A 方案）已删除。
+7. **报告轮与记忆提炼**：报告轮零行落库、无可提炼（不进记忆）；原"报告轮整段过滤"（备选 6 的 A 方案）随本改造彻底消失。
 8. **push 的暴露面**：两个 MCP server 都无鉴权，host 收紧必须三层打通（备选 4：server `--host` 参数、`start_mcp_server` 传参、config 默认 `127.0.0.1`，news_server 与 weixin_server 都适用），验收看实际绑定地址；要远程 MCP 客户端时显式配置覆盖。
 9. **push 工具的审批等级**：MCP 工具等级来自 `LEVEL_MAP`（agent/factory.py:40-47，未命中默认 level=1；level≥threshold 在 web strict 模式弹审批、微信入口拒用）。按主人"任何 agent 有推送需求可直接调用"的定调，`LEVEL_MAP` 给 `weixin_notify` 显式加 `1`（全模式免审批）——与"程序接口也要能随时发"一致。`get_incremental_news` 维持现映射的 `2` 不动。
-10. **失败轮的孤儿行**：轮内异常被吞（现语义保留），主会话会留下一条没有回复的【定时报告】指令行——**属预期，不是 bug**，免得日后误查。
+10. **失败轮零行**：轮内异常被吞（现语义保留），报告轮任何情况（含推送失败、LLM 异常）都不写主会话；失败痕迹仅在 daemon 日志。
 11. **错过不补跑、weekdays_only、按 spec.name 注册防重**：语义保留，由 spec 字段控制。
 12. **窗口无增量**：指令沿用"简短说明后结束，不推送"。
 
