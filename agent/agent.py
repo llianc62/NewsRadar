@@ -250,10 +250,6 @@ class DefaultAgent:
 # 默认助手常驻包活（主会话）生命周期
 # ═════════════════════════════════════════════════════════════════
 
-# 推送报告指令落库的固定前缀：归档 title 生成时排除带前缀消息，
-# 报告轮与真人消息靠它区分。
-REPORT_PREFIX = "【定时报告】"
-
 _ARCHIVE_TITLE_LEN = 30
 
 
@@ -320,11 +316,6 @@ async def archive_default_agent(factory, db, new_session_id: int) -> None:
 
 
 def archive_title(db, session_id: int) -> str:
-    """归档 title：最早一条非报告 user 消息截 30 字；全报告退化为首条
-    报告截断。代码生成，不调 LLM。调用方保证会话有消息（空会话在
-    归档流程中直接删除，不走到这里）。"""
-    first = db.get_first_user_message(session_id,
-                                      exclude_prefix=REPORT_PREFIX)
-    if not first:
-        first = db.get_first_user_message(session_id)
-    return first[:_ARCHIVE_TITLE_LEN]
+    """归档 title：首条 user 消息截 30 字。代码生成，不调 LLM。
+    调用方保证会话有消息（空会话在归档流程中直接删除，不走到这里）。"""
+    return db.get_first_user_message(session_id)[:_ARCHIVE_TITLE_LEN]
