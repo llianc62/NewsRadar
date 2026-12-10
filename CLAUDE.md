@@ -280,7 +280,7 @@ MCP 协议实现，两个子进程（`news_server` 只读新闻数据 / `weixin_
 - **stdio**: 子进程管道，`python -m agent.mcp.news_server`（或 `weixin_server`）默认模式；客户端用 `MCPClient.connect_stdio()` 连接（不支持断线自愈）
 - **SSE**: HTTP 服务，daemon 启动后由 `AgentFactory.start()` 分别连接并把工具注册进共享 registry；外部 Agent 可通过 `MCPClient.connect_sse()` 连接
 
-新闻工具列表：`search_news` / `get_hot_topics` / `get_news_detail` / `analyze_sentiment` / `get_source_stats` / `get_incremental_news` / `get_market_summary`（`search_news` 为向量+词面双通道引擎，签名 `(query, days=0, event_type="", entity="", start="", end="", limit=30, offset=0)`，`days=0` 不限时间；`entity` 非空走实体索引通道，零命中降级语义双通道 `mode: entity-fallback-*`；embedding 不可用时降级词面单通道返回 `mode: keyword-only`。`get_incremental_news` 为定时报告拉料工具，预渲染纯文本、覆盖度在首行，已进共享 registry；`get_market_summary` 走新闻提炼派生层，层空时返回 `available: false` + hint 改用 `search_news`）。`weixin_server` 提供 `weixin_notify(text)` 推送工具（`mcp_weixin` 段控制，缺省跟 `weixin.enabled`）。
+新闻工具列表：`search_news` / `get_hot_topics` / `get_news_detail` / `analyze_sentiment` / `get_source_stats` / `get_incremental_news` / `get_market_summary`（`search_news` 为向量+词面双通道引擎，签名 `(query, days=0, event_type="", entity="", start="", end="", limit=30, offset=0)`，`days=0` 不限时间；`entity` 非空走实体索引通道，零命中降级语义双通道 `mode: entity-fallback-*`；embedding 不可用时降级词面单通道返回 `mode: keyword-only`。`get_incremental_news` 为定时报告/今日汇总拉料工具，预渲染纯文本、覆盖度在首行，已进共享 registry；`get_market_summary` 走新闻提炼派生层，层空时返回 `available: false` + hint 改用 `search_news`）。`weixin_server` 提供 `weixin_notify(text)` 推送工具（`mcp_weixin` 段控制，缺省跟 `weixin.enabled`）。
 
 两个 Server 都用 FastMCP，全局延迟初始化 DB 连接；`news_server` 的 `init_db` **固定**用 `JiebaAnalyzer`（不随 `analyzer.backend` 走，防止 backend: agent 时 `analyze_sentiment` 工具对裸文本触发 LLM 提炼）。两者 host 默认 `127.0.0.1`（无鉴权，CLI `--host` 可覆盖）。
 
