@@ -313,7 +313,7 @@ class AgentFactory:
                                    spec.name)
                     continue
                 self._task_runners.append(
-                    AgentTaskRunner(spec, self, self._db, self._timezone))
+                    AgentTaskRunner(spec, self, self._timezone))
                 registered.add(spec.name)
         return agent
 
