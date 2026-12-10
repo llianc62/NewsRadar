@@ -331,7 +331,8 @@ def get_incremental_news(start: str, end: str, max_items: int = 500) -> str:
         source_id_blacklist=_blacklist, include_distilled=True,
     )
     rendered = [_render_item(i + 1, it) for i, it in enumerate(items)]
-    header = f"【定时报告】原料 · {start} – {end} · 共 {len(items)} 条"
+    # shortcut: 「今日」在跨天窗口（周一早轮、跨多日临时请求）下不准，主人已知；要准确时改含起点的区间式
+    header = f"【今日汇总】原料 · 截止 {end} · 共 {len(items)} 条"
     kept_chars = len(header)
     kept = 0
     for i, line in enumerate(rendered):

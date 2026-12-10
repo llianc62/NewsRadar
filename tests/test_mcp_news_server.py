@@ -607,8 +607,7 @@ class TestGetIncrementalNews:
             r_db()
             r_bl()
         assert isinstance(out, str)
-        assert out.startswith(
-            "【定时报告】原料 · 2026-12-08 20:00 – 2026-12-09 09:00")
+        assert out.startswith("【今日汇总】原料 · 截止 2026-12-09 09:00")
         assert "摘要：一句话摘要" in out
         assert "关键事实：事实A；事实B" in out
         assert "标题2" in out
@@ -640,8 +639,7 @@ class TestGetIncrementalNews:
         finally:
             r_db()
             r_bl()
-        assert out == ("【定时报告】原料 · 2026-12-08 20:00 – 2026-12-09 09:00"
-                       " · 共 0 条")
+        assert out == "【今日汇总】原料 · 截止 2026-12-09 09:00 · 共 0 条"
 
     def test_incremental_header_carries_counts(self):
         """全量：首行含总条数，且不再有尾注。"""
@@ -656,8 +654,7 @@ class TestGetIncrementalNews:
             r_db()
             r_bl()
         lines = out.splitlines()
-        assert lines[0] == ("【定时报告】原料 · 2026-12-08 20:00 – "
-                            "2026-12-09 09:00 · 共 2 条")
+        assert lines[0] == "【今日汇总】原料 · 截止 2026-12-09 09:00 · 共 2 条"
         assert not lines[-1].startswith("共 ")
 
     def test_incremental_header_carries_truncation_coverage(self):
@@ -677,7 +674,7 @@ class TestGetIncrementalNews:
             r_bl()
         assert len(out) <= 120_000 + 80  # 预算 + 首行覆盖度余量
         first = out.splitlines()[0]
-        assert first.startswith("【定时报告】原料")
+        assert first.startswith("【今日汇总】原料")
         assert "· 共 300 条（已按热度取前 " in first
         assert "其余未提炼仅标题" not in out
         # 保留的是 heat 最高的前缀（items 本身按 heat 倒序）
