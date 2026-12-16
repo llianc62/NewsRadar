@@ -200,7 +200,7 @@ All fetchers return `list[dict]` — flat list of standardised item dicts. Failu
 - **Sentiment**: jieba tokenization + 4 dictionaries (positive/negative/negation/degree), tanh mapping to 0-100.
 - **Keywords**: TF-IDF with custom IDF corpus from DB articles, TextRank fallback with POS filtering.
 
-Config: `analyzer.enabled: true/false`, `analyzer.backend: jieba | agent`（agent = LLM 提炼，需 `MODELS_DISTILL_*`，缺配置 fail fast；降级三层见 [docs/agent/news-distillation.md](docs/agent/news-distillation.md) §5）。
+Config: `analyzer.enabled: true/false`, `analyzer.backend: jieba | agent`（yaml 默认 `jieba`（CI 无 env）；本地 `.env` 设 `ANALYZER_BACKEND=agent` 启用 LLM 提炼；agent = LLM 提炼，需 `MODELS_DISTILL_*`，缺配置 fail fast；降级三层见 [docs/agent/news-distillation.md](docs/agent/news-distillation.md) §5）。
 
 ### Web frontend (详见 [docs/web.md](docs/web.md))
 
@@ -525,6 +525,7 @@ hub._clients["default"] = mock_client  # 注入 mock
 |--------|------|
 | `MODELS_<NAME>_{MODEL,BASE_URL,API_KEY}` | 覆盖 `agent.models.<name>`（`DEFAULT`/`QUICK`/`DEEP` 三档），优先级高于 YAML |
 | `KNOWLEDGE_{ENABLED,EMBEDDING_BASE_URL,EMBEDDING_API_KEY,EMBEDDING_MODEL,EMBEDDING_DIM,TOP_K}` | 知识库开关与 embedding（本机 Ollama：`http://localhost:11434/v1` + `nomic-embed-text` + 768 维） |
+| `ANALYZER_BACKEND` | 覆盖 `analyzer.backend`（`jieba` \| `agent`）；yaml 默认 `jieba`，本地 `.env` 设 `agent` 启用 LLM 提炼；不配则静默走 jieba |
 | `MODELS_DISTILL_{MODEL,BASE_URL,API_KEY}` | 提炼 LLM（`agent.models.distill` 档，`analyzer.backend: agent` 必填，缺 key 即 fail fast；离线档指 Ollama 即切） |
 
 Agent 依赖 `config.yaml` 的 `agent.models` 段（`default`/`quick`/`deep` 是模型档位，不是 agent 类型），api_key 建议留空由环境变量注入：
