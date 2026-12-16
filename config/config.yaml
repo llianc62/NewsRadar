@@ -326,7 +326,7 @@ postgresql:
 
 analyzer:
   enabled: true
-  backend: agent  # 生产启用 LLM 提炼（主人 2026-12-01 拍板）
+  backend: jieba  # 默认 jieba（GitHub Actions 无 .env）；本地经 env ANALYZER_BACKEND=agent 启用 LLM 提炼
   heat:
     half_life_hours: 12
     tier_base:
