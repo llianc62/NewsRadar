@@ -211,7 +211,7 @@ def _load_analyzer_config(raw: Dict) -> Dict:
     distill_cfg = analyzer.get("distill", {})
     return {
         "enabled": analyzer.get("enabled", True),
-        "backend": analyzer.get("backend", "jieba"),
+        "backend": _get_env_str("ANALYZER_BACKEND") or analyzer.get("backend", "jieba"),
         "heat": {
             "half_life_hours": heat_cfg.get("half_life_hours", 12),
             "tier_base": heat_cfg.get("tier_base", {1: 60, 2: 44, 3: 28, 4: 12}),

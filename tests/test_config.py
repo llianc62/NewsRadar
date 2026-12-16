@@ -141,3 +141,57 @@ def test_production_yaml_mcp_sections():
     assert cfg["mcp_server"]["host"] == "127.0.0.1"
     assert cfg["mcp_weixin"]["port"] == 8002
     assert "notifier" not in cfg["weixin"]
+
+
+# ── analyzer.backend env 覆盖 ────────────────────────────────────
+
+def _write_backend_yaml(tmp_path, backend_line: str, name: str = "b.yaml") -> str:
+    path = tmp_path / name
+    path.write_text(
+        "agent:\n"
+        "  models:\n"
+        "    distill:\n"
+        "      protocol: openai\n"
+        "      model: deepseek-v4-flash\n"
+        "      api_key: \"k\"\n"
+        "analyzer:\n"
+        f"{backend_line}",
+        encoding="utf-8",
+    )
+    return str(path)
+
+
+def test_analyzer_backend_env_overrides_yaml_to_agent(tmp_path, monkeypatch):
+    path = _write_backend_yaml(tmp_path, "  backend: jieba\n")
+    monkeypatch.setenv("ANALYZER_BACKEND", "agent")
+    assert load_config(path)["analyzer"]["backend"] == "agent"
+
+
+def test_analyzer_backend_env_can_override_yaml_to_jieba(tmp_path, monkeypatch):
+    path = _write_backend_yaml(tmp_path, "  backend: agent\n")
+    monkeypatch.setenv("ANALYZER_BACKEND", "jieba")
+    assert load_config(path)["analyzer"]["backend"] == "jieba"
+
+
+def test_analyzer_backend_unset_or_blank_falls_back_to_yaml(tmp_path, monkeypatch):
+    path = _write_backend_yaml(tmp_path, "  backend: agent\n")
+    monkeypatch.delenv("ANALYZER_BACKEND", raising=False)
+    assert load_config(path)["analyzer"]["backend"] == "agent"
+    monkeypatch.setenv("ANALYZER_BACKEND", "   ")
+    assert load_config(path)["analyzer"]["backend"] == "agent"
+
+
+def test_analyzer_backend_missing_in_yaml_defaults_to_jieba(tmp_path, monkeypatch):
+    path = tmp_path / "min.yaml"
+    path.write_text(
+        "app:\n  timezone: Asia/Shanghai\n"
+        "agent:\n  models:\n    distill:\n      protocol: openai\n      model: deepseek-v4-flash\n      api_key: \"k\"\n",
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("ANALYZER_BACKEND", raising=False)
+    assert load_config(str(path))["analyzer"]["backend"] == "jieba"
+
+
+def test_production_yaml_analyzer_backend_defaults_to_jieba(monkeypatch):
+    monkeypatch.delenv("ANALYZER_BACKEND", raising=False)
+    assert load_config("config/config.yaml")["analyzer"]["backend"] == "jieba"
