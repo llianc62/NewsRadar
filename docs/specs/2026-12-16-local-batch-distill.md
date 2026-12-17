@@ -17,7 +17,7 @@
 | 1 | 原始层永远和今天一样可独立工作（backend: jieba = 派生层空） | **继承，语义更新**（CTO5） | 爬取链路归 `analyzer.backend`（jieba 档）独立成立；派生层批量任务改受**独立开关 `batch_distill.enabled`** 控制（v3 稿的 graph.enabled 在拆分后由本开关承接）——backend 不再是派生层停机开关 |
 | 2 | 派生层是被动资产：写入时花一次钱，查询全部复用 | **变更**（主人已定） | 「写入时」从入库同步改为定时批量（全天每 2 小时，含夜间）；「花钱」变本地零成本 |
 | 4 | DISTILL_PROMPT 字段集合（summary/event_type/entities/key_facts/keywords/sentiment/significance） | **继承**（主人已定） | 本功能字段一个不砍、prompt 基本原样；relations/causal_claims 两字段属功能二，不在本稿 |
-| 5 | 副表设计：news_distilled / news_embeddings，url 键，content_hash 校验 | **继承** | 两表 schema 不动；仅可能新增一张轻量领取表（领取式捞取所需，见 §4.1；图谱表属功能二） |
+| 5 | 副表设计：news_distilled / news_embeddings，url 键，content_hash 校验 | **继承** | 两表 schema 不动；仅可能新增轻量领取表 `distill_claims` 与 `distill_state` 小表（领取/首次启用时刻，见 §4.1/§4.7；图谱表属功能二） |
 | 6 | summary/tags/sentiment 写主表原有列，jieba 兜底，主表永远有值 | **继承，写入方分两段** | 爬取时 jieba 先写；批量 LLM 成功后**字段级 COALESCE 覆盖**——LLM 坏值为 None 时不覆盖 jieba 值（CTO7，主表永不为 NULL） |
 | 7 | 整篇一条 embedding，不切片；embed 文本 = 标题+来源+日期+新摘要 | **继承** | 双向量为 spike 可选项，不改默认 |
 | 8 | embedding 维度与 KNOWLEDGE_EMBEDDING_DIM 同源，换模型 DROP 重建副表 | **继承，范围扩至三表**（CTO16） | 该 DIM 同时定 knowledge_chunks、news_embeddings、**agent_memories** 三表；换 bge-m3（1024 维）须三表同 DROP 重建；维度一律读 env 不写死（`config.yaml:425` 与本机 env 768 不一致的现状如实记录，实施以 env 为准并加启动一致性校验） |
