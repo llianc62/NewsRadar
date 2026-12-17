@@ -39,8 +39,6 @@ def _cleanup(db, *urls):
         with conn.cursor() as cur:
             cur.execute("DELETE FROM failed_tasks "
                         "WHERE context->>'url' LIKE %s", (URL_PREFIX + "%",))
-            cur.execute("DELETE FROM distill_claims WHERE url LIKE %s",
-                        (URL_PREFIX + "%",))
             cur.execute("DELETE FROM news_distilled WHERE url LIKE %s",
                         (URL_PREFIX + "%",))
             cur.execute("DELETE FROM news_embeddings WHERE url LIKE %s",
@@ -437,7 +435,7 @@ class TestCrawlerDistillChain:
                             (url,))
                 assert cur.fetchone()[0] == 0
 
-    def test_distill_failure_counts_and_releases_claim(self, pg_db):
+    def test_distill_failure_counts_failed_without_pre_recording(self, pg_db):
         from news.crawler import Crawler
 
         url = URL_PREFIX + "chain-2"
@@ -457,11 +455,13 @@ class TestCrawlerDistillChain:
         result = crawler.backfill_distilled(pg_db, FailingAnalyzer(), days=30)
         assert result["total"] >= 1
         assert result["failed"] >= 1
-        # 提炼前不再预写 failed_tasks（由 analyzer 语义失败时记录），claim 已释放
+        # 提炼前不再预写 failed_tasks（由 analyzer 语义失败时记录）
         with pg_db.get_conn() as conn:
             with conn.cursor() as cur:
-                cur.execute("SELECT COUNT(*) FROM distill_claims WHERE url = %s",
-                            (url,))
+                cur.execute(
+                    "SELECT COUNT(*) FROM failed_tasks"
+                    " WHERE task_type = 'distill' AND context->>'url' = %s"
+                    " AND status = 'pending'", (url,))
                 assert cur.fetchone()[0] == 0
 
 

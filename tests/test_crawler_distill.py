@@ -219,11 +219,13 @@ def test_retry_distill_failures_propagates_transport_error(crawler, mock_pg):
 class TestBackfillDistilled:
     def test_backfill_uses_injected_analyzer_even_when_backend_jieba(self, crawler, mock_pg):
         # crawler 的 config 无 analyzer 段 → _get_analyzer() 是 JiebaAnalyzer；注入 analyzer 仍必须执行
-        mock_pg.claim_missing_distilled_articles.return_value = []
+        mock_pg.get_missing_distilled_articles.return_value = []
         analyzer = MagicMock(); analyzer.distill_batch.return_value = [VALID_DISTILLED]
         result = crawler.backfill_distilled(mock_pg, analyzer, days=7)
         assert result["total"] == 0
-        mock_pg.claim_missing_distilled_articles.assert_called()
+        mock_pg.get_missing_distilled_articles.assert_called_once_with(
+            days=7, date_from=None, date_to=None,
+            limit=crawler.retry_batch_size, skip_sources=[])
 
     def test_dry_run_returns_estimate_without_distill(self, crawler, mock_pg):
         analyzer = FakeAgentAnalyzer([])
@@ -242,32 +244,32 @@ class TestBackfillDistilled:
         """无窗口无上限 = 无 LIMIT 全库反连接——必须显式拒绝。"""
         with pytest.raises(ValueError, match="limit"):
             crawler.backfill_distilled(mock_pg, FakeAgentAnalyzer([]), date_from="2026-11-01")
-        mock_pg.claim_missing_distilled_articles.assert_not_called()
+        mock_pg.get_missing_distilled_articles.assert_not_called()
 
     def test_explicit_limit_passes_through(self, crawler, mock_pg):
-        mock_pg.claim_missing_distilled_articles.return_value = []
+        mock_pg.get_missing_distilled_articles.return_value = []
         crawler.backfill_distilled(mock_pg, FakeAgentAnalyzer([]), date_from="2026-11-01", limit=123)
-        assert mock_pg.claim_missing_distilled_articles.call_args.kwargs["limit"] == 123
+        kwargs = mock_pg.get_missing_distilled_articles.call_args.kwargs
+        assert kwargs["limit"] == 123 and kwargs["date_from"] == "2026-11-01"
 
-    def test_backfill_claims_applies_and_releases(self, crawler, mock_pg):
+    def test_backfill_applies_and_persists(self, crawler, mock_pg):
         analyzer = FakeAgentAnalyzer([dict(VALID_DISTILLED)])
         rows = [
             {"url": "u1", "title": "t", "source_id": "s",
              "source_type": "rss", "source_name": "n",
              "published_at": None, "content": "c"},
         ]
-        mock_pg.claim_missing_distilled_articles.return_value = rows
+        mock_pg.get_missing_distilled_articles.return_value = rows
         mock_pg.apply_distill_result.return_value = True
         result = crawler.backfill_distilled(mock_pg, analyzer, days=7)
         assert result == {"total": 1, "success": 1, "failed": 0}
         mock_pg.apply_distill_result.assert_called_once_with(
             "u1", hashlib.sha256(b"c").hexdigest(), dict(VALID_DISTILLED))
-        mock_pg.release_distill_claims.assert_called_once_with(["u1"])
         mock_pg.record_failure.assert_not_called()
 
     def test_backfill_semantic_failure_counts_failed_without_record(self, crawler, mock_pg):
         analyzer = FakeAgentAnalyzer([None])
-        mock_pg.claim_missing_distilled_articles.return_value = [
+        mock_pg.get_missing_distilled_articles.return_value = [
             {"url": "u1", "title": "t", "source_id": "s",
              "source_type": "rss", "source_name": "n",
              "published_at": None, "content": "c"}]
@@ -275,41 +277,40 @@ class TestBackfillDistilled:
         assert result == {"total": 1, "success": 0, "failed": 1}
         mock_pg.apply_distill_result.assert_not_called()
         mock_pg.record_failure.assert_not_called()
-        mock_pg.release_distill_claims.assert_called_once_with(["u1"])
 
-    def test_backfill_propagates_transport_error_and_releases_claims(self, crawler, mock_pg):
+    def test_backfill_propagates_transport_error(self, crawler, mock_pg):
         from news.analyzer.agent import DistillTransportError
         analyzer = MagicMock()
         analyzer.distill_batch.side_effect = DistillTransportError("down")
-        mock_pg.claim_missing_distilled_articles.return_value = [
+        mock_pg.get_missing_distilled_articles.return_value = [
             {"url": "u1", "title": "t", "source_name": "s", "published_at": "p", "content": "正文" * 10},
             {"url": "u2", "title": "t", "source_name": "s", "published_at": "p", "content": "正文" * 10},
         ]
         with pytest.raises(DistillTransportError):
             crawler.backfill_distilled(mock_pg, analyzer, days=7)
-        mock_pg.release_distill_claims.assert_called_once_with(["u1", "u2"])
+        assert analyzer.distill_batch.call_count == 1
 
     def test_days_window_passes_batch_limit(self, crawler, mock_pg):
-        mock_pg.claim_missing_distilled_articles.return_value = []
+        mock_pg.get_missing_distilled_articles.return_value = []
         crawler.backfill_distilled(mock_pg, FakeAgentAnalyzer([]), days=7)
-        kwargs = mock_pg.claim_missing_distilled_articles.call_args.kwargs
+        kwargs = mock_pg.get_missing_distilled_articles.call_args.kwargs
+        assert kwargs["days"] == 7
         assert kwargs["limit"] == crawler.retry_batch_size
-        assert "since" in kwargs
 
     def test_backfill_passes_skip_sources_from_config(self, crawler, mock_pg):
         """堵口: backfill 查询必须排除黑名单源,否则省的 token 原样烧回。"""
         crawler._config["analyzer"] = {
             "distill": {"skip_sources": ["中国新闻网", "观察者网"]}}
-        mock_pg.claim_missing_distilled_articles.return_value = []
+        mock_pg.get_missing_distilled_articles.return_value = []
         crawler.backfill_distilled(mock_pg, FakeAgentAnalyzer([]), days=7)
-        kwargs = mock_pg.claim_missing_distilled_articles.call_args.kwargs
+        kwargs = mock_pg.get_missing_distilled_articles.call_args.kwargs
         assert kwargs["skip_sources"] == ["中国新闻网", "观察者网"]
 
     def test_backfill_without_analyzer_config_passes_empty_list(
             self, crawler, mock_pg):
-        mock_pg.claim_missing_distilled_articles.return_value = []
+        mock_pg.get_missing_distilled_articles.return_value = []
         crawler.backfill_distilled(mock_pg, FakeAgentAnalyzer([]), days=7)
-        kwargs = mock_pg.claim_missing_distilled_articles.call_args.kwargs
+        kwargs = mock_pg.get_missing_distilled_articles.call_args.kwargs
         assert kwargs["skip_sources"] == []
 
 

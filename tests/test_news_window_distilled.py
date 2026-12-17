@@ -26,13 +26,26 @@ class TestGetNewsInWindowDistilledOnly:
         sql, _ = capture_sql(mock_cursor)
         assert "d.url IS NOT NULL" not in sql and "LEFT JOIN news_distilled" in sql
 
-    def test_distilled_only_filters_when_since_scopes_old_backlog(self, db, mock_cursor):
-        """真实 distill_stalled 读 since 且历史存量被排除（False）→ 过滤生效。"""
-        mock_cursor.fetchone.side_effect = [("2026-12-16 00:00",), (False,)]
+    def test_distilled_only_filters_when_window_backlog_below_stall(self, db, mock_cursor):
+        """stall 查询按滚动窗口收口（窗口外历史不触发）；无积压 → 过滤生效。"""
+        mock_cursor.fetchone.return_value = (False,)
+        db.get_news_in_window("2026-12-16 09:00", "2026-12-16 12:00",
+                              distilled_only=True)
+        calls = mock_cursor.execute.call_args_list
+        stall_sql, stall_params = calls[0][0][0], calls[0][0][1]
+        assert "a.created_at >= NOW() - make_interval(days => %s)" in stall_sql
+        assert 7 in stall_params
+        sql, _ = capture_sql(mock_cursor)
+        assert "d.url IS NOT NULL" in sql
+
+    def test_distilled_only_falls_back_when_window_backlog_stalled(self, db, mock_cursor):
+        """窗口内积压超阈值（真实 distill_stalled 返回 True）→ 回退 title-only。"""
+        mock_cursor.fetchone.return_value = (True,)
         db.get_news_in_window("2026-12-16 09:00", "2026-12-16 12:00",
                               distilled_only=True)
         sql, _ = capture_sql(mock_cursor)
-        assert "d.url IS NOT NULL" in sql
+        assert "d.url IS NOT NULL" not in sql
+        assert "LEFT JOIN news_distilled" in sql
 
     def test_distilled_only_passes_skip_sources_to_stall_check(self, db, mock_cursor):
         with patch.object(type(db), "distill_stalled", return_value=False) as m:
