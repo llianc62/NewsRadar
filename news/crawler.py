@@ -21,7 +21,6 @@ import random
 import re
 import threading
 import time
-from datetime import datetime, timedelta
 import requests
 from requests.adapters import HTTPAdapter
 
@@ -1463,8 +1462,8 @@ class Crawler:
     ) -> Dict[str, int]:
         """补齐"有正文但无新鲜提炼行"的孤儿（同构 content backfill）。
 
-        非 dry_run 经领取接口互斥领取逐条提炼（语义失败由 analyzer 记
-        failed_tasks）；dry_run 仅反连接计数不 claim 不调 LLM。
+        非 dry_run 按同一滚动窗口读取候选后逐条提炼（无领取表；并发最坏
+        重复调用一次本地 LLM，写库逐篇事务幂等）；dry_run 仅反连接计数不调 LLM。
 
         Raises:
             ValueError: 既无 *days* 窗口又无 *limit*——无上限全库反连接
@@ -1494,20 +1493,12 @@ class Crawler:
             return {"total": len(rows), "estimated_tokens": est,
                     "success": 0, "failed": 0}
 
-        claim_kwargs: Dict[str, Any] = {
-            "limit": self.retry_batch_size if days is not None else limit,
-            "skip_sources": skip_sources,
-        }
-        if days is not None:
-            claim_kwargs["since"] = (
-                datetime.now() - timedelta(days=days)
-            ).strftime("%Y-%m-%d %H:%M:%S")
-        if date_from:
-            claim_kwargs["date_from"] = date_from
-        if date_to:
-            claim_kwargs["date_to"] = date_to
         try:
-            rows = list(pg.claim_missing_distilled_articles(**claim_kwargs))
+            rows = list(pg.get_missing_distilled_articles(
+                days=days, date_from=date_from, date_to=date_to,
+                limit=self.retry_batch_size if days is not None else limit,
+                skip_sources=skip_sources,
+            ))
         except Exception as e:
             print(f"[Crawler] Distill backfill query error (non-fatal): {e}")
             return {"total": 0, "success": 0, "failed": 0}
@@ -1519,8 +1510,6 @@ class Crawler:
         print(f"[Crawler] Backfill: {len(rows)} article(s) without "
               f"fresh distilled row")
         success = failed = 0
-        all_urls = [r.get("url", "") for r in rows]
-        processed = set()
         for row in rows:
             if self._stopping():
                 break
@@ -1528,11 +1517,7 @@ class Crawler:
             try:
                 result = self._distill_article(pg, row, analyzer)
             except DistillTransportError:
-                remaining = [r.get("url", "") for r in rows
-                             if r.get("url", "") not in processed]
-                pg.release_distill_claims(remaining)
                 raise
-            processed.add(url)
             if result is None:
                 failed += 1
                 continue
@@ -1550,7 +1535,6 @@ class Crawler:
                 "_distilled": result,
             }
             self._persist_embeddings([item])
-        pg.release_distill_claims(all_urls)
         return {"total": len(rows), "success": success, "failed": failed}
 
     def retry_failed_tasks(self) -> dict:

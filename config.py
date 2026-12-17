@@ -253,9 +253,7 @@ def _load_batch_distill_config(raw: Dict) -> Dict:
     return {
         "enabled": enabled,
         "interval_min": _to_int(bd.get("interval_min", 120), 120),
-        "since": str(bd.get("since", "") or ""),
         "claim_limit": _to_int(bd.get("claim_limit", 20), 20),
-        "lease_seconds": _to_int(bd.get("lease_seconds", 7200), 7200),
         "stall_threshold_hours": _to_float(
             bd.get("stall_threshold_hours", 3.0), 3.0),
     }

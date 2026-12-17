@@ -1,21 +1,21 @@
 # coding=utf-8
-"""本地批量提炼任务——领取 → 提炼 → 单篇事务 → 向量 / retry / backfill。
+"""本地批量提炼任务——候选读取 → 提炼 → 单篇事务 → 向量 / retry / backfill。
 
 由 daemon 的 ``DistillBatch`` 定时任务驱动（``batch_distill.enabled`` 开关），
 与 ``analyzer.backend`` 解耦：直接构造本地 Ollama 的 :class:`AgentAnalyzer`
-（并发覆盖为 1）。``cli distill`` 的存量回填是同一批函数的独立进程入口，
-与 daemon 靠 ``distill_claims`` 领取互斥。
+（并发覆盖为 1）。``cli distill`` 的存量回填是同一批函数的独立进程入口。
 
-口径区别：claim 循环按 ``distill_state('since')``（默认=注册启用时刻）只领取
-启用之后创建的文章；每轮末尾的 backfill 步传 ``days=failure_retention_days``
-（默认 7）作为安全网，会补领启用前一周内创建但未提炼的文章（历史全量仍需
-CLI 手动回填）。停摆判定同样按 since 收口，历史存量 backlog 不计入。
+无领取表/租约/状态表：CLI 与 daemon 并发最坏重复调用一次本地 LLM；写库是
+逐篇单行事务（``apply_distill_result`` 先 UPDATE 主表再 upsert distilled，
+行锁串行、覆盖写幂等），可接受。
+
+口径：每轮按 ``crawler.failure_retention_days``（默认 7 天）滚动窗口读取候选
+（``get_missing_distilled_articles``），与末尾 backfill 步同口径；更早历史
+不回填（需 CLI 手动）。本轮内存维护已尝试 url 集合，避免同轮重复领取。
 """
 from __future__ import annotations
 
 import copy
-import os
-from datetime import datetime
 from typing import Any, Dict, List
 from urllib.parse import urlparse
 
@@ -24,9 +24,7 @@ from news.analyzer.agent import AgentAnalyzer, DistillTransportError
 DEFAULT_BATCH_CONFIG: dict = {
     "enabled": False,
     "interval_min": 120,
-    "since": "",
     "claim_limit": 20,
-    "lease_seconds": 7200,
     "stall_threshold_hours": 3.0,
 }
 
@@ -132,40 +130,41 @@ class DistillBatchJob:
 
     def _run(self, out: Dict[str, Any]) -> Dict[str, Any]:
         cfg = self._cfg
-        since = cfg.get("since") or self._db.get_or_init_distill_since(
-            datetime.now().isoformat(timespec="seconds"))
         skip_sources = (
             ((self._config.get("analyzer") or {}).get("distill") or {})
             .get("skip_sources") or []
         )
+        window_days = self._failure_retention_days
+        attempted: set = set()
         while not self._stopped():
-            rows = self._db.claim_missing_distilled_articles(
-                limit=cfg["claim_limit"], since=since,
+            rows = self._db.get_missing_distilled_articles(
+                days=window_days, limit=cfg["claim_limit"],
                 skip_sources=skip_sources,
-                lease_seconds=cfg["lease_seconds"],
-                claimed_by=f"daemon:{os.getpid()}",
             )
             if not rows:
                 break
-            out["claimed"] += len(rows)
-            urls = [r.get("url", "") for r in rows]
-            for i, row in enumerate(rows):
+            fresh = [r for r in rows
+                     if r.get("url", "") not in attempted]
+            if not fresh:
+                break
+            out["claimed"] += len(fresh)
+            for row in fresh:
                 if self._stopped():
-                    self._db.release_distill_claims(urls[i:])
                     out["stopped"] = True
                     return out
+                url = row.get("url", "")
+                attempted.add(url)
                 try:
                     result = self._crawler._distill_article(
                         self._db, row, self._analyzer)
                 except DistillTransportError:
-                    self._db.release_distill_claims(urls[i:])
                     out["aborted"] = "transport"
                     return out
                 if result is None:
                     out["failed"] += 1
                     continue
                 ok = self._db.apply_distill_result(
-                    row["url"],
+                    url,
                     self._crawler._content_hash(row.get("content") or ""),
                     result,
                 )
@@ -175,10 +174,6 @@ class DistillBatchJob:
                         [{**row, "_distilled": result}])
                 else:
                     out["skipped"] += 1
-            self._db.release_distill_claims(urls)
-            # 不足一页说明暂无更多待领取（防 Mock 恒定返回同一批导致空转）
-            if len(rows) < cfg["claim_limit"]:
-                break
 
         if self._stopped():
             out["stopped"] = True
@@ -250,12 +245,6 @@ def register_batch_job(
     except ValueError as e:
         out(f"[DistillBatch] 告警: {e}")
         return False
-
-    # 启用时刻即初始化 since（避免注册到首跑之间入库的文章落在 since 之前）；
-    # 显式配置 since 时以配置值为准，与 job/停摆判定同口径。
-    since_default = cfg.get("since") or datetime.now().isoformat(
-        timespec="seconds")
-    db.get_or_init_distill_since(since_default)
 
     async def job():
         runner = DistillBatchJob(
