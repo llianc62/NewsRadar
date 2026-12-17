@@ -66,3 +66,37 @@ def test_load_batch_distill_config_normalizes():
         "since": "", "claim_limit": 20, "lease_seconds": 7200, "stall_threshold_hours": 3.0}
     d = _load_batch_distill_config({"batch_distill": {"enabled": True, "interval_min": "60"}})
     assert d["enabled"] is True and d["interval_min"] == 60
+
+
+def test_registration_initializes_since_at_enable_time(monkeypatch):
+    import news.distill_batch as dbatch
+    from datetime import datetime as real_dt
+
+    class FakeDatetime:
+        @classmethod
+        def now(cls):
+            return real_dt(2026, 12, 17, 10, 0, 0)
+
+    monkeypatch.setattr(dbatch, "datetime", FakeDatetime)
+    s = FakeScheduler()
+    db = MagicMock()
+    assert dbatch.register_batch_job(s, _cfg(), db, MagicMock()) is True
+    db.get_or_init_distill_since.assert_called_once_with("2026-12-17T10:00:00")
+
+
+def test_registration_uses_explicit_configured_since():
+    s = FakeScheduler()
+    db = MagicMock()
+    cfg = _cfg()
+    cfg["batch_distill"] = {
+        "enabled": True, "interval_min": 120, "since": "2026-12-01 00:00"}
+    assert dbatch.register_batch_job(s, cfg, db, MagicMock()) is True
+    db.get_or_init_distill_since.assert_called_once_with("2026-12-01 00:00")
+
+
+def test_disabled_does_not_init_since():
+    s = FakeScheduler()
+    db = MagicMock()
+    cfg = _cfg(); cfg["batch_distill"] = {"enabled": False}
+    assert dbatch.register_batch_job(s, cfg, db, MagicMock()) is False
+    db.get_or_init_distill_since.assert_not_called()
