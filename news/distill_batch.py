@@ -211,3 +211,45 @@ def run_embedding_backfill(pg: Any, crawler: Any, *, limit: int = 50) -> int:
     ]
     crawler._persist_embeddings(items)
     return len(items)
+
+
+def register_batch_job(
+    scheduler, config: dict, db: Any, crawler, *,
+    lock=None, stop_event=None, out=print,
+) -> bool:
+    """校验配置并把 DistillBatch 定时任务注册到 scheduler。
+
+    - enabled=false → 不注册返回 False。
+    - MODELS_DISTILL / base_url / embedding 维度级错误 → 告警并拒绝注册。
+    - ANALYZER_BACKEND 防呆告警只打印不阻断。
+    - analyzer 在注册时构造一次并由 job 闭包复用（配置热改需重启 daemon）。
+    """
+    cfg = load_batch_config(config)
+    if not cfg["enabled"]:
+        return False
+    warnings = validate_batch_config(config)
+    for w in warnings:
+        out(f"[DistillBatch] 告警: {w}")
+    if any("MODELS_DISTILL" in w or "base_url" in w for w in warnings):
+        return False
+
+    dim = (config.get("knowledge") or {}).get("embedding_dim")
+    if dim:
+        err = db.check_embedding_dim(int(dim))
+        if err:
+            out(f"[DistillBatch] 告警: {err}")
+            return False
+
+    try:
+        analyzer = build_batch_analyzer(config, db)
+    except ValueError as e:
+        out(f"[DistillBatch] 告警: {e}")
+        return False
+
+    async def job():
+        runner = DistillBatchJob(
+            config, db, crawler, analyzer, lock=lock, stop_event=stop_event)
+        return await scheduler.run_blocking(crawler, runner.run)
+
+    scheduler.register("DistillBatch", job, interval_min=cfg["interval_min"])
+    return True
