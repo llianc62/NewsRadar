@@ -1741,6 +1741,41 @@ class PostgreSQL:
     # 新闻提炼派生层（news_distilled / news_embeddings）
     # ═════════════════════════════════════════════════════════════════
 
+    def _upsert_distilled_rows(self, cur, rows: List[Dict[str, Any]]) -> int:
+        """在当前事务的 cursor 上批量 UPSERT news_distilled 行。"""
+        data = [
+            (
+                r["url"], r["content_hash"], r.get("summary"),
+                r.get("event_type"),
+                psycopg2.extras.Json(r.get("entities") or []),
+                psycopg2.extras.Json(r.get("key_facts") or []),
+                r.get("significance"), r.get("model"),
+            )
+            for r in rows
+        ]
+        psycopg2.extras.execute_values(
+            cur,
+            """
+            INSERT INTO news_distilled
+                (url, content_hash, summary, event_type,
+                 entities, key_facts, significance, model,
+                 distilled_at)
+            VALUES %s
+            ON CONFLICT (url) DO UPDATE SET
+                content_hash = EXCLUDED.content_hash,
+                summary = EXCLUDED.summary,
+                event_type = EXCLUDED.event_type,
+                entities = EXCLUDED.entities,
+                key_facts = EXCLUDED.key_facts,
+                significance = EXCLUDED.significance,
+                model = EXCLUDED.model,
+                distilled_at = NOW()
+            """,
+            data,
+            template="(%s, %s, %s, %s, %s, %s, %s, %s, NOW())",
+        )
+        return len(data)
+
     def upsert_distilled(self, rows: List[Dict[str, Any]]) -> int:
         """批量写入提炼行，按 url UPSERT（refetch 重提炼就地覆盖）。
 
@@ -1754,40 +1789,47 @@ class PostgreSQL:
         """
         if not rows:
             return 0
-        data = [
-            (
-                r["url"], r["content_hash"], r.get("summary"),
-                r.get("event_type"),
-                psycopg2.extras.Json(r.get("entities") or []),
-                psycopg2.extras.Json(r.get("key_facts") or []),
-                r.get("significance"), r.get("model"),
-            )
-            for r in rows
-        ]
         with self.get_conn() as conn:
             with conn.cursor() as cur:
-                psycopg2.extras.execute_values(
-                    cur,
-                    """
-                    INSERT INTO news_distilled
-                        (url, content_hash, summary, event_type,
-                         entities, key_facts, significance, model,
-                         distilled_at)
-                    VALUES %s
-                    ON CONFLICT (url) DO UPDATE SET
-                        content_hash = EXCLUDED.content_hash,
-                        summary = EXCLUDED.summary,
-                        event_type = EXCLUDED.event_type,
-                        entities = EXCLUDED.entities,
-                        key_facts = EXCLUDED.key_facts,
-                        significance = EXCLUDED.significance,
-                        model = EXCLUDED.model,
-                        distilled_at = NOW()
-                    """,
-                    data,
-                    template="(%s, %s, %s, %s, %s, %s, %s, %s, NOW())",
+                return self._upsert_distilled_rows(cur, rows)
+
+    def apply_distill_result(
+        self, url: str, content_hash: str, result: Dict[str, Any],
+    ) -> bool:
+        """单篇提炼结果事务：hash 守卫 COALESCE 覆盖主表 + upsert distilled。
+
+        守卫 UPDATE 影响 0 行（正文已被 refetch 改写）→ 不写任何表，
+        返回 False，交由下批 content_hash 失配自愈重提炼。
+        """
+        # keywords 坏值被归一为 []——空列表会清空 jieba tags，转 None 走 COALESCE
+        summary_val = result.get("summary") or None
+        tags_val = result.get("keywords") or None
+        sentiment_val = result.get("sentiment")
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """UPDATE news_articles
+                       SET summary = COALESCE(%s, summary),
+                           tags = COALESCE(%s, tags),
+                           sentiment_score = COALESCE(%s, sentiment_score)
+                       WHERE url = %s
+                         AND encode(sha256(convert_to(left(content, 4000), 'UTF8')), 'hex') = %s
+                       RETURNING id""",
+                    (summary_val, tags_val, sentiment_val, url, content_hash),
                 )
-        return len(data)
+                if cur.fetchone() is None:
+                    return False
+                self._upsert_distilled_rows(cur, [{
+                    "url": url,
+                    "content_hash": content_hash,
+                    "summary": result.get("summary"),
+                    "event_type": result.get("event_type"),
+                    "entities": result.get("entities") or [],
+                    "key_facts": result.get("key_facts") or [],
+                    "significance": result.get("significance"),
+                    "model": result.get("model"),
+                }])
+                return True
 
     def upsert_news_embeddings(self, rows: List[Tuple[str, Any]]) -> int:
         """批量写入整篇新闻向量，按 url UPSERT。
