@@ -127,7 +127,8 @@ class TestInitSchema:
         # + agent_definitions + agent_knowledge (Role System)
         # + memory_extract_cursor（记忆提炼游标）
         # + news_distilled + news_embeddings（新闻提炼派生层）
-        assert len(ddl_calls) == 9
+        # + distill_claims + distill_state（本地批量提炼领取/状态）
+        assert len(ddl_calls) == 11
         assert any("memory_extract_cursor" in s for s in ddl_calls)
         assert any("agent_sessions" in s for s in ddl_calls)
         assert any("agent_messages" in s for s in ddl_calls)
@@ -137,6 +138,8 @@ class TestInitSchema:
         assert any("agent_knowledge" in s for s in ddl_calls)
         assert any("news_distilled" in s for s in ddl_calls)
         assert any("news_embeddings" in s for s in ddl_calls)
+        assert any("distill_claims" in s for s in ddl_calls)
+        assert any("distill_state" in s for s in ddl_calls)
 
 
 class TestRunMigrations:
