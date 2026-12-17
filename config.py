@@ -250,10 +250,13 @@ def _load_batch_distill_config(raw: Dict) -> Dict:
         except (TypeError, ValueError):
             return default
 
+    raw_effort = bd.get("reasoning_effort", "none")
     return {
         "enabled": enabled,
         "interval_min": _to_int(bd.get("interval_min", 120), 120),
         "claim_limit": _to_int(bd.get("claim_limit", 20), 20),
+        "reasoning_effort": (
+            "none" if raw_effort is None else str(raw_effort).strip()),
         "stall_threshold_hours": _to_float(
             bd.get("stall_threshold_hours", 3.0), 3.0),
     }

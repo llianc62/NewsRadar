@@ -112,7 +112,7 @@ flowchart LR
 
 - **候选**（12-17 按主人追问补全）：`qwen3:8b` 起步（16GB 机器 q4 ~5GB，质量/速度锚点）；`qwen3:4b`（~2.5-3GB、速度约 2 倍——提速/准实时候选，须过同一质量门）；`qwen2.5:14b` q4 / `qwen3:14b` q4（~9GB 上限档，8b 质量不够时重测档）；`glm4:9b` 中文备选。Ollama 库现成（12-17 实测）：qwen3 0.6b/1.7b/4b/8b/14b/32b、glm4:9b、qwen2.5 全系。≤1.7b 超小档不列入（significance/sentiment/实体规范化质量下限以下）。**spike 把 4b/8b 两档都过同一套七道门**——数据出来后按「过门的最快档」定模型与批量间隔（`interval_min` 本就是配置项：120 默认，可调 60 做小时级准实时，见 §4.1）。
 - **qwen4 调研结论（12-16 抓 ollama.com 库页）**：`qwen4:35b-a3b` 存在（Apache 2.0，MoE 35B 总参/3B 激活，1M context，Text+Image），量化档体积**远超 16 GB 内存**——Ollama 库页 tag 标注 37 GB（nvfp4 36 GB，bf16 114 GB），公开量化资料普遍报约 20-22 GB（口径未核实）；**无论按哪个口径 16 GB 机器都装不下，本期不采用**。「更省资源」指每 token 计算量（3B 激活），内存并未变省。配置保持 `MODELS_DISTILL_MODEL` 一行 env 切换：未来换机或出现能装进 16GB 的 qwen4 档即可切换。
-- 具体 tag 与实测耗时/内存以 spike 实拉实测为准。**调用须关闭 qwen3 的 thinking 模式**（否则 thinking token 把输出撑大数倍、拖慢批量；Ollama 侧 `think=false` 或 prompt 内 `/no_think`，实施时定）——spike 实测时确认。
+- 具体 tag 与实测耗时/内存以 spike 实拉实测为准。**调用须关闭 qwen3 的 thinking 模式**（否则 thinking token 把输出撑大数倍、拖慢批量）：spike 实测 `/no_think` 文本提示与顶层 `think:false` 均无效，唯一有效方式是向 Ollama OpenAI 兼容端点传 `reasoning_effort="none"`。生产落地为 `batch_distill.reasoning_effort`（默认 `"none"`）；`build_batch_analyzer` 把它写入 batch 用的 `analyzer.distill.reasoning_effort`，`AgentAnalyzer` 构造 `OpenAIClient` 时非空才作为 `reasoning_effort` 参数传入（空串 `""` 表示不传，换非 thinking 模型/云端回滚路径不受影响）。
 
 ### 4.3 提炼契约重构（CTO4，阻塞项——功能二接入缝）
 

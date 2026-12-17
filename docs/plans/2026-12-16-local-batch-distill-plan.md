@@ -503,11 +503,11 @@ git commit -m "refactor: 提炼契约拆分——apply_distill_result 事务入�
 **Interfaces:**
 - Consumes: Task 2 的五个 `PostgreSQL` 方法；Task 3 `DistillTransportError`；Task 4 `Crawler._distill_article/_retry_distill_failures/backfill_distilled/_persist_embeddings/_content_hash` 与 `PostgreSQL.apply_distill_result`；`AgentAnalyzer`（`news/analyzer/agent.py:69`）。
 - Produces（Task 6/8 依赖，签名一字不差）:
-  - `DEFAULT_BATCH_CONFIG: dict` = `{"enabled": False, "interval_min": 120, "claim_limit": 20, "stall_threshold_hours": 3.0}`（无 since/lease_seconds）
+  - `DEFAULT_BATCH_CONFIG: dict` = `{"enabled": False, "interval_min": 120, "claim_limit": 20, "reasoning_effort": "none", "stall_threshold_hours": 3.0}`（无 since/lease_seconds）
   - `load_batch_config(config: dict) -> dict` —— `config.get("batch_distill", {})` 与默认值合并（缺键取默认）。
   - `validate_batch_config(config: dict) -> List[str]` —— 返回告警/错误字符串列表：`MODELS_DISTILL` 缺 model/api_key（含 `"MODELS_DISTILL"`）；base_url 非 localhost/127.0.0.1（含 `"base_url"`）；`enabled` 且 `config["analyzer"]["backend"] == "agent"`（含 `"ANALYZER_BACKEND"`）。
   - `is_local_base_url(base_url: str) -> bool` —— 解析 host 为 `localhost`/`127.0.0.1`/`::1` 为 True。
-  - `build_batch_analyzer(config: dict, db=None) -> AgentAnalyzer` —— 缺配置或非本地 base_url 抛 `ValueError`（信息里带 `MODELS_DISTILL` 或 `base_url`）。**并发覆盖为 1**：构造时用 `config` 深拷贝把 `analyzer.distill.max_concurrency` 设 1 后再传（不改调用方原 dict）。
+  - `build_batch_analyzer(config: dict, db=None) -> AgentAnalyzer` —— 缺配置或非本地 base_url 抛 `ValueError`（信息里带 `MODELS_DISTILL` 或 `base_url`）。**并发覆盖为 1**：构造时用 `config` 深拷贝把 `analyzer.distill.max_concurrency` 设 1，并把 `load_batch_config(config)["reasoning_effort"]`（默认 `"none"`，空串表示不传）写入 `analyzer.distill.reasoning_effort` 后再传（不改调用方原 dict）。
   - `class DistillBatchJob:` `__init__(self, config: dict, db: Any, crawler: Any, analyzer: Any, *, lock=None, stop_event=None) -> None`；`run(self) -> Dict[str, Any]`（键：`claimed/success/failed/embeddings/aborted/stopped/skipped`）。**停机信号用显式 `stop_event` 参数**（`threading.Event`，`_stopped()` = `bool(self._stop_event and self._stop_event.is_set())`），**不用 `crawler._stopping()`**——否则测试 MagicMock 的 truthy 属性会把 job 当停机（CTO 阻塞 5）。
   - `run_embedding_backfill(pg: Any, crawler: Any, *, limit: int = 50) -> int`
 
@@ -535,7 +535,7 @@ class TestConfig:
         cfg = dbatch.load_batch_config({})
         assert cfg == {
             "enabled": False, "interval_min": 120, "claim_limit": 20,
-            "stall_threshold_hours": 3.0,
+            "reasoning_effort": "none", "stall_threshold_hours": 3.0,
         }
         assert "since" not in cfg and "lease_seconds" not in cfg
 
@@ -778,7 +778,7 @@ def test_dim_mismatch_blocks_registration(capsys):
 def test_load_batch_distill_config_normalizes():
     from config import _load_batch_distill_config
     assert _load_batch_distill_config({}) == {"enabled": False, "interval_min": 120,
-        "claim_limit": 20, "stall_threshold_hours": 3.0}
+        "claim_limit": 20, "reasoning_effort": "none", "stall_threshold_hours": 3.0}
     d = _load_batch_distill_config({"batch_distill": {"enabled": True, "interval_min": "60"}})
     assert d["enabled"] is True and d["interval_min"] == 60
 ```
@@ -796,9 +796,10 @@ batch_distill:
   enabled: false          # 本地批量提炼开关（部署时设 true；回滚即设回 false）
   interval_min: 120       # 批量间隔（分钟；spike 可定稿调整，如 60）
   claim_limit: 20         # 每页读取候选篇数（滚动窗口见 crawler.failure_retention_days）
+  reasoning_effort: "none"  # qwen3 关 thinking 的 Ollama OpenAI 端点参数（spike 实测唯一有效方式）；换非 thinking 模型可设 "" 不传
   stall_threshold_hours: 3.0  # 推送停摆回退阈值（小时）
 ```
-`config.py`（CTO 阻塞 1）：新增 `_load_batch_distill_config(raw: dict) -> dict` 归一化（enabled bool / interval_min int / claim_limit int / stall_threshold_hours float，缺省同上表默认；无 since/lease_seconds），并在 `load_config` 返回 dict（`config.py:394-404`）加一项 `"batch_distill": _load_batch_distill_config(raw),`。验证：`uv run python -c "from config import load_config; print(load_config('config/config.yaml')['batch_distill'])"` 打印出该 dict。
+`config.py`（CTO 阻塞 1）：新增 `_load_batch_distill_config(raw: dict) -> dict` 归一化（enabled bool / interval_min int / claim_limit int / reasoning_effort str 默认 "none"（空串允许）/ stall_threshold_hours float，缺省同上表默认；无 since/lease_seconds），并在 `load_config` 返回 dict（`config.py:394-404`）加一项 `"batch_distill": _load_batch_distill_config(raw),`。验证：`uv run python -c "from config import load_config; print(load_config('config/config.yaml')['batch_distill'])"` 打印出该 dict。
 `news/distill_batch.py` 加 `register_batch_job`（按 Interfaces 描述，含 `print` 告警文案句号说明）。
 `main.py`：`run()` 第 5 步注册 `Crawl`/`Sync` 之后加：
 ```python

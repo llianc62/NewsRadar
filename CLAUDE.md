@@ -200,7 +200,7 @@ All fetchers return `list[dict]` — flat list of standardised item dicts. Failu
 - **Sentiment**: jieba tokenization + 4 dictionaries (positive/negative/negation/degree), tanh mapping to 0-100.
 - **Keywords**: TF-IDF with custom IDF corpus from DB articles, TextRank fallback with POS filtering.
 
-Config: `analyzer.enabled: true/false`, `analyzer.backend: jieba | agent`（只管爬取链路；yaml 默认 `jieba`（CI 无 env）；本地 `.env` 设 `ANALYZER_BACKEND=agent` 仅回滚云端逐篇提炼时用，agent 档需 `MODELS_DISTILL_*`，缺配置 fail fast）；派生层批量提炼受独立开关 `batch_distill.enabled` 控制（`batch_distill.interval_min` 默认 120、本地 Ollama、spike 定档 `qwen3:8b`）；`batch_distill.enabled=true` 且 `analyzer.backend=agent` 仍生效时启动告警（防漏删 `ANALYZER_BACKEND` 覆盖）；降级三层见 [docs/agent/news-distillation.md](docs/agent/news-distillation.md) §5）。
+Config: `analyzer.enabled: true/false`, `analyzer.backend: jieba | agent`（只管爬取链路；yaml 默认 `jieba`（CI 无 env）；本地 `.env` 设 `ANALYZER_BACKEND=agent` 仅回滚云端逐篇提炼时用，agent 档需 `MODELS_DISTILL_*`，缺配置 fail fast）；派生层批量提炼受独立开关 `batch_distill.enabled` 控制（`batch_distill.interval_min` 默认 120、本地 Ollama、spike 定档 `qwen3:8b`、`batch_distill.reasoning_effort` 默认 `none` 用于关 qwen3 thinking，换非 thinking 模型可设 `""` 不传）；`batch_distill.enabled=true` 且 `analyzer.backend=agent` 仍生效时启动告警（防漏删 `ANALYZER_BACKEND` 覆盖）；降级三层见 [docs/agent/news-distillation.md](docs/agent/news-distillation.md) §5）。
 
 ### Web frontend (详见 [docs/web.md](docs/web.md))
 
@@ -532,7 +532,7 @@ hub._clients["default"] = mock_client  # 注入 mock
 
 1. `ollama pull qwen3:8b`
 2. `.env` 删除 `ANALYZER_BACKEND=agent` 行，设 `MODELS_DISTILL_BASE_URL=http://localhost:11434/v1`、`MODELS_DISTILL_MODEL=qwen3:8b`、`MODELS_DISTILL_API_KEY=ollama`
-3. `config/config.yaml` 设 `batch_distill.enabled: true`
+3. `config/config.yaml` 设 `batch_distill.enabled: true`（`reasoning_effort` 默认 `none` 关 qwen3 thinking；非 thinking 模型可设 `""`）
 4. 重启 daemon（注册 `DistillBatch`，每 120 分钟）；回滚 = `batch_distill.enabled: false` + 恢复 `.env` 的 `ANALYZER_BACKEND=agent` 行
 5. 首跑观察：首轮结束后看日志 `success>0`（若 `aborted` 整轮中止，检查模型是否已 pull / Ollama 可达；模型未 pull 的 404/429 归传输级熔断，不记单篇失败）
 

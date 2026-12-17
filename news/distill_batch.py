@@ -25,6 +25,7 @@ DEFAULT_BATCH_CONFIG: dict = {
     "enabled": False,
     "interval_min": 120,
     "claim_limit": 20,
+    "reasoning_effort": "none",
     "stall_threshold_hours": 3.0,
 }
 
@@ -33,6 +34,9 @@ def load_batch_config(config: dict) -> dict:
     """``config["batch_distill"]`` 与默认值合并（缺键取默认）。"""
     merged = dict(DEFAULT_BATCH_CONFIG)
     merged.update((config or {}).get("batch_distill") or {})
+    raw_effort = merged.get("reasoning_effort", "none")
+    merged["reasoning_effort"] = (
+        "none" if raw_effort is None else str(raw_effort).strip())
     return merged
 
 
@@ -91,6 +95,7 @@ def build_batch_analyzer(config: dict, db=None) -> AgentAnalyzer:
         distill_cfg = {}
         batch_cfg["analyzer"]["distill"] = distill_cfg
     distill_cfg["max_concurrency"] = 1
+    distill_cfg["reasoning_effort"] = load_batch_config(config)["reasoning_effort"]
     return AgentAnalyzer(batch_cfg, db=db)
 
 
