@@ -26,6 +26,14 @@ class TestGetNewsInWindowDistilledOnly:
         sql, _ = capture_sql(mock_cursor)
         assert "d.url IS NOT NULL" not in sql and "LEFT JOIN news_distilled" in sql
 
+    def test_distilled_only_filters_when_since_scopes_old_backlog(self, db, mock_cursor):
+        """真实 distill_stalled 读 since 且历史存量被排除（False）→ 过滤生效。"""
+        mock_cursor.fetchone.side_effect = [("2026-12-16 00:00",), (False,)]
+        db.get_news_in_window("2026-12-16 09:00", "2026-12-16 12:00",
+                              distilled_only=True)
+        sql, _ = capture_sql(mock_cursor)
+        assert "d.url IS NOT NULL" in sql
+
     def test_distilled_only_passes_skip_sources_to_stall_check(self, db, mock_cursor):
         with patch.object(type(db), "distill_stalled", return_value=False) as m:
             db.get_news_in_window("2026-12-16 09:00", "2026-12-16 12:00",

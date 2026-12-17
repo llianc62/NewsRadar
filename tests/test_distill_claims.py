@@ -94,3 +94,24 @@ class TestStalledAndMissingEmbeddings:
         sql, params = capture_sql(mock_cursor)
         assert "news_distilled" in sql and "news_embeddings" in sql
         assert "NOT EXISTS" in sql and 10 in params
+
+
+class TestDistillStalledSinceScope:
+    def test_distill_stalled_applies_since_from_state(self, db, mock_cursor):
+        """停摆积压只统计 distill_state('since') 之后创建的文章（与 claim 同口径）。"""
+        mock_cursor.fetchone.side_effect = [("2026-12-16 00:00",), (False,)]
+        assert db.distill_stalled(3.0, skip_sources=["观察者网"]) is False
+        first_sql = mock_cursor.execute.call_args_list[0][0][0]
+        assert "SELECT value FROM distill_state WHERE key = 'since'" in first_sql
+        sql, params = capture_sql(mock_cursor)
+        assert "a.created_at >= %s" in sql
+        assert "2026-12-16 00:00" in params
+        assert 3.0 in params and "观察者网" in str(params)
+
+    def test_distill_stalled_without_since_keeps_legacy_scope(self, db, mock_cursor):
+        """distill_state 尚未初始化时保持旧口径：不加 since 条件。"""
+        mock_cursor.fetchone.side_effect = [None, (True,)]
+        assert db.distill_stalled(3.0) is True
+        sql, params = capture_sql(mock_cursor)
+        assert "a.created_at >= %s" not in sql
+        assert 3.0 in params

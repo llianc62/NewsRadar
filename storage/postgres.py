@@ -2088,7 +2088,12 @@ class PostgreSQL:
         threshold_hours: float,
         skip_sources: Optional[List[str]] = None,
     ) -> bool:
-        """是否存在超阈值的未提炼积压（停摆信号，排除 skip_sources 黑名单源）。"""
+        """是否存在超阈值的未提炼积压（停摆信号，排除 skip_sources 黑名单源）。
+
+        积压只统计 ``distill_state('since')`` 之后创建的文章（与 claim
+        循环同口径 ``a.created_at >= since``），否则历史存量 backlog 会让
+        停摆判定永远为 True；尚未初始化 since 时保持旧口径（不加该条件）。
+        """
         conds = [
             "a.content IS NOT NULL",
             "a.content != ''",
@@ -2098,19 +2103,26 @@ class PostgreSQL:
         if skip_sources:
             conds.append("a.source_name != ALL(%s)")
             params.append(list(skip_sources))
-        sql = f"""
-            SELECT EXISTS(
-                SELECT 1 FROM news_articles a
-                WHERE {" AND ".join(conds)}
-                  AND NOT EXISTS (
-                      SELECT 1 FROM news_distilled d
-                      WHERE d.url = a.url AND d.content_hash = encode(
-                          sha256(convert_to(left(a.content, 4000), 'UTF8')), 'hex'))
-                  AND COALESCE(a.published_at, a.created_at)
-                      < NOW() - make_interval(hours => %s))"""
-        params.append(threshold_hours)
         with self.get_conn() as conn:
             with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT value FROM distill_state WHERE key = 'since'")
+                row = cur.fetchone()
+                since = row[0] if row else None
+                if since:
+                    conds.append("a.created_at >= %s")
+                    params.append(since)
+                sql = f"""
+                    SELECT EXISTS(
+                        SELECT 1 FROM news_articles a
+                        WHERE {" AND ".join(conds)}
+                          AND NOT EXISTS (
+                              SELECT 1 FROM news_distilled d
+                              WHERE d.url = a.url AND d.content_hash = encode(
+                                  sha256(convert_to(left(a.content, 4000), 'UTF8')), 'hex'))
+                          AND COALESCE(a.published_at, a.created_at)
+                              < NOW() - make_interval(hours => %s))"""
+                params.append(threshold_hours)
                 cur.execute(sql, tuple(params))
                 row = cur.fetchone()
                 return bool(row and row[0])

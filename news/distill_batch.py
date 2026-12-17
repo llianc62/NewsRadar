@@ -5,6 +5,11 @@
 与 ``analyzer.backend`` 解耦：直接构造本地 Ollama 的 :class:`AgentAnalyzer`
 （并发覆盖为 1）。``cli distill`` 的存量回填是同一批函数的独立进程入口，
 与 daemon 靠 ``distill_claims`` 领取互斥。
+
+口径区别：claim 循环按 ``distill_state('since')``（默认=注册启用时刻）只领取
+启用之后创建的文章；每轮末尾的 backfill 步传 ``days=failure_retention_days``
+（默认 7）作为安全网，会补领启用前一周内创建但未提炼的文章（历史全量仍需
+CLI 手动回填）。停摆判定同样按 since 收口，历史存量 backlog 不计入。
 """
 from __future__ import annotations
 
@@ -245,6 +250,12 @@ def register_batch_job(
     except ValueError as e:
         out(f"[DistillBatch] 告警: {e}")
         return False
+
+    # 启用时刻即初始化 since（避免注册到首跑之间入库的文章落在 since 之前）；
+    # 显式配置 since 时以配置值为准，与 job/停摆判定同口径。
+    since_default = cfg.get("since") or datetime.now().isoformat(
+        timespec="seconds")
+    db.get_or_init_distill_since(since_default)
 
     async def job():
         runner = DistillBatchJob(
