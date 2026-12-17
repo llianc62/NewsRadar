@@ -195,3 +195,15 @@ def test_analyzer_backend_missing_in_yaml_defaults_to_jieba(tmp_path, monkeypatc
 def test_production_yaml_analyzer_backend_defaults_to_jieba(monkeypatch):
     monkeypatch.delenv("ANALYZER_BACKEND", raising=False)
     assert load_config("config/config.yaml")["analyzer"]["backend"] == "jieba"
+
+
+# ── batch_distill 段加载（本地批量提炼开关） ──────────────────────
+
+def test_batch_distill_config_loaded_from_production_yaml():
+    """回归:load_config 必须回传 batch_distill 段,否则批量任务永不注册。"""
+    cfg = load_config("config/config.yaml")["batch_distill"]
+    assert cfg == {
+        "enabled": False, "interval_min": 120, "since": "",
+        "claim_limit": 20, "lease_seconds": 7200,
+        "stall_threshold_hours": 3.0,
+    }
