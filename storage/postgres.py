@@ -1680,6 +1680,9 @@ class PostgreSQL:
         self, start: str, end: str, limit: int = 30,
         *, source_id_blacklist: Optional[List[str]] = None,
         include_distilled: bool = True,
+        distilled_only: bool = False,
+        stall_threshold_hours: float = 3.0,
+        stall_skip_sources: Optional[List[str]] = None,
     ) -> List[Dict[str, Any]]:
         """时间窗口内的新闻（通用读路径，微信定时推送等调用方共用）。
 
@@ -1690,6 +1693,8 @@ class PostgreSQL:
         新鲜提炼行（content_hash 水合，stale 行不泄漏），附加
         ``distill_summary / event_type / key_facts`` 三列；无提炼行的
         条目照常返回（提炼字段为 NULL）。
+        *distilled_only* 仅返回有新鲜提炼行的条目；若检测到提炼停摆
+        （积压超过 *stall_threshold_hours*）则自动回退 title-only。
         """
         conditions = [
             "COALESCE(crawled_at, created_at) >= %s",
@@ -1699,11 +1704,14 @@ class PostgreSQL:
         if source_id_blacklist:
             conditions.append("NOT (source_id = ANY(%s))")
             params.append(list(source_id_blacklist))
+        if distilled_only and not self.distill_stalled(
+                stall_threshold_hours, skip_sources=stall_skip_sources):
+            conditions.append("d.url IS NOT NULL")
 
         distilled_cols = (", d.summary AS distill_summary"
                           ", d.event_type, d.key_facts"
                           ) if include_distilled else ""
-        join = _DISTILLED_FRESH_LEFT if include_distilled else ""
+        join = _DISTILLED_FRESH_LEFT if (include_distilled or distilled_only) else ""
 
         with self.get_conn() as conn:
             with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
@@ -1727,6 +1735,41 @@ class PostgreSQL:
     # 新闻提炼派生层（news_distilled / news_embeddings）
     # ═════════════════════════════════════════════════════════════════
 
+    def _upsert_distilled_rows(self, cur, rows: List[Dict[str, Any]]) -> int:
+        """在当前事务的 cursor 上批量 UPSERT news_distilled 行。"""
+        data = [
+            (
+                r["url"], r["content_hash"], r.get("summary"),
+                r.get("event_type"),
+                psycopg2.extras.Json(r.get("entities") or []),
+                psycopg2.extras.Json(r.get("key_facts") or []),
+                r.get("significance"), r.get("model"),
+            )
+            for r in rows
+        ]
+        psycopg2.extras.execute_values(
+            cur,
+            """
+            INSERT INTO news_distilled
+                (url, content_hash, summary, event_type,
+                 entities, key_facts, significance, model,
+                 distilled_at)
+            VALUES %s
+            ON CONFLICT (url) DO UPDATE SET
+                content_hash = EXCLUDED.content_hash,
+                summary = EXCLUDED.summary,
+                event_type = EXCLUDED.event_type,
+                entities = EXCLUDED.entities,
+                key_facts = EXCLUDED.key_facts,
+                significance = EXCLUDED.significance,
+                model = EXCLUDED.model,
+                distilled_at = NOW()
+            """,
+            data,
+            template="(%s, %s, %s, %s, %s, %s, %s, %s, NOW())",
+        )
+        return len(data)
+
     def upsert_distilled(self, rows: List[Dict[str, Any]]) -> int:
         """批量写入提炼行，按 url UPSERT（refetch 重提炼就地覆盖）。
 
@@ -1740,40 +1783,47 @@ class PostgreSQL:
         """
         if not rows:
             return 0
-        data = [
-            (
-                r["url"], r["content_hash"], r.get("summary"),
-                r.get("event_type"),
-                psycopg2.extras.Json(r.get("entities") or []),
-                psycopg2.extras.Json(r.get("key_facts") or []),
-                r.get("significance"), r.get("model"),
-            )
-            for r in rows
-        ]
         with self.get_conn() as conn:
             with conn.cursor() as cur:
-                psycopg2.extras.execute_values(
-                    cur,
-                    """
-                    INSERT INTO news_distilled
-                        (url, content_hash, summary, event_type,
-                         entities, key_facts, significance, model,
-                         distilled_at)
-                    VALUES %s
-                    ON CONFLICT (url) DO UPDATE SET
-                        content_hash = EXCLUDED.content_hash,
-                        summary = EXCLUDED.summary,
-                        event_type = EXCLUDED.event_type,
-                        entities = EXCLUDED.entities,
-                        key_facts = EXCLUDED.key_facts,
-                        significance = EXCLUDED.significance,
-                        model = EXCLUDED.model,
-                        distilled_at = NOW()
-                    """,
-                    data,
-                    template="(%s, %s, %s, %s, %s, %s, %s, %s, NOW())",
+                return self._upsert_distilled_rows(cur, rows)
+
+    def apply_distill_result(
+        self, url: str, content_hash: str, result: Dict[str, Any],
+    ) -> bool:
+        """单篇提炼结果事务：hash 守卫 COALESCE 覆盖主表 + upsert distilled。
+
+        守卫 UPDATE 影响 0 行（正文已被 refetch 改写）→ 不写任何表，
+        返回 False，交由下批 content_hash 失配自愈重提炼。
+        """
+        # keywords 坏值被归一为 []——空列表会清空 jieba tags，转 None 走 COALESCE
+        summary_val = result.get("summary") or None
+        tags_val = result.get("keywords") or None
+        sentiment_val = result.get("sentiment")
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """UPDATE news_articles
+                       SET summary = COALESCE(%s, summary),
+                           tags = COALESCE(%s, tags),
+                           sentiment_score = COALESCE(%s, sentiment_score)
+                       WHERE url = %s
+                         AND encode(sha256(convert_to(left(content, 4000), 'UTF8')), 'hex') = %s
+                       RETURNING id""",
+                    (summary_val, tags_val, sentiment_val, url, content_hash),
                 )
-        return len(data)
+                if cur.fetchone() is None:
+                    return False
+                self._upsert_distilled_rows(cur, [{
+                    "url": url,
+                    "content_hash": content_hash,
+                    "summary": result.get("summary"),
+                    "event_type": result.get("event_type"),
+                    "entities": result.get("entities") or [],
+                    "key_facts": result.get("key_facts") or [],
+                    "significance": result.get("significance"),
+                    "model": result.get("model"),
+                }])
+                return True
 
     def upsert_news_embeddings(self, rows: List[Tuple[str, Any]]) -> int:
         """批量写入整篇新闻向量，按 url UPSERT。
@@ -1887,6 +1937,97 @@ class PostgreSQL:
                         "title": r[4],
                         "published_at": str(r[5]) if r[5] else "",
                         "content": r[6] or "",
+                    }
+                    for r in rows
+                ]
+
+    def distill_stalled(
+        self,
+        threshold_hours: float,
+        skip_sources: Optional[List[str]] = None,
+        window_days: float = 7,
+    ) -> bool:
+        """是否存在超阈值的未提炼积压（停摆信号，排除 skip_sources 黑名单源）。
+
+        只统计 ``window_days`` 滚动窗口内创建的文章（与候选读取/回填同口径），
+        避免历史存量 backlog 让停摆判定永远为 True。
+        """
+        conds = [
+            "a.content IS NOT NULL",
+            "a.content != ''",
+            "COALESCE(a.url, '') != ''",
+            "a.created_at >= NOW() - make_interval(days => %s)",
+        ]
+        params: List[Any] = [window_days]
+        if skip_sources:
+            conds.append("a.source_name != ALL(%s)")
+            params.append(list(skip_sources))
+        sql = f"""
+            SELECT EXISTS(
+                SELECT 1 FROM news_articles a
+                WHERE {" AND ".join(conds)}
+                  AND NOT EXISTS (
+                      SELECT 1 FROM news_distilled d
+                      WHERE d.url = a.url AND d.content_hash = encode(
+                          sha256(convert_to(left(a.content, 4000), 'UTF8')), 'hex'))
+                  AND COALESCE(a.published_at, a.created_at)
+                      < NOW() - make_interval(hours => %s))"""
+        params.append(threshold_hours)
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, tuple(params))
+                row = cur.fetchone()
+                return bool(row and row[0])
+
+    def check_embedding_dim(self, expected_dim: int) -> Optional[str]:
+        """校验 news_embeddings.embedding 列维度；一致或表不存在返回 None。"""
+        try:
+            with self.get_conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT format_type(atttypid, atttypmod) "
+                        "FROM pg_attribute "
+                        "WHERE attrelid = 'news_embeddings'::regclass "
+                        "AND attname = 'embedding' AND NOT attisdropped")
+                    row = cur.fetchone()
+        except psycopg2.Error:
+            return None
+        if not row:
+            return None
+        col_type = row[0] or ""
+        m = re.match(r"vector\((\d+)\)", str(col_type))
+        if m and int(m.group(1)) != expected_dim:
+            return (
+                f"news_embeddings.embedding 列维度过期：库中 {col_type}，"
+                f"配置 embedding_dim={expected_dim}——换 embedding 模型须 "
+                f"DROP 重建三表")
+        return None
+
+    def get_missing_embedding_articles(self, limit: int) -> List[Dict[str, Any]]:
+        """有新鲜提炼行但缺向量的文章（反连接补齐用）。"""
+        sql = """
+            SELECT a.url, a.title, a.source_name, a.published_at, a.content,
+                   d.summary
+            FROM news_articles a
+            JOIN news_distilled d ON d.url = a.url
+              AND d.content_hash = encode(
+                  sha256(convert_to(left(a.content, 4000), 'UTF8')), 'hex')
+            WHERE NOT EXISTS (
+                SELECT 1 FROM news_embeddings e WHERE e.url = a.url)
+            ORDER BY d.distilled_at ASC
+            LIMIT %s"""
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, (limit,))
+                rows = cur.fetchall()
+                return [
+                    {
+                        "url": r[0],
+                        "title": r[1],
+                        "source_name": r[2],
+                        "published_at": str(r[3]) if r[3] else "",
+                        "content": r[4] or "",
+                        "summary": r[5] or "",
                     }
                     for r in rows
                 ]

@@ -56,9 +56,16 @@ def distill(
     db.connect()
     db.init_schema()
     try:
+        from news.distill_batch import build_batch_analyzer
         crawler = Crawler(config, pg_db=db)
+        try:
+            analyzer = build_batch_analyzer(config, db)
+        except ValueError as e:
+            raise ValueError(
+                f"cli distill 需要本地 Ollama 提炼配置（MODELS_DISTILL_* 指向 "
+                f"localhost 且 batch_distill 段存在）；当前配置不可用：{e}") from e
         result = crawler.backfill_distilled(
-            db, date_from=start or None, date_to=end or None,
+            db, analyzer, date_from=start or None, date_to=end or None,
             limit=limit, dry_run=dry_run)
     finally:
         db.close()

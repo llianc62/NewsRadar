@@ -403,15 +403,31 @@ class TestCrawlerDistillChain:
                 return [dict(distilled)]
 
         crawler = Crawler(config, pg_db=pg_db)
-        crawler._analyzer = FakeAgentAnalyzer()
-        assert crawler._distill_article(pg_db, {
+        analyzer = FakeAgentAnalyzer()
+        row = {
             "url": url, "title": "链路标题", "source_name": "集成测试",
             "published_at": None, "content": "链路正文内容",
-        }) is True
+        }
+        result = crawler._distill_article(pg_db, row, analyzer)
+        assert result == distilled
+        # 提炼层不落库；单篇事务入口写入 distilled + COALESCE 覆盖主表
+        with pg_db.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT COUNT(*) FROM news_distilled WHERE url = %s",
+                            (url,))
+                assert cur.fetchone()[0] == 0
+        assert pg_db.apply_distill_result(
+            url, hashlib.sha256("链路正文内容".encode()).hexdigest(),
+            result) is True
 
         # news_distilled 已写入且 hash 匹配 → 反连接不再捞到
         rows = pg_db.get_missing_distilled_articles(days=30, limit=100)
         assert url not in {r["url"] for r in rows}
+        with pg_db.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT summary FROM news_articles WHERE url = %s",
+                            (url,))
+                assert cur.fetchone()[0] == "LLM 摘要"
         # 无 embedding 配置 → news_embeddings 跳过（不炸）
         with pg_db.get_conn() as conn:
             with conn.cursor() as cur:
@@ -419,7 +435,7 @@ class TestCrawlerDistillChain:
                             (url,))
                 assert cur.fetchone()[0] == 0
 
-    def test_distill_failure_goes_to_retry_via_backfill(self, pg_db):
+    def test_distill_failure_counts_failed_without_pre_recording(self, pg_db):
         from news.crawler import Crawler
 
         url = URL_PREFIX + "chain-2"
@@ -436,18 +452,17 @@ class TestCrawlerDistillChain:
                 return [None]
 
         crawler = Crawler(config, pg_db=pg_db)
-        crawler._analyzer = FailingAnalyzer()
-        result = crawler.backfill_distilled(pg_db, days=30)
-        # 提炼失败 → 记入 failed_tasks + 标记 retried（下一轮退避重试）
+        result = crawler.backfill_distilled(pg_db, FailingAnalyzer(), days=30)
         assert result["total"] >= 1
         assert result["failed"] >= 1
+        # 提炼前不再预写 failed_tasks（由 analyzer 语义失败时记录）
         with pg_db.get_conn() as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     "SELECT COUNT(*) FROM failed_tasks"
                     " WHERE task_type = 'distill' AND context->>'url' = %s"
                     " AND status = 'pending'", (url,))
-                assert cur.fetchone()[0] == 1
+                assert cur.fetchone()[0] == 0
 
 
 @pytest.mark.integration
