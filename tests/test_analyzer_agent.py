@@ -346,3 +346,52 @@ class TestDistillBatch:
         # 第二条照常提炼——单条失败不阻断批次
         assert results[1]["sentiment"] == 72
         assert results[1]["event_type"] == "policy"
+
+
+# ── 异常分类：传输上抛 vs 语义记失败 ─────────────────────────────
+
+
+class TestTransportErrorClassification:
+    def test_transport_error_aborts_remaining_batch(self):
+        """并发=1 时首条传输异常即中止，后续条目不调 LLM（CTO 阻塞 2）。"""
+        from news.analyzer.agent import DistillTransportError
+        db = MagicMock()
+        cfg = make_config()
+        cfg["analyzer"]["distill"]["max_concurrency"] = 1
+        analyzer = make_analyzer(cfg, [ConnectionError("refused"), VALID_JSON], db=db)
+        with pytest.raises(DistillTransportError):
+            analyzer.distill_batch([make_item(), make_item()])
+        assert len(analyzer._client.calls) == 1          # 第二条没被调用
+        db.record_failure.assert_not_called()
+
+    def test_semantic_failure_still_records_and_returns_none(self):
+        db = MagicMock()
+        analyzer = make_analyzer(make_config(), ["not json"], db=db)
+        assert analyzer.distill_batch([make_item()]) == [None]
+        assert db.record_failure.call_count == 1
+
+    def test_classifier(self):
+        from news.analyzer.agent import _is_transport_error
+        assert _is_transport_error(ConnectionError("x")) is True
+        assert _is_transport_error(TimeoutError("x")) is True
+        assert _is_transport_error(RuntimeError("distill JSON 无效: ...")) is False
+
+    def test_api_status_error_classification(self):
+        import httpx
+        import openai
+        from news.analyzer.agent import _is_transport_error
+        req = httpx.Request("POST", "http://localhost:11434/v1/chat/completions")
+        err503 = openai.APIStatusError("busy", response=httpx.Response(503, request=req), body=None)
+        err400 = openai.APIStatusError("bad", response=httpx.Response(400, request=req), body=None)
+        assert _is_transport_error(err503) is True
+        assert _is_transport_error(err400) is False
+
+    def test_transport_error_in_crawl_path_falls_back_to_jieba_without_raising(self):
+        """回滚通道：backend=agent 时传输异常不能中断抓取（CTO 重要项 1）。"""
+        db = MagicMock()
+        analyzer = make_analyzer(make_config(), [ConnectionError("refused")], db=db)
+        items = [make_item(), make_item()]
+        analyzer.analyze_sentiment(items)          # 不抛异常
+        assert all(it.get("sentiment_score") is not None for it in items)  # jieba 兜底
+        assert "_distilled" not in items[0]
+        db.record_failure.assert_not_called()
