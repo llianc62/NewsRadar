@@ -644,6 +644,20 @@ class PostgreSQL:
                     CREATE INDEX IF NOT EXISTS idx_news_embeddings_hnsw
                         ON news_embeddings USING hnsw (embedding vector_cosine_ops);
                 """)
+                # 批量提炼领取/租约 + 首次启用时刻（since）状态
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS distill_claims (
+                        url        TEXT PRIMARY KEY,
+                        claimed_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                        claimed_by TEXT NOT NULL DEFAULT ''
+                    );
+                """)
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS distill_state (
+                        key   TEXT PRIMARY KEY,
+                        value TEXT NOT NULL
+                    );
+                """)
                 # ── 角色系统（agent_definitions + agent_knowledge） ────────
                 cur.execute("""
                     CREATE TABLE IF NOT EXISTS agent_definitions (
@@ -1887,6 +1901,219 @@ class PostgreSQL:
                         "title": r[4],
                         "published_at": str(r[5]) if r[5] else "",
                         "content": r[6] or "",
+                    }
+                    for r in rows
+                ]
+
+    def _distill_candidate_conds(
+        self,
+        *,
+        since: Optional[str] = None,
+        date_from: Optional[str] = None,
+        date_to: Optional[str] = None,
+        skip_sources: Optional[List[str]] = None,
+    ) -> Tuple[str, List[Any]]:
+        """待提炼候选文章条件（领取与回读共用，口径与 get_missing_distilled_articles 一致）。"""
+        conds = [
+            "a.content IS NOT NULL",
+            "a.content != ''",
+            "COALESCE(a.url, '') != ''",
+        ]
+        params: List[Any] = []
+        if since:
+            conds.append("a.created_at >= %s")
+            params.append(since)
+        if date_from:
+            conds.append("a.created_at >= %s::date")
+            params.append(date_from)
+        if date_to:
+            conds.append("a.created_at < %s::date + interval '1 day'")
+            params.append(date_to)
+        if skip_sources:
+            conds.append("a.source_name != ALL(%s)")
+            params.append(list(skip_sources))
+        conds.append(
+            "NOT EXISTS (SELECT 1 FROM news_distilled d "
+            "WHERE d.url = a.url AND d.content_hash = encode("
+            "sha256(convert_to(left(a.content, 4000), 'UTF8')), 'hex'))")
+        conds.append(
+            "NOT EXISTS (SELECT 1 FROM failed_tasks ft "
+            "WHERE ft.task_type = 'distill' "
+            "AND ft.context->>'url' = a.url "
+            "AND ft.status IN ('pending', 'failed'))")
+        return " AND ".join(conds), params
+
+    def claim_missing_distilled_articles(
+        self,
+        *,
+        limit: int,
+        since: Optional[str] = None,
+        date_from: Optional[str] = None,
+        date_to: Optional[str] = None,
+        skip_sources: Optional[List[str]] = None,
+        lease_seconds: int = 7200,
+        claimed_by: str = "",
+    ) -> List[Dict[str, Any]]:
+        """原子领取待提炼文章（claim + lease），跨进程互斥。
+
+        三条语句同一事务：① 回收过期租约；② INSERT .. SELECT 候选
+        ON CONFLICT DO NOTHING RETURNING url（领取即持久化标记）；
+        ③ 回读领取到的文章行；无领取则跳过③。
+        """
+        cond_sql, cond_params = self._distill_candidate_conds(
+            since=since, date_from=date_from, date_to=date_to,
+            skip_sources=skip_sources,
+        )
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "DELETE FROM distill_claims "
+                    "WHERE claimed_at < NOW() - make_interval(secs => %s)",
+                    (lease_seconds,),
+                )
+                cur.execute(
+                    f"""INSERT INTO distill_claims (url, claimed_at, claimed_by)
+                        SELECT a.url, NOW(), %s
+                        FROM public.news_articles a
+                        WHERE {cond_sql}
+                          AND NOT EXISTS (SELECT 1 FROM distill_claims c WHERE c.url = a.url)
+                        ORDER BY a.created_at DESC
+                        LIMIT %s
+                        ON CONFLICT (url) DO NOTHING
+                        RETURNING url""",
+                    (claimed_by, *cond_params, limit),
+                )
+                claimed = cur.fetchall()
+                if not claimed:
+                    return []
+                urls = [r[0] for r in claimed]
+                cur.execute(
+                    f"""SELECT url, source_id, source_type, source_name, title,
+                               published_at, content
+                        FROM news_articles a
+                        WHERE a.url = ANY(%s) AND {cond_sql}
+                        ORDER BY a.created_at DESC""",
+                    (urls, *cond_params),
+                )
+                rows = cur.fetchall()
+                return [
+                    {
+                        "url": r[0],
+                        "source_id": r[1],
+                        "source_type": r[2],
+                        "source_name": r[3],
+                        "title": r[4],
+                        "published_at": str(r[5]) if r[5] else "",
+                        "content": r[6] or "",
+                    }
+                    for r in rows
+                ]
+
+    def release_distill_claims(self, urls: List[str]) -> int:
+        """释放给定 url 的领取标记，返回删除行数。"""
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "DELETE FROM distill_claims WHERE url = ANY(%s)",
+                    (list(urls),),
+                )
+                return cur.rowcount
+
+    def get_or_init_distill_since(self, default_iso: str) -> str:
+        """读取首次启用时刻；不存在则写入 *default_iso*。"""
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO distill_state (key, value) "
+                    "VALUES ('since', %s) ON CONFLICT (key) DO NOTHING",
+                    (default_iso,),
+                )
+                cur.execute(
+                    "SELECT value FROM distill_state WHERE key = 'since'")
+                row = cur.fetchone()
+                return row[0] if row else default_iso
+
+    def distill_stalled(
+        self,
+        threshold_hours: float,
+        skip_sources: Optional[List[str]] = None,
+    ) -> bool:
+        """是否存在超阈值的未提炼积压（停摆信号，排除 skip_sources 黑名单源）。"""
+        conds = [
+            "a.content IS NOT NULL",
+            "a.content != ''",
+            "COALESCE(a.url, '') != ''",
+        ]
+        params: List[Any] = []
+        if skip_sources:
+            conds.append("a.source_name != ALL(%s)")
+            params.append(list(skip_sources))
+        sql = f"""
+            SELECT EXISTS(
+                SELECT 1 FROM news_articles a
+                WHERE {" AND ".join(conds)}
+                  AND NOT EXISTS (
+                      SELECT 1 FROM news_distilled d
+                      WHERE d.url = a.url AND d.content_hash = encode(
+                          sha256(convert_to(left(a.content, 4000), 'UTF8')), 'hex'))
+                  AND COALESCE(a.published_at, a.created_at)
+                      < NOW() - make_interval(hours => %s))"""
+        params.append(threshold_hours)
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, tuple(params))
+                row = cur.fetchone()
+                return bool(row and row[0])
+
+    def check_embedding_dim(self, expected_dim: int) -> Optional[str]:
+        """校验 news_embeddings.embedding 列维度；一致或表不存在返回 None。"""
+        try:
+            with self.get_conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT format_type(atttypid, atttypmod) "
+                        "FROM pg_attribute "
+                        "WHERE attrelid = 'news_embeddings'::regclass "
+                        "AND attname = 'embedding' AND NOT attisdropped")
+                    row = cur.fetchone()
+        except psycopg2.Error:
+            return None
+        if not row:
+            return None
+        col_type = row[0] or ""
+        m = re.match(r"vector\((\d+)\)", str(col_type))
+        if m and int(m.group(1)) != expected_dim:
+            return (
+                f"news_embeddings.embedding 列维度过期：库中 {col_type}，"
+                f"配置 embedding_dim={expected_dim}——换 embedding 模型须 "
+                f"DROP 重建三表")
+        return None
+
+    def get_missing_embedding_articles(self, limit: int) -> List[Dict[str, Any]]:
+        """有新鲜提炼行但缺向量的文章（反连接补齐用）。"""
+        sql = """
+            SELECT a.url, a.title, a.source_name, a.published_at, a.content,
+                   d.summary
+            FROM news_articles a
+            JOIN news_distilled d ON d.url = a.url
+              AND d.content_hash = encode(
+                  sha256(convert_to(left(a.content, 4000), 'UTF8')), 'hex')
+            WHERE NOT EXISTS (
+                SELECT 1 FROM news_embeddings e WHERE e.url = a.url)
+            ORDER BY d.distilled_at ASC
+            LIMIT %s"""
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, (limit,))
+                rows = cur.fetchall()
+                return [
+                    {
+                        "url": r[0],
+                        "title": r[1],
+                        "source_name": r[2],
+                        "published_at": str(r[3]) if r[3] else "",
+                        "content": r[4] or "",
+                        "summary": r[5] or "",
                     }
                     for r in rows
                 ]
