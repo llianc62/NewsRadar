@@ -1,6 +1,7 @@
 # 新闻提炼与语义检索（News Distillation）设计稿
 
 > **状态**: 已实施（5 项主人拍板修订已合入：① jieba 兜底组合不 super()；② news_distilled 增 summary 列且检索侧副表优先水合；③ MCP init_db 固定 JiebaAnalyzer；④ MODELS_DISTILL_* 缺失 fail fast、KNOWLEDGE_EMBEDDING_* 缺失仅跳过向量写入；⑤ 向量维度用 KNOWLEDGE_EMBEDDING_DIM 变量）
+> **2026-12-16 变更（本地批量提炼迁移）**：提炼执行者改为本地 Ollama 定时批量（docs/specs/2026-12-16-local-batch-distill.md）；本稿 §2/§7/§8 相关承诺的处置见该 spec §0 对照表（#1 开关语义、#2 写入时点、#6 两段式覆盖、#8 三表维度、#10 降级三层/开关注释、#13 本地模型、#14 领取与熔断、#20 refetch 延迟、#23 配置缺失语义）；其余承诺继承不变。
 > **前置依赖**: Phase 3 知识库（pgvector 基建、`EmbeddingClient`）、Phase 4 工具（MCP Server）
 > **目标**: 让 Agent 具备"全局观"——语义检索、实体追踪、当日市场汇总，均长在现有爬取管线与 MCP 工具体系上，不引入任何新框架
 
