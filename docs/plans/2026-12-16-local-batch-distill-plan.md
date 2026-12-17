@@ -4,7 +4,7 @@
 
 **Goal:** 把云端逐篇 LLM 提炼换成「本地 Ollama 定时批量提炼」——云成本归零，DISTILL 字段与下游行为不变（推送仅加 `distilled_only` 过滤）。
 
-**Architecture:** 爬取链路照旧走 jieba（不烧 LLM）；新增 daemon 定时任务 `DistillBatch`（默认 `interval_min=120`、并发 1、本地 Ollama），每轮：领取（claim/lease）未提炼文章 → 注入的 `AgentAnalyzer` 提炼 → 单篇事务 `apply_distill_result`（hash 守卫 + COALESCE 主表覆盖 + upsert_distilled）→ embeddings 事务外补写 + 反连接补齐 → `_retry_distill_failures` → `backfill_distilled`。推送侧 `get_news_in_window` 加 `distilled_only` 参数（停摆时服务端自动回退 title-only）。
+**Architecture:** 爬取链路照旧走 jieba（不烧 LLM）；新增 daemon 定时任务 `DistillBatch`（默认 `interval_min=120`、并发 1、本地 Ollama），每轮：按滚动窗口只读查询未提炼候选（`get_missing_distilled_articles`，`failure_retention_days` 默认 7 天）→ 注入的 `AgentAnalyzer` 提炼 → 单篇事务 `apply_distill_result`（hash 守卫 + COALESCE 主表覆盖 + upsert_distilled）→ embeddings 事务外补写 + 反连接补齐 → `_retry_distill_failures` → `backfill_distilled`。推送侧 `get_news_in_window` 加 `distilled_only` 参数（停摆时服务端自动回退 title-only）。
 
 **Tech Stack:** Python 3.12 / uv / pytest / PostgreSQL(psycopg2) / Ollama(OpenAI 兼容端点) / FastMCP
 
@@ -22,6 +22,7 @@
 - embedding 文本公式不变：`标题\n来源名\n日期(YYYY-MM-DD)\n新摘要`；embedding 在事务外写入。
 - 不修改 `search_news` / `get_hot_topics` / `get_market_summary` 任何行为与签名；`get_incremental_news` 只新增可选参数 `distilled_only: bool = False`（默认保持旧行为）。
 - 爬取侧旧挂接（`fetch_all` 里 `_persist_distilled`/`_persist_embeddings`，`crawler.py:356-357/418-419`）**保留**——那是回滚通道（恢复 `.env` 的 `ANALYZER_BACKEND=agent` + `batch_distill.enabled: false` 即旧行为）。回滚通道完整性的两个保证：传输类异常在 `analyze_sentiment` 层落 jieba 兜底、不中断抓取（Task 3）；回滚态（backend=agent）下 `retry_failed_tasks` 的 distill 重试段与 backfill 仍生效（Task 4 门控保留）。
+- **无领取表/状态表/租约/advisory lock**（主人 12-17 简化）：候选只用只读 `get_missing_distilled_articles`（滚动窗口 `days=crawler.failure_retention_days` 默认 7）；CLI × daemon 并发最多重复调用一次本地 LLM，写库逐篇单行事务幂等可接受；`DistillBatchJob` 本轮内存维护已尝试 url 集合防同轮重复。
 - 不加图相关表/字段/依赖（图谱属功能二）。
 - 测试命令 `uv run pytest <path> -v`；单测沿用 `tests/conftest_db.py` 的 `db` / `mock_cursor` / `capture_sql` 与 `tests/test_analyzer_agent.py` 的 MockClient 模式，不调真实 LLM。
 - 提交信息中文、带 `feat:`/`refactor:`/`test:`/`docs:` 前缀，每个任务末尾一次 commit。
@@ -32,7 +33,7 @@
 
 1. **Ollama 挂了但被当成单篇语义失败**：连接错误若仍走 `_record_distill_failure`，全批 200 篇会进 failed_tasks 排除 7 天——Task 3 测试断言传输异常上抛且不记 failed。
 2. **refetch 竞态下旧结果覆盖新正文**：批量读正文到写入之间用户 refetch——守卫 UPDATE 影响 0 行时必须不写 distilled 也不覆盖主表——Task 4 测试钉 0 行分支。
-3. **CLI 与 daemon 同时领取同一篇**：重复提炼双重写 distilled / 重复烧本地 LLM——Task 2 测试钉领取幂等（已领取行不再返回）。
+3. **同轮重复候选 / CLI 与 daemon 并发**：无领取表；并发最多重复调用一次本地 LLM、写库逐篇事务幂等可接受；Task 5 测试钉「本轮已尝试 url 不重复领」（语义失败未落 failed_tasks / hash 守卫返回 False 时不死循环）。
 4. **未提炼文章混进推送 / 停摆时该回退却没退**：`distilled_only=True` 时未提炼行必须被排除，但积压超阈值时必须自动回退 title-only——Task 7 测试双向钉住。
 5. **LLM 字段为 None 时把主表 jieba 值冲成 NULL**：`COALESCE` 语义——Task 4 测试断言 None 参数与 SQL。
 
@@ -99,90 +100,85 @@ git commit -m "feat: 本地提炼 spike 脚本与评测报告（qwen3:8b 质量/
 
 ---
 
-### Task 2: 存储层——领取表、since 状态、补齐与停摆查询
+### Task 2: 存储层——窗口候选、停摆窗口收口与向量补齐查询
 
 **Files:**
-- Modify: `storage/postgres.py`（`_init_agent_schema` 在 `storage/postgres.py:528` 附近；新方法加在 `get_missing_distilled_articles`（`:1821`）之后）
+- Modify: `storage/postgres.py`（**不新增表**；新方法加在 `get_missing_distilled_articles` 之后）
 - Test: `tests/test_distill_claims.py`（Create）
 
 **Interfaces:**
-- Consumes: 现有 `get_conn()`、`_DISTILLED_FRESH_JOIN`/`_DISTILLED_FRESH_LEFT`、sha256 公式（`postgres.py:141-142`）、`failed_tasks` 领取语义参照 `get_pending_failures`（`postgres.py:2759-2820`）。
+- Consumes: 现有 `get_conn()`、`_DISTILLED_FRESH_JOIN`/`_DISTILLED_FRESH_LEFT`、sha256 公式（`postgres.py:141-142`）、`get_missing_distilled_articles`。
 - Produces（Task 4/5/7 依赖，签名一字不差）:
-  - `PostgreSQL.claim_missing_distilled_articles(self, *, limit: int, since: Optional[str] = None, date_from: Optional[str] = None, date_to: Optional[str] = None, skip_sources: Optional[List[str]] = None, lease_seconds: int = 7200, claimed_by: str = "") -> List[Dict[str, Any]]` —— 返回与 `get_missing_distilled_articles` 同形状 dict（`url/source_id/source_type/source_name/title/published_at/content`）。`since`/`date_from`/`date_to` 的 SQL 条件与 `get_missing_distilled_articles` 完全同款（`created_at >= %s` / `created_at >= %s::date` / `created_at < %s::date + interval '1 day'`）。
-  - `PostgreSQL.release_distill_claims(self, urls: List[str]) -> int`
-  - `PostgreSQL.get_or_init_distill_since(self, default_iso: str) -> str`
-  - `PostgreSQL.distill_stalled(self, threshold_hours: float, skip_sources: Optional[List[str]] = None) -> bool` —— SQL **必须排除 `skip_sources` 黑名单源**（否则黑名单文章永不提炼 → 3 小时后永久判停摆 → `distilled_only` 永久回退，主人规则无声失效，CTO 阻塞 3）；条件与反连接/领取口径同款（`a.source_name != ALL(%s)`）。
-  - `PostgreSQL.check_embedding_dim(self, expected_dim: int) -> Optional[str]` —— 启动维度一致性校验（spec §0 #8/§7，CTO 重要 11）：查 `news_embeddings.embedding` 列类型 `format_type(atttypid, atttypmod)`，返回 `None`（一致或表不存在）或不一致的说明字符串。
-  - `PostgreSQL.get_missing_embedding_articles(self, limit: int) -> List[Dict[str, Any]]` —— 行形状 `{url, title, source_name, published_at, content, summary}`（summary 为新鲜 distilled 行摘要）。
+  - 候选读取沿用 `PostgreSQL.get_missing_distilled_articles(days=None, date_from=None, date_to=None, limit=None, skip_sources=None) -> List[Dict[str, Any]]`（有正文、url 非空、`created_at >= NOW() - make_interval(days => %s)` 滚动窗口、date_from/date_to、skip_sources、无新鲜 distilled 行、无 pending/failed distill failed_tasks，`ORDER BY created_at DESC`；有则补，现实现已全部具备）。
+  - `PostgreSQL.distill_stalled(self, threshold_hours: float, skip_sources: Optional[List[str]] = None, window_days: float = 7) -> bool` —— SQL **排除 `skip_sources` 黑名单源**（`a.source_name != ALL(%s)`），并追加 `a.created_at >= NOW() - make_interval(days => %s)` 滚动窗口收口（窗口外历史积压不计入，避免 12.97 万历史 backlog 让停摆恒真）；不读/不建任何状态表。
+  - `PostgreSQL.check_embedding_dim(self, expected_dim: int) -> Optional[str]`
+  - `PostgreSQL.get_missing_embedding_articles(self, limit: int) -> List[Dict[str, Any]]` —— 行形状 `{url, title, source_name, published_at, content, summary}`。
 
 - [ ] **Step 1: 写失败测试 `tests/test_distill_claims.py`**
 
 ```python
 # coding=utf-8
-"""领取/租约/停摆/向量补齐 单元测试（mock cursor，无真实 PG）。"""
+"""滚动窗口候选 / 停摆窗口收口 / 向量补齐 单元测试（mock cursor，无真实 PG）。"""
 from __future__ import annotations
 import pytest
 from tests.conftest_db import capture_sql
 
 
-class TestClaimMissingDistilled:
-    def test_claim_is_atomic_insert_on_conflict_do_nothing(self, db, mock_cursor):
+class TestMissingCandidatesWindow:
+    def test_window_params_and_exclusions(self, db, mock_cursor):
         mock_cursor.fetchall.return_value = [
             ("https://a/1", "s1", "rss", "来源A", "标题1", "2026-12-16", "正文" * 50),
         ]
-        rows = db.claim_missing_distilled_articles(
-            limit=5, since="2026-12-16 00:00", skip_sources=["观察者网"],
-            lease_seconds=7200, claimed_by="daemon")
+        rows = db.get_missing_distilled_articles(
+            days=7, limit=5, skip_sources=["观察者网"])
         assert rows == [{
             "url": "https://a/1", "source_id": "s1", "source_type": "rss",
             "source_name": "来源A", "title": "标题1",
             "published_at": "2026-12-16", "content": "正文" * 50,
         }]
-        sqls = [c[0][0] for c in mock_cursor.execute.call_args_list]
-        assert any("DELETE FROM distill_claims" in s for s in sqls)
-        claim_sql = next(s for s in sqls if "INSERT INTO distill_claims" in s)
-        assert "ON CONFLICT (url) DO NOTHING" in claim_sql
-        assert "RETURNING url" in claim_sql
-        # LIMIT 前先排除已被 claimed 的行，防并发领取时饿死（CTO 重要 8）
-        assert "NOT EXISTS (SELECT 1 FROM distill_claims" in claim_sql
-        join_sql = next(s for s in sqls if "FROM news_articles" in s)
-        assert "NOT EXISTS" in join_sql and "news_distilled" in join_sql
-        assert "failed_tasks" in join_sql
-        assert "created_at >= %s" in join_sql
-
-    def test_claim_date_range_conditions(self, db, mock_cursor):
-        mock_cursor.fetchall.return_value = []
-        db.claim_missing_distilled_articles(limit=5, date_from="2026-12-01", date_to="2026-12-10")
-        sqls = [c[0][0] for c in mock_cursor.execute.call_args_list]
-        claim_sql = next(s for s in sqls if "INSERT INTO distill_claims" in s)
-        assert "created_at >= %s::date" in claim_sql
-        assert "created_at < %s::date + interval '1 day'" in claim_sql
-
-    def test_claim_empty_short_circuits(self, db, mock_cursor):
-        mock_cursor.fetchall.return_value = []
-        assert db.claim_missing_distilled_articles(limit=5) == []
-        # 没有 claim 行时不应有 SELECT 文章语句
-        sqls = [c[0][0] for c in mock_cursor.execute.call_args_list]
-        assert not any("FROM news_articles" in s for s in sqls)
-
-
-class TestReleaseAndSince:
-    def test_release_deletes_claims(self, db, mock_cursor):
-        db.release_distill_claims(["u1", "u2"])
         sql, params = capture_sql(mock_cursor)
-        assert "DELETE FROM distill_claims" in sql
-        assert list(params[0]) == ["u1", "u2"]
+        assert "make_interval(days => %s)" in sql
+        assert "NOT EXISTS" in sql and "news_distilled" in sql
+        assert "failed_tasks" in sql and "task_type = 'distill'" in sql
+        assert "a.source_name != ALL(%s)" in sql
+        assert "ORDER BY created_at DESC" in sql and "LIMIT %s" in sql
+        assert params == (7, ["观察者网"], 5)
 
-    def test_get_or_init_inserts_then_selects(self, db, mock_cursor):
-        # INSERT 走 execute 不消费 fetchone；SELECT value 才 fetchone（CTO 建议 13）
-        mock_cursor.fetchone.return_value = ("2026-12-16 00:00",)
-        val = db.get_or_init_distill_since("2026-12-16 00:00")
-        assert val == "2026-12-16 00:00"
-        sqls = [c[0][0] for c in mock_cursor.execute.call_args_list]
-        assert any("INSERT INTO distill_state" in s for s in sqls)
-        assert any("SELECT value FROM distill_state" in s for s in sqls)
-        assert len(sqls) == 2
+    def test_date_range_conditions(self, db, mock_cursor):
+        mock_cursor.fetchall.return_value = []
+        db.get_missing_distilled_articles(
+            date_from="2026-12-01", date_to="2026-12-10", limit=5)
+        sql, params = capture_sql(mock_cursor)
+        assert "created_at >= %s::date" in sql
+        assert "created_at < %s::date + interval '1 day'" in sql
+        assert params == ("2026-12-01", "2026-12-10", 5)
 
+    def test_empty_returns_without_extra_queries(self, db, mock_cursor):
+        mock_cursor.fetchall.return_value = []
+        assert db.get_missing_distilled_articles(days=7, limit=5) == []
+        assert len(mock_cursor.execute.call_args_list) == 1
+
+
+class TestStalledWindow:
+    def test_stalled_reads_exists_with_rolling_window_and_skip_sources(
+            self, db, mock_cursor):
+        mock_cursor.fetchone.return_value = (True,)
+        assert db.distill_stalled(3.0, skip_sources=["观察者网"]) is True
+        sql, params = capture_sql(mock_cursor)
+        assert "EXISTS" in sql and "news_distilled" in sql and "published_at" in sql
+        assert "a.created_at >= NOW() - make_interval(days => %s)" in sql
+        assert 7 in params and 3.0 in params
+        assert "source_name != ALL" in sql and "观察者网" in str(params)
+
+    def test_stalled_custom_window_days_parameterized(self, db, mock_cursor):
+        mock_cursor.fetchone.return_value = (False,)
+        assert db.distill_stalled(3.0, window_days=14) is False
+        sql, params = capture_sql(mock_cursor)
+        assert "a.created_at >= NOW() - make_interval(days => %s)" in sql
+        assert 14 in params and 3.0 in params
+
+
+class TestEmbeddingDimAndMissing:
     def test_check_embedding_dim_mismatch_reported(self, db, mock_cursor):
         mock_cursor.fetchone.return_value = ("vector(1536)",)
         msg = db.check_embedding_dim(768)
@@ -193,17 +189,6 @@ class TestReleaseAndSince:
         assert db.check_embedding_dim(768) is None
         mock_cursor.fetchone.return_value = None
         assert db.check_embedding_dim(768) is None
-
-
-class TestStalledAndMissingEmbeddings:
-    def test_distill_stalled_reads_exists(self, db, mock_cursor):
-        mock_cursor.fetchone.return_value = (True,)
-        assert db.distill_stalled(3.0, skip_sources=["观察者网"]) is True
-        sql, params = capture_sql(mock_cursor)
-        assert "EXISTS" in sql and "news_distilled" in sql and "published_at" in sql
-        assert 3.0 in params
-        # 黑名单源不计入积压（CTO 阻塞 3）
-        assert "source_name != ALL" in sql and "观察者网" in str(params)
 
     def test_get_missing_embedding_articles_joins_fresh_distilled(self, db, mock_cursor):
         mock_cursor.fetchall.return_value = [
@@ -219,29 +204,15 @@ class TestStalledAndMissingEmbeddings:
 - [ ] **Step 2: 跑测试确认失败**
 
 Run: `uv run pytest tests/test_distill_claims.py -v`
-Expected: FAIL with `AttributeError: 'PostgreSQL' object has no attribute 'claim_missing_distilled_articles'`
+Expected: FAIL（`distill_stalled` 不支持 `window_days` / 窗口 SQL 断言失败）。
 
-- [ ] **Step 3: 实现 DDL 与五个方法**
+- [ ] **Step 3: 实现（无新表/无 claim/无 state）**
 
-`_init_agent_schema` 追加（幂等 `CREATE TABLE IF NOT EXISTS`）：
-```sql
-CREATE TABLE IF NOT EXISTS distill_claims (
-    url        TEXT PRIMARY KEY,
-    claimed_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    claimed_by TEXT NOT NULL DEFAULT ''
-);
-CREATE TABLE IF NOT EXISTS distill_state (
-    key   TEXT PRIMARY KEY,
-    value TEXT NOT NULL
-);
-```
-方法实现要点（每条写清）：
-- `claim_missing_distilled_articles`：同一 `with self.get_conn()` 内三条语句：**①** `DELETE FROM distill_claims WHERE claimed_at < NOW() - make_interval(secs => %s)`（租约过期回收）；**②** `INSERT INTO distill_claims (url, claimed_at, claimed_by) SELECT a.url, NOW(), %s FROM news_articles a WHERE <与 get_missing_distilled_articles 同款条件：content 非空、非空 url、NOT EXISTS 新鲜 distilled、NOT EXISTS failed_tasks('distill', pending/failed)、skip_sources、since→a.created_at >= %s、date_from/date_to 同款日期条件> AND NOT EXISTS (SELECT 1 FROM distill_claims c WHERE c.url = a.url) ORDER BY a.created_at DESC LIMIT %s ON CONFLICT (url) DO NOTHING RETURNING url`（**LIMIT 前先排除已 claimed 行**——否则被并发进程领取的前 n 行占满 LIMIT、实际领到 0 甚至饿死，CTO 重要 8；租约过期行已被①删掉自然放行）；**③** 若 RETURNING 有 url，再 `SELECT url, source_id, source_type, source_name, title, published_at, content FROM news_articles WHERE url = ANY(%s)` 返回 dict 列表（②返回空就直接 `return []`，不执行③）。
-- `release_distill_claims`：`DELETE FROM distill_claims WHERE url = ANY(%s)`，返回 cur.rowcount。
-- `get_or_init_distill_since`：`INSERT INTO distill_state (key, value) VALUES ('since', %s) ON CONFLICT (key) DO NOTHING` 后 `SELECT value FROM distill_state WHERE key = 'since'`，返回字符串（仅 2 条语句；INSERT 走 execute 不 fetchone）。
-- `distill_stalled(self, threshold_hours, skip_sources=None)`：`SELECT EXISTS(SELECT 1 FROM news_articles a WHERE <有正文非空 url> [AND a.source_name != ALL(%s) 当 skip_sources 非空] AND NOT EXISTS(<新鲜 distilled>) AND COALESCE(a.published_at, a.created_at) < NOW() - make_interval(hours => %s))`，返回 bool(fetchone()[0])。
-- `check_embedding_dim(self, expected_dim: int) -> Optional[str]`：`SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'news_embeddings'::regclass AND attname = 'embedding' AND NOT attisdropped`；fetchone 为 None（表不存在）→ 返回 None；解析 `vector(N)` 的 N，若 N != expected_dim 返回如 `"news_embeddings.embedding 列维度过期：库中 vector(1536)，配置 embedding_dim=768——换 embedding 模型须 DROP 重建三表"`，一致返回 None。
-- `get_missing_embedding_articles`：`SELECT a.url, a.title, a.source_name, a.published_at, a.content, d.summary FROM news_articles a JOIN news_distilled d ON d.url=a.url AND d.content_hash=encode(sha256(convert_to(left(a.content,4000),'UTF8')),'hex') WHERE NOT EXISTS (SELECT 1 FROM news_embeddings e WHERE e.url=a.url) ORDER BY d.distilled_at ASC LIMIT %s`。
+`storage/postgres.py`：
+- **不创建**任何领取表/状态表（主人 12-17 裁定简化：删掉 distill_claims/distill_state，不加 advisory lock）。
+- `get_missing_distilled_articles` 沿用现有实现：条件含 `content IS NOT NULL/!= ''`、`COALESCE(url,'') != ''`、`days/date_from/date_to` 窗口、`a.source_name != ALL(%s)`、NOT EXISTS 新鲜 `news_distilled`、NOT EXISTS `failed_tasks`('distill', pending/failed)、`ORDER BY created_at DESC`、`LIMIT`。
+- `distill_stalled(self, threshold_hours, skip_sources=None, window_days=7)`：`conds` 含 `a.created_at >= NOW() - make_interval(days => %s)`（参数 window_days）；`skip_sources` 非空时追加 `a.source_name != ALL(%s)`；`SELECT EXISTS(... NOT EXISTS 新鲜 news_distilled ... COALESCE(a.published_at,a.created_at) < NOW() - make_interval(hours => %s))`，返回 bool(fetchone()[0])。
+- `check_embedding_dim` / `get_missing_embedding_articles` 按原设计实现（见原步骤）。
 
 - [ ] **Step 4: 跑测试确认通过**
 
@@ -252,7 +223,7 @@ Expected: 全 PASS（旧 DB 测试无回退）。
 
 ```bash
 git add storage/postgres.py tests/test_distill_claims.py
-git commit -m "feat: 提炼领取表/租约、since 状态与向量补齐/停摆查询"
+git commit -m "feat: 窗口候选、停摆窗口收口与向量补齐查询"
 ```
 
 ---
@@ -438,7 +409,7 @@ def test_distill_article_returns_dict_without_persisting(crawler, mock_pg):
 
 def test_backfill_uses_injected_analyzer_even_when_backend_jieba(crawler, mock_pg):
     # crawler 的 config 无 analyzer 段 → _get_analyzer() 是 JiebaAnalyzer；注入 analyzer 仍必须执行
-    mock_pg.get_missing_distilled_articles.return_value = []   # 或按新领取接口设定
+    mock_pg.get_missing_distilled_articles.return_value = []
     analyzer = MagicMock(); analyzer.distill_batch.return_value = [VALID_DISTILLED]
     result = crawler.backfill_distilled(mock_pg, analyzer, days=7)
     assert result["total"] == 0
@@ -457,17 +428,17 @@ def test_retry_distill_failures_propagates_transport_error(crawler, mock_pg):
         crawler._retry_distill_failures(analyzer)
     assert len(analyzer.distill_batch.call_args_list) == 1   # 第一条即中止
 
-def test_backfill_propagates_transport_error_and_releases_claims(crawler, mock_pg):
+def test_backfill_propagates_transport_error(crawler, mock_pg):
     from news.analyzer.agent import DistillTransportError
     analyzer = MagicMock()
     analyzer.distill_batch.side_effect = DistillTransportError("down")
-    mock_pg.claim_missing_distilled_articles.return_value = [
+    mock_pg.get_missing_distilled_articles.return_value = [
         {"url": "u1", "title": "t", "source_name": "s", "published_at": "p", "content": "正文" * 10},
         {"url": "u2", "title": "t", "source_name": "s", "published_at": "p", "content": "正文" * 10},
     ]
     with pytest.raises(DistillTransportError):
         crawler.backfill_distilled(mock_pg, analyzer, days=7)
-    mock_pg.release_distill_claims.assert_called()
+    assert analyzer.distill_batch.call_count == 1
 ```
 （`_retry_one_distill` 成功路径测试：`mock_pg.get_news_content` 返回 row、analyzer 返回 dict → 断言 `mock_pg.apply_distill_result` 被调 且 `mark_failure_completed` 被调。）
 
@@ -486,7 +457,7 @@ Expected: FAIL（缺方法/签名仍是旧参数）。
 - `_distill_article(self, pg, row, analyzer)`：去掉 `self._get_analyzer()` 与 `_persist_*`；`item` 组装不变；`result = analyzer.distill_batch([item])[0]`；`return result`（dict 或 None）。DistillTransportError 不 catch。
 - `_retry_one_distill(self, pg, task, analyzer)`：`row = pg.get_news_content(url)`；`result = self._distill_article(pg, row, analyzer)`；`None` → `mark_failure_retried` 返回 False（旧语义）；dict → `ok = pg.apply_distill_result(row["url"], self._content_hash(row["content"]), result)`；若 ok → 调 `self._persist_embeddings([item_with_distilled])`（item 需带 url/title/source_name/published_at + `_distilled=result`），`mark_failure_completed`，返回 True；否则 `mark_failure_retried` 返回 False。
 - `_retry_distill_failures(self, analyzer)`：删掉 `self._get_analyzer()`/`hasattr` 门控，直接用注入 analyzer；循环里在通用 `except Exception: continue` **之前**加 `except DistillTransportError: raise`（中止本轮，CTO 重要 6）。
-- `backfill_distilled(self, pg, analyzer, *, days=None, date_from=None, date_to=None, limit=None, dry_run=False)`：去掉 `_get_analyzer()` 门控；非 dry_run 走 Task 2 的 claim 接口（`claim_missing_distilled_articles(limit=..., date_from=date_from, date_to=date_to, ...)`，`date_from/date_to` 已在 Task 2 签名中）→ 逐条 `result = self._distill_article(pg, row, analyzer)`：`None`（语义失败，analyzer 已记 failed_tasks）continue；dict → `pg.apply_distill_result(row["url"], self._content_hash(row["content"]), result)` 成功计数 + `_persist_embeddings`；`except DistillTransportError:` → `pg.release_distill_claims(剩余未处理 urls)` 后 `raise`；全部处理完 `release_distill_claims`。**不再在提炼前 `record_failure`**（否则停摆时每轮给每条候选写 pending failed_tasks——CTO 重要 6）。`dry_run` 仅走反连接计数（不 claim、不调 LLM）。
+- `backfill_distilled(self, pg, analyzer, *, days=None, date_from=None, date_to=None, limit=None, dry_run=False)`：去掉 `_get_analyzer()` 门控；非 dry_run 直接用只读候选查询 `pg.get_missing_distilled_articles(days=days, date_from=date_from, date_to=date_to, limit=self.retry_batch_size if days is not None else limit, skip_sources=skip_sources)`（与 Task 2 同口径，无领取表）→ 逐条 `result = self._distill_article(pg, row, analyzer)`：`None`（语义失败，analyzer 已记 failed_tasks）continue；dict → `pg.apply_distill_result(row["url"], self._content_hash(row["content"]), result)` 成功计数 + `_persist_embeddings`；`except DistillTransportError: raise`（无 claim 可释放）。**不再在提炼前 `record_failure`**（否则停摆时每轮给每条候选写 pending failed_tasks）。`dry_run` 仅走反连接计数（不 claim、不调 LLM）。
 - **CLI 过渡适配**（CTO 重要 11c）：`cli/distill.py` 在 Task 4 即改为 `from news.analyzer.agent import AgentAnalyzer; analyzer = AgentAnalyzer(config, db=db)` 并传 `crawler.backfill_distilled(db, analyzer, ...)`——避免 Task 4 到 Task 8 之间 CLI 是坏的；Task 8 再换成 `build_batch_analyzer`（带校验报错文案）。
 - `retry_failed_tasks`（`:1587-1599`）：**保留 distill 重试段，改为 backend 门控**（CTO 重要项 2）——`analyzer = self._get_analyzer(); if hasattr(analyzer, "distill_batch"): self._retry_distill_failures(analyzer); backfill = self.backfill_distilled(pg, analyzer, days=self.failure_retention_days)`。语义：批量态（backend=jieba）`_get_analyzer()` 返回 JiebaAnalyzer 无 `distill_batch` → 自动跳过（由 Task 5 批量任务驱动）；回滚态（恢复 `.env` `ANALYZER_BACKEND=agent`）保留旧行为——distill 失败继续在爬取周期内重试 + backfill 补齐。result 的 `distill_retried/distill_success/distill_backfilled` 键保留不变。
 - 补两条测试（`tests/test_crawler_distill.py` 或 `tests/test_failure_retry.py`，其余 retry 段按该文件现有 stub 模式隔离）：
@@ -532,7 +503,7 @@ git commit -m "refactor: 提炼契约拆分——apply_distill_result 事务入�
 **Interfaces:**
 - Consumes: Task 2 的五个 `PostgreSQL` 方法；Task 3 `DistillTransportError`；Task 4 `Crawler._distill_article/_retry_distill_failures/backfill_distilled/_persist_embeddings/_content_hash` 与 `PostgreSQL.apply_distill_result`；`AgentAnalyzer`（`news/analyzer/agent.py:69`）。
 - Produces（Task 6/8 依赖，签名一字不差）:
-  - `DEFAULT_BATCH_CONFIG: dict` = `{"enabled": False, "interval_min": 120, "since": "", "claim_limit": 20, "lease_seconds": 7200, "stall_threshold_hours": 3.0}`
+  - `DEFAULT_BATCH_CONFIG: dict` = `{"enabled": False, "interval_min": 120, "claim_limit": 20, "stall_threshold_hours": 3.0}`（无 since/lease_seconds）
   - `load_batch_config(config: dict) -> dict` —— `config.get("batch_distill", {})` 与默认值合并（缺键取默认）。
   - `validate_batch_config(config: dict) -> List[str]` —— 返回告警/错误字符串列表：`MODELS_DISTILL` 缺 model/api_key（含 `"MODELS_DISTILL"`）；base_url 非 localhost/127.0.0.1（含 `"base_url"`）；`enabled` 且 `config["analyzer"]["backend"] == "agent"`（含 `"ANALYZER_BACKEND"`）。
   - `is_local_base_url(base_url: str) -> bool` —— 解析 host 为 `localhost`/`127.0.0.1`/`::1` 为 True。
@@ -558,11 +529,15 @@ LOCAL_CFG = {
     "batch_distill": {"enabled": True, "interval_min": 120, "claim_limit": 2},
 }
 
+
 class TestConfig:
     def test_load_defaults(self):
         cfg = dbatch.load_batch_config({})
-        assert cfg["interval_min"] == 120 and cfg["enabled"] is False
-        assert cfg["claim_limit"] == 20 and cfg["lease_seconds"] == 7200
+        assert cfg == {
+            "enabled": False, "interval_min": 120, "claim_limit": 20,
+            "stall_threshold_hours": 3.0,
+        }
+        assert "since" not in cfg and "lease_seconds" not in cfg
 
     def test_validate_missing_models(self):
         cfg = {"batch_distill": {"enabled": True}, "analyzer": {"backend": "jieba"}}
@@ -588,10 +563,10 @@ class TestConfig:
 
 
 class TestJobRun:
-    def _job(self, claim_rows, distill_result=None, raise_transport=False, stop_event=None):
+    def _job(self, candidates, distill_result=None, raise_transport=False,
+             stop_event=None, cfg=None):
         pg = MagicMock()
-        pg.claim_missing_distilled_articles.return_value = claim_rows
-        pg.get_or_init_distill_since.return_value = "2026-12-16 00:00"
+        pg.get_missing_distilled_articles.return_value = candidates
         pg.apply_distill_result.return_value = True
         crawler = MagicMock()
         crawler._content_hash.return_value = "h1"
@@ -599,40 +574,67 @@ class TestJobRun:
             from news.analyzer.agent import DistillTransportError
             crawler._distill_article.side_effect = DistillTransportError("down")
         else:
-            crawler._distill_article.return_value = distill_result or {"summary": "摘要"}
+            crawler._distill_article.return_value = (
+                distill_result if distill_result is not None else {"summary": "摘要"})
         analyzer = MagicMock()
-        job = dbatch.DistillBatchJob(LOCAL_CFG, pg, crawler, analyzer, stop_event=stop_event)
+        job = dbatch.DistillBatchJob(
+            cfg or LOCAL_CFG, pg, crawler, analyzer, stop_event=stop_event)
         return job, pg, crawler
 
-    def test_run_claims_applies_embeds_and_runs_retry_backfill(self):
+    def test_run_reads_window_applies_embeds_and_runs_retry_backfill(self):
         row = {"url": "u1", "title": "t", "source_name": "s",
                "published_at": "2026-12-16", "content": "正文" * 10}
         job, pg, crawler = self._job([row])
         out = job.run()
-        assert out["claimed"] == 1 and out["success"] == 1
-        pg.get_or_init_distill_since.assert_called_once()
+        assert out["success"] == 1
+        pg.get_missing_distilled_articles.assert_any_call(
+            days=7, limit=2, skip_sources=[])
         pg.apply_distill_result.assert_called_once_with("u1", "h1", {"summary": "摘要"})
         crawler._persist_embeddings.assert_called()
         crawler._retry_distill_failures.assert_called_once()
         crawler.backfill_distilled.assert_called_once()
-        assert crawler.method_calls[-2:] == [m for m in crawler.method_calls if m[0] in ("_retry_distill_failures", "backfill_distilled")]
+        assert crawler.backfill_distilled.call_args.kwargs["days"] == 7
+        assert crawler.method_calls[-2:] == [
+            m for m in crawler.method_calls
+            if m[0] in ("_retry_distill_failures", "backfill_distilled")]
 
-    def test_transport_error_aborts_batch_and_releases_claims(self):
+    def test_candidate_query_uses_configured_skip_sources(self):
+        cfg = {**LOCAL_CFG,
+               "analyzer": {"backend": "jieba",
+                            "distill": {"skip_sources": ["观察者网"]}}}
+        job, pg, crawler = self._job([], cfg=cfg)
+        job.run()
+        pg.get_missing_distilled_articles.assert_called_once_with(
+            days=7, limit=2, skip_sources=["观察者网"])
+
+    def test_transport_error_aborts_batch(self):
         rows = [{"url": "u1", "content": "x", "title": "t", "source_name": "s", "published_at": "p"},
                 {"url": "u2", "content": "y", "title": "t", "source_name": "s", "published_at": "p"}]
         job, pg, crawler = self._job(rows, raise_transport=True)
         out = job.run()
         assert out["aborted"] == "transport"
-        pg.release_distill_claims.assert_called_once_with(["u1", "u2"])
+        assert crawler._distill_article.call_count == 1
         crawler._retry_distill_failures.assert_not_called()   # 熔断后不跑 retry/backfill
 
-    def test_empty_claim_returns_early(self):
+    def test_empty_candidates_skips_distill(self):
         job, pg, crawler = self._job([])
         out = job.run()
-        assert out["claimed"] == 0
+        assert out["success"] == 0
         crawler._distill_article.assert_not_called()
 
-    def test_stop_event_releases_remaining_claims_and_skips_retry(self):
+    def test_in_memory_dedup_skips_attempted_url_in_same_round(self):
+        """候选查询无行锁/无 claim：同一 url 本轮已试过就不再重复调用 LLM。"""
+        row = {"url": "u1", "title": "t", "source_name": "s",
+               "published_at": "p", "content": "正文" * 10}
+        job, pg, crawler = self._job([row], distill_result=None)
+        crawler._distill_article.return_value = None  # 语义失败（模拟未记入 failed_tasks）
+        out = job.run()
+        assert out["failed"] == 1
+        assert crawler._distill_article.call_count == 1
+        assert pg.get_missing_distilled_articles.call_count == 2
+        crawler._retry_distill_failures.assert_called_once()  # 本轮正常结束后仍跑 retry/backfill
+
+    def test_stop_event_stops_and_skips_retry(self):
         import threading
         stop = threading.Event()
         rows = [{"url": "u1", "title": "t", "source_name": "s",
@@ -648,7 +650,7 @@ class TestJobRun:
         crawler._distill_article.side_effect = _distill
         out = job.run()
         assert out.get("stopped") is True
-        pg.release_distill_claims.assert_called_with(["u2"])
+        assert crawler._distill_article.call_count == 1
         crawler._retry_distill_failures.assert_not_called()
 
 
@@ -673,10 +675,10 @@ Expected: FAIL with `ModuleNotFoundError: No module named 'news.distill_batch'`
 - [ ] **Step 3: 实现 `news/distill_batch.py`**
 
 `DistillBatchJob.run` 流程（精确顺序）：
-1. `since = load_cfg["since"] or pg.get_or_init_distill_since(datetime.now().isoformat(timespec="seconds"))`；`skip_sources` 取 `config["analyzer"]["distill"]["skip_sources"]`。
-2. `while not stop_event_set:` 调 `pg.claim_missing_distilled_articles(limit=claim_limit, since=since, skip_sources=skip_sources, lease_seconds=lease_seconds, claimed_by=f"daemon:{pid}")`；空 → break。
-3. 逐条：处理前检查 `self._stopped()`——停机则 `pg.release_distill_claims(未处理 urls 含当前)` 并 `return {..., "stopped": True}`（不跑 retry/backfill）；`result = crawler._distill_article(pg, row, analyzer)`；传 `DistillTransportError` → `pg.release_distill_claims([剩余未处理 urls（含当前）])`，`return {..., "aborted": "transport"}`；`None` → `failed += 1`（failed_tasks 已由 analyzer 记录）；dict → `pg.apply_distill_result(row["url"], crawler._content_hash(row["content"]), result)` 为 True 则 `success += 1` 并构造 item 调 `crawler._persist_embeddings([item])`，False（守卫 0 行）则 `skipped += 1`。全部处理完 → `pg.release_distill_claims(已处理 urls)`（清理成功/失败 claim 行；failed 的由 failed_tasks 排除）。
-4. 本轮 claim 空后：`try:` `run_embedding_backfill(pg, crawler, limit=claim_limit)`（总数入 `embeddings`）；`crawler._retry_distill_failures(analyzer)`、`crawler.backfill_distilled(pg, analyzer, days=config["crawler"]["failure_retention_days"])`——其它异常 non-fatal catch 打印后继续；**`except DistillTransportError:` 直接 `return {..., "aborted": "transport"}`**（retry/backfill 内的熔断透传，CTO 重要 6）。
+1. 窗口天数取 `self._failure_retention_days = config["crawler"]["failure_retention_days"]`（默认 7，与每轮尾部 backfill 同口径）；`skip_sources` 取 `config["analyzer"]["distill"]["skip_sources"]`；本轮维护 `attempted: set` 已尝试 url 集合。
+2. `while not self._stopped():` 调 `pg.get_missing_distilled_articles(days=window_days, limit=claim_limit, skip_sources=skip_sources)`（只读候选，无领取表/租约）；空 → break；过滤 `url not in attempted` 得 `fresh`，为空 → break（防同轮重复领同一批）；`out["claimed"] += len(fresh)`（本轮尝试候选数）。
+3. 逐条：处理前检查 `self._stopped()`——停机则 `return {..., "stopped": True}`（不跑 retry/backfill）；`attempted.add(url)`；`result = crawler._distill_article(pg, row, analyzer)`；传 `DistillTransportError` → `return {..., "aborted": "transport"}`（无 claim 可释放）；`None` → `failed += 1`（failed_tasks 已由 analyzer 记录）；dict → `pg.apply_distill_result(row["url"], crawler._content_hash(row["content"]), result)` 为 True 则 `success += 1` 并构造 item 调 `crawler._persist_embeddings([item])`，False（守卫 0 行）则 `skipped += 1`。
+4. 候选循环结束后（或 stop 则提前返回）：`try:` `run_embedding_backfill(pg, crawler, limit=claim_limit)`（总数入 `embeddings`）；`crawler._retry_distill_failures(analyzer)`、`crawler.backfill_distilled(pg, analyzer, days=config["crawler"]["failure_retention_days"])`——其它异常 non-fatal catch 打印后继续；**`except DistillTransportError:` 直接 `out["aborted"] = "transport"`**（retry/backfill 内的熔断透传）。
 5. `run(self)` 开头若 `self._lock` 非空：**阻塞 `lock.acquire()`，跑完 `finally: lock.release()`**（本功能单任务无竞争；为功能二单飞预留）。
 6. `_stopped()` 读 `self._stop_event`（构造参数，见 Interfaces）——**不读 `crawler._stopping()`**。
 
@@ -689,7 +691,7 @@ Expected: 全 PASS。
 
 ```bash
 git add news/distill_batch.py tests/test_distill_batch.py
-git commit -m "feat: 本地批量提炼任务模块（领取→提炼→事务→向量→retry/backfill）"
+git commit -m "feat: 本地批量提炼任务模块（窗口候选→提炼→事务→向量→retry/backfill）"
 ```
 
 ---
@@ -776,7 +778,7 @@ def test_dim_mismatch_blocks_registration(capsys):
 def test_load_batch_distill_config_normalizes():
     from config import _load_batch_distill_config
     assert _load_batch_distill_config({}) == {"enabled": False, "interval_min": 120,
-        "since": "", "claim_limit": 20, "lease_seconds": 7200, "stall_threshold_hours": 3.0}
+        "claim_limit": 20, "stall_threshold_hours": 3.0}
     d = _load_batch_distill_config({"batch_distill": {"enabled": True, "interval_min": "60"}})
     assert d["enabled"] is True and d["interval_min"] == 60
 ```
@@ -793,12 +795,10 @@ Expected: FAIL with `AttributeError: module 'news.distill_batch' has no attribut
 batch_distill:
   enabled: false          # 本地批量提炼开关（部署时设 true；回滚即设回 false）
   interval_min: 120       # 批量间隔（分钟；spike 可定稿调整，如 60）
-  since: ""               # 空=首次启用时刻（自动写入 distill_state）；也可显式 "YYYY-MM-DD HH:MM"
-  claim_limit: 20         # 每次领取篇数
-  lease_seconds: 7200     # 领取租约（崩溃后过期回收）
+  claim_limit: 20         # 每页读取候选篇数（滚动窗口见 crawler.failure_retention_days）
   stall_threshold_hours: 3.0  # 推送停摆回退阈值（小时）
 ```
-`config.py`（CTO 阻塞 1）：新增 `_load_batch_distill_config(raw: dict) -> dict` 归一化（enabled bool / interval_min int / since str / claim_limit int / lease_seconds int / stall_threshold_hours float，缺省同上表默认），并在 `load_config` 返回 dict（`config.py:394-404`）加一项 `"batch_distill": _load_batch_distill_config(raw),`。验证：`uv run python -c "from config import load_config; print(load_config('config/config.yaml')['batch_distill'])"` 打印出该 dict。
+`config.py`（CTO 阻塞 1）：新增 `_load_batch_distill_config(raw: dict) -> dict` 归一化（enabled bool / interval_min int / claim_limit int / stall_threshold_hours float，缺省同上表默认；无 since/lease_seconds），并在 `load_config` 返回 dict（`config.py:394-404`）加一项 `"batch_distill": _load_batch_distill_config(raw),`。验证：`uv run python -c "from config import load_config; print(load_config('config/config.yaml')['batch_distill'])"` 打印出该 dict。
 `news/distill_batch.py` 加 `register_batch_job`（按 Interfaces 描述，含 `print` 告警文案句号说明）。
 `main.py`：`run()` 第 5 步注册 `Crawl`/`Sync` 之后加：
 ```python
@@ -836,7 +836,7 @@ git commit -m "feat: daemon 装配 DistillBatch 定时任务与 batch_distill �
 - Create: `tests/test_news_window_distilled.py`
 
 **Interfaces:**
-- Consumes: Task 2 `PostgreSQL.distill_stalled(threshold_hours) -> bool`；现有 `_DISTILLED_FRESH_LEFT`。
+- Consumes: Task 2 `PostgreSQL.distill_stalled(threshold_hours, skip_sources=None, window_days=7) -> bool`（窗口收口，排除历史积压）；现有 `_DISTILLED_FRESH_LEFT`。
 - Produces:
   - `PostgreSQL.get_news_in_window(self, start, end, limit=30, *, source_id_blacklist=None, include_distilled=True, distilled_only: bool = False, stall_threshold_hours: float = 3.0, stall_skip_sources: Optional[List[str]] = None) -> List[Dict]`
   - MCP `get_incremental_news(start: str, end: str, max_items: int = 500, distilled_only: bool = False) -> str`
@@ -873,6 +873,27 @@ class TestGetNewsInWindowDistilledOnly:
         sql, _ = capture_sql(mock_cursor)
         assert "d.url IS NOT NULL" not in sql and "LEFT JOIN news_distilled" in sql
 
+    def test_distilled_only_filters_when_window_backlog_below_stall(self, db, mock_cursor):
+        """stall 查询按滚动窗口收口（窗口外历史不触发）；无积压 → 过滤生效。"""
+        mock_cursor.fetchone.return_value = (False,)
+        db.get_news_in_window("2026-12-16 09:00", "2026-12-16 12:00",
+                              distilled_only=True)
+        calls = mock_cursor.execute.call_args_list
+        stall_sql, stall_params = calls[0][0][0], calls[0][0][1]
+        assert "a.created_at >= NOW() - make_interval(days => %s)" in stall_sql
+        assert 7 in stall_params
+        sql, _ = capture_sql(mock_cursor)
+        assert "d.url IS NOT NULL" in sql
+
+    def test_distilled_only_falls_back_when_window_backlog_stalled(self, db, mock_cursor):
+        """窗口内积压超阈值（真实 distill_stalled 返回 True）→ 回退 title-only。"""
+        mock_cursor.fetchone.return_value = (True,)
+        db.get_news_in_window("2026-12-16 09:00", "2026-12-16 12:00",
+                              distilled_only=True)
+        sql, _ = capture_sql(mock_cursor)
+        assert "d.url IS NOT NULL" not in sql
+        assert "LEFT JOIN news_distilled" in sql
+
     def test_distilled_only_passes_skip_sources_to_stall_check(self, db, mock_cursor):
         with patch.object(type(db), "distill_stalled", return_value=False) as m:
             db.get_news_in_window("2026-12-16 09:00", "2026-12-16 12:00",
@@ -905,7 +926,7 @@ Expected: FAIL（`TypeError: get_news_in_window() got an unexpected keyword argu
 
 - [ ] **Step 3: 实现**
 
-- `get_news_in_window`：签名加 `distilled_only: bool = False, stall_threshold_hours: float = 3.0, stall_skip_sources: Optional[List[str]] = None`；join 条件改为 `join = _DISTILLED_FRESH_LEFT if (include_distilled or distilled_only) else ""`；在拼 conditions 前：`if distilled_only and not self.distill_stalled(stall_threshold_hours, skip_sources=stall_skip_sources): conditions.append("d.url IS NOT NULL")`。`distilled_cols` 仍按 `include_distilled` 控制。
+- `get_news_in_window`：签名加 `distilled_only: bool = False, stall_threshold_hours: float = 3.0, stall_skip_sources: Optional[List[str]] = None`（现有调用签名不变）；join 条件改为 `join = _DISTILLED_FRESH_LEFT if (include_distilled or distilled_only) else ""`；在拼 conditions 前：`if distilled_only and not self.distill_stalled(stall_threshold_hours, skip_sources=stall_skip_sources): conditions.append("d.url IS NOT NULL")`（`distill_stalled` 内部按 `window_days=7` 滚动窗口收口，历史积压不触发停摆）。`distilled_cols` 仍按 `include_distilled` 控制。
 - `news_server`：模块顶部 `_stall_threshold_hours = 3.0`、`_stall_skip_sources: List[str] = []`；`init_db`（`:49`）`global` 加两者并赋 `float((cfg.get("batch_distill") or {}).get("stall_threshold_hours", 3.0))` 与 `list((cfg.get("analyzer", {}).get("distill", {}) or {}).get("skip_sources") or [])`；`get_incremental_news` 加参数 `distilled_only: bool = False`（docstring 补一句「True 时只拉已提炼条目（未提炼的不进报告）；批量停摆时服务端自动回退全量（title-only）」），调用改为 `_db.get_news_in_window(start, end, max_items, source_id_blacklist=_blacklist, include_distilled=True, distilled_only=distilled_only, stall_threshold_hours=_stall_threshold_hours, stall_skip_sources=_stall_skip_sources)`。
 - `agent/weixin_report.md` 第 12 行整行替换为：
   `1. 调用 get_incremental_news(start, end, distilled_only=true) 拉取窗口增量原料（只拉一次，不要重复拉取）。`
@@ -961,8 +982,8 @@ result = crawler.backfill_distilled(
 - [ ] **Step 3: 文档同步（逐处精确改）**
 
 1. `docs/agent/news-distillation.md` 第 3 行状态行后追加一段：
-   `> **2026-12-16 变更（本地批量提炼迁移）**：提炼执行者改为本地 Ollama 定时批量（docs/specs/2026-12-16-local-batch-distill.md）；本稿 §2/§7/§8 相关承诺的处置见该 spec §0 对照表（#1 开关语义、#2 写入时点、#6 两段式覆盖、#8 三表维度、#10 降级三层/开关注释、#13 本地模型、#14 领取与熔断、#20 refetch 延迟、#23 配置缺失语义）；其余承诺继承不变。`
-2. `CLAUDE.md:191`（新闻提炼派生层段）与 `CLAUDE.md:203`（analyzer config 段）：按事实更新为——写入方新增 `news/distill_batch.py` 的 `DistillBatchJob`（daemon `distill_batch` 开关 + `batch_distill.enabled`，每 2h 批量、本地 Ollama、spike 定档 qwen3:8b）；`analyzer.backend` 只管爬取链路（jieba）；`_retry_distill_failures`/`backfill_distilled` 由批量任务驱动（回滚态 backend=agent 仍走 crawler 门控段）；推送 `get_incremental_news(…, distilled_only=true)`。`CLAUDE.md:529` 行补「本地批量：`.env` 指向 `http://localhost:11434/v1` + `batch_distill.enabled: true`，部署删 `ANALYZER_BACKEND=agent`」。
+   `> **2026-12-16 变更（本地批量提炼迁移）**：提炼执行者改为本地 Ollama 定时批量（docs/specs/2026-12-16-local-batch-distill.md）；本稿 §2/§7/§8 相关承诺的处置见该 spec §0 对照表（#1 开关语义、#2 写入时点、#6 两段式覆盖、#8 三表维度、#10 降级三层/开关注释、#13 本地模型、#14 滚动窗口与熔断、#20 refetch 延迟、#23 配置缺失语义）；其余承诺继承不变。`
+2. `CLAUDE.md:191`（新闻提炼派生层段）与 `CLAUDE.md:203`（analyzer config 段）：按事实更新为——写入方新增 `news/distill_batch.py` 的 `DistillBatchJob`（daemon `distill_batch` 开关 + `batch_distill.enabled`，每 2h 批量、本地 Ollama、spike 定档 qwen3:8b）；`analyzer.backend` 只管爬取链路（jieba）；`_retry_distill_failures`/`backfill_distilled` 由批量任务驱动（回滚态 backend=agent 仍走 crawler 门控段）；推送 `get_incremental_news(…, distilled_only=true)`；**无 distill_claims/distill_state/lease_seconds/since**，候选与停摆判定统一按 `crawler.failure_retention_days`（默认 7 天）滚动窗口收口（每轮尾部 backfill 同口径安全网；更早历史 CLI 手动回填）。`CLAUDE.md:529` 行补「本地批量：`.env` 指向 `http://localhost:11434/v1` + `batch_distill.enabled: true`，部署删 `ANALYZER_BACKEND=agent`」；部署清单加首跑观察 `success>0`（`aborted` 查模型 pull/Ollama 可达）。
 3. **可执行部署步骤清单**（写进 CLAUDE.md 的 env/运行段，CTO 重要 11）：① `ollama pull qwen3:8b`；② `.env` 删 `ANALYZER_BACKEND=agent` 行，设 `MODELS_DISTILL_BASE_URL=http://localhost:11434/v1`、`MODELS_DISTILL_MODEL=qwen3:8b`、`MODELS_DISTILL_API_KEY=ollama`；③ `config/config.yaml` `batch_distill.enabled: true`；④ 重启 daemon（注册 `DistillBatch`，每 120 分钟）；回滚 = `batch_distill.enabled: false` + 恢复 `.env` 的 `ANALYZER_BACKEND=agent` 行。
 4. **`CLAUDE.md:89-91` CLI 注释修正**（CTO 重要 11）：把「requires analyzer.backend: agent + MODELS_DISTILL_*」改为「requires 本地 Ollama 的 `MODELS_DISTILL_*`（base_url 指向 localhost）与 `batch_distill` 配置段；不再依赖 analyzer.backend」。
 
@@ -982,8 +1003,8 @@ git commit -m "feat: CLI 注入批量 analyzer + 旧稿/CLAUDE.md 文档同步"
 
 ## Self-Review（写完自查记录）
 
-- **Spec 覆盖**：§4.1 开关/调度/锁/领取/相位扩展项→Task 2/5/6（相位对齐为需扩展项，本计划不实现——spec 已注明不做则按 2h 计）；§4.2 模型候选与 thinking 关闭→Task 1 spike；§4.3 契约拆分/注入/驱动→Task 4/5；§4.4 两段式覆盖→Task 4；§4.5 事务/守卫/向量补齐→Task 2/4/5；§4.6 推送解耦/停摆积压信号→Task 7；§4.7 回填范围收口（since）→Task 2/5；§7 边界→Task 2/3/4/7；§8 spike 七道门→Task 1；§9 测试与文档同步→各任务 + Task 8。
-- **Step 扫描**：每步给签名/断言/命令；无「处理边界情况」类留白；「走 Task 2 的 claim 接口」等选边均已写死。
-- **类型一致**：`DistillTransportError`、`apply_distill_result`、`claim_missing_distilled_articles`、`DistillBatchJob.run`、`register_batch_job`、`get_news_in_window(... distilled_only=, stall_threshold_hours=)` 在 Interfaces 与测试中签名一致。
+- **Spec 覆盖**：§4.1 开关/调度/锁/滚动窗口候选/相位扩展项→Task 2/5/6（相位对齐为需扩展项，本计划不实现——spec 已注明不做则按 2h 计）；§4.2 模型候选与 thinking 关闭→Task 1 spike；§4.3 契约拆分/注入/驱动→Task 4/5；§4.4 两段式覆盖→Task 4；§4.5 事务/守卫/向量补齐→Task 2/4/5；§4.6 推送解耦/停摆窗口收口→Task 7；§4.7 回填滚动窗口→Task 2/5；§7 边界→Task 2/3/4/7；§8 spike 七道门→Task 1；§9 测试与文档同步→各任务 + Task 8。
+- **Step 扫描**：每步给签名/断言/命令；无「处理边界情况」类留白；「走 Task 2 的只读候选查询」等选边均已写死。
+- **类型一致**：`DistillTransportError`、`apply_distill_result`、`get_missing_distilled_articles`、`distill_stalled(..., window_days=7)`、`DistillBatchJob.run`、`register_batch_job`、`get_news_in_window(... distilled_only=, stall_threshold_hours=)` 在 Interfaces 与测试中签名一致。
 - **Review Focus**：5 条各自钉在 Task 3 / Task 4 / Task 2 / Task 7 / Task 4。
 - **比例**：以签名+测试+断言为主，无整段实现转录。
