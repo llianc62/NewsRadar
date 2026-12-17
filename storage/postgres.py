@@ -1694,6 +1694,9 @@ class PostgreSQL:
         self, start: str, end: str, limit: int = 30,
         *, source_id_blacklist: Optional[List[str]] = None,
         include_distilled: bool = True,
+        distilled_only: bool = False,
+        stall_threshold_hours: float = 3.0,
+        stall_skip_sources: Optional[List[str]] = None,
     ) -> List[Dict[str, Any]]:
         """时间窗口内的新闻（通用读路径，微信定时推送等调用方共用）。
 
@@ -1704,6 +1707,8 @@ class PostgreSQL:
         新鲜提炼行（content_hash 水合，stale 行不泄漏），附加
         ``distill_summary / event_type / key_facts`` 三列；无提炼行的
         条目照常返回（提炼字段为 NULL）。
+        *distilled_only* 仅返回有新鲜提炼行的条目；若检测到提炼停摆
+        （积压超过 *stall_threshold_hours*）则自动回退 title-only。
         """
         conditions = [
             "COALESCE(crawled_at, created_at) >= %s",
@@ -1713,11 +1718,14 @@ class PostgreSQL:
         if source_id_blacklist:
             conditions.append("NOT (source_id = ANY(%s))")
             params.append(list(source_id_blacklist))
+        if distilled_only and not self.distill_stalled(
+                stall_threshold_hours, skip_sources=stall_skip_sources):
+            conditions.append("d.url IS NOT NULL")
 
         distilled_cols = (", d.summary AS distill_summary"
                           ", d.event_type, d.key_facts"
                           ) if include_distilled else ""
-        join = _DISTILLED_FRESH_LEFT if include_distilled else ""
+        join = _DISTILLED_FRESH_LEFT if (include_distilled or distilled_only) else ""
 
         with self.get_conn() as conn:
             with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
