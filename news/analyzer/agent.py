@@ -48,6 +48,24 @@ _EVENT_TYPES = frozenset({
 })
 
 
+class DistillTransportError(RuntimeError):
+    """连接类异常（Ollama 不可达/超时/服务端 5xx 等）——批量层须整批中止,不计单篇失败。"""
+
+
+def _is_transport_error(exc: BaseException) -> bool:
+    """服务级不可用判定：openai 连接/超时/状态码 + 内置网络异常。"""
+    try:
+        import openai
+        if isinstance(exc, (openai.APIConnectionError, openai.APITimeoutError)):
+            return True
+        if isinstance(exc, openai.APIStatusError) and (
+                exc.status_code in (404, 429) or exc.status_code >= 500):
+            return True
+    except ImportError:
+        pass
+    return isinstance(exc, (ConnectionError, TimeoutError, OSError))
+
+
 def _clamp_score(value: Any) -> Optional[int]:
     """0-100 整数分数；非法值返回 None（字段级置 NULL）。"""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -125,7 +143,12 @@ class AgentAnalyzer(Analyzer):
         if not rest:
             return
         items = rest
-        results = self.distill_batch(items)
+        try:
+            results = self.distill_batch(items)
+        except DistillTransportError as exc:
+            print(f"[AgentAnalyzer] 提炼连接异常，整批回退 jieba: {exc}")
+            self._jieba.analyze_sentiment(rest)
+            return
         for item, result in zip(items, results):
             if result is None:
                 self._jieba.analyze_sentiment([item])
@@ -163,17 +186,45 @@ class AgentAnalyzer(Analyzer):
         return asyncio.run(self._distill_async(items))
 
     async def _distill_async(self, items: list) -> List[Optional[dict]]:
+        if self._max_concurrency == 1:
+            results: List[Optional[dict]] = []
+            for item in items:
+                try:
+                    results.append(await self._distill_one(item))
+                except Exception as exc:
+                    if _is_transport_error(exc):
+                        raise DistillTransportError(str(exc)[:300]) from exc
+                    self._record_distill_failure(item, str(exc)[:300])
+                    results.append(None)
+            return results
+
         sem = asyncio.Semaphore(self._max_concurrency)
 
         async def run_one(item):
             async with sem:
                 try:
-                    return await self._distill_one(item)
+                    return item, await self._distill_one(item)
                 except Exception as exc:
-                    self._record_distill_failure(item, str(exc)[:300])
-                    return None
+                    return item, exc
 
-        return list(await asyncio.gather(*(run_one(it) for it in items)))
+        gathered = await asyncio.gather(
+            *(run_one(it) for it in items), return_exceptions=True)
+        for entry in gathered:
+            if isinstance(entry, BaseException):
+                if isinstance(entry, Exception) and _is_transport_error(entry):
+                    raise DistillTransportError(str(entry)[:300]) from entry
+                raise entry
+            _, res = entry
+            if isinstance(res, Exception) and _is_transport_error(res):
+                raise DistillTransportError(str(res)[:300]) from res
+        results: List[Optional[dict]] = []
+        for item, res in gathered:
+            if isinstance(res, BaseException):
+                self._record_distill_failure(item, str(res)[:300])
+                results.append(None)
+            else:
+                results.append(res)
+        return results
 
     async def _distill_one(self, item: dict) -> dict:
         """提炼单篇：一次调用 + JSON 校验失败重试，字段级坏值置 NULL。"""
