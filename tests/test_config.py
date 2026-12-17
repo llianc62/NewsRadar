@@ -204,5 +204,12 @@ def test_batch_distill_config_loaded_from_production_yaml():
     cfg = load_config("config/config.yaml")["batch_distill"]
     assert cfg == {
         "enabled": False, "interval_min": 120,
-        "claim_limit": 20, "stall_threshold_hours": 3.0,
+        "claim_limit": 20, "reasoning_effort": "none",
+        "stall_threshold_hours": 3.0,
     }
+
+
+def test_batch_distill_reasoning_effort_configurable(tmp_path):
+    path = _write_config(
+        tmp_path, "batch_distill:\n  reasoning_effort: \"\"\n", "re.yaml")
+    assert load_config(str(path))["batch_distill"]["reasoning_effort"] == ""

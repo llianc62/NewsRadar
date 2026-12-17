@@ -19,9 +19,14 @@ class TestConfig:
         cfg = dbatch.load_batch_config({})
         assert cfg == {
             "enabled": False, "interval_min": 120, "claim_limit": 20,
-            "stall_threshold_hours": 3.0,
+            "reasoning_effort": "none", "stall_threshold_hours": 3.0,
         }
         assert "since" not in cfg and "lease_seconds" not in cfg
+
+    def test_load_reasoning_effort_override(self):
+        assert dbatch.load_batch_config(
+            {"batch_distill": {"reasoning_effort": ""}}
+        )["reasoning_effort"] == ""
 
     def test_validate_missing_models(self):
         cfg = {"batch_distill": {"enabled": True}, "analyzer": {"backend": "jieba"}}
@@ -44,6 +49,30 @@ class TestConfig:
                          "base_url": "https://api.deepseek.com", "api_key": "k"}}}}
         with pytest.raises(ValueError):
             dbatch.build_batch_analyzer(cfg)
+
+
+class TestBuildBatchAnalyzerReasoningEffort:
+    def _spy(self, monkeypatch):
+        captured = {}
+
+        class SpyClient:
+            def __init__(self, **kwargs):
+                captured.update(kwargs)
+
+        monkeypatch.setattr("news.analyzer.agent.OpenAIClient", SpyClient)
+        return captured
+
+    def test_default_passes_none(self, monkeypatch):
+        captured = self._spy(monkeypatch)
+        dbatch.build_batch_analyzer(LOCAL_CFG)
+        assert captured.get("reasoning_effort") == "none"
+
+    def test_empty_override_not_passed(self, monkeypatch):
+        captured = self._spy(monkeypatch)
+        cfg = {**LOCAL_CFG, "batch_distill": {
+            **LOCAL_CFG["batch_distill"], "reasoning_effort": ""}}
+        dbatch.build_batch_analyzer(cfg)
+        assert "reasoning_effort" not in captured
 
 
 class TestJobRun:

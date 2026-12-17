@@ -114,14 +114,19 @@ class AgentAnalyzer(Analyzer):
         self._skip_sources = frozenset(dcfg.get("skip_sources") or [])
 
         self._model_name = distill_model["model"]
-        self._client = OpenAIClient(
-            api_key=distill_model["api_key"],
-            base_url=distill_model.get("base_url", ""),
-            model=distill_model["model"],
-            model_kwargs={"response_format": {"type": "json_object"}},
-            max_retries=2,
-            request_timeout=int(dcfg.get("timeout_seconds", 60)),
-        )
+        client_kwargs = {
+            "api_key": distill_model["api_key"],
+            "base_url": distill_model.get("base_url", ""),
+            "model": distill_model["model"],
+            "model_kwargs": {"response_format": {"type": "json_object"}},
+            "max_retries": 2,
+            "request_timeout": int(dcfg.get("timeout_seconds", 60)),
+        }
+        reasoning_effort = dcfg.get("reasoning_effort")
+        if reasoning_effort:
+            # ollama OpenAI 兼容端点关 qwen3 thinking 的唯一有效参数
+            client_kwargs["reasoning_effort"] = reasoning_effort
+        self._client = OpenAIClient(**client_kwargs)
 
     # ── Analyzer 接口 ───────────────────────────────────────────────
 

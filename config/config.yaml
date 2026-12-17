@@ -351,6 +351,7 @@ batch_distill:
   enabled: false          # 本地批量提炼开关（部署时设 true；回滚即设回 false）
   interval_min: 120       # 批量间隔（分钟；spike 可定稿调整，如 60）
   claim_limit: 20         # 每页读取候选篇数（滚动窗口，见 crawler.failure_retention_days）
+  reasoning_effort: "none"  # qwen3 关 thinking 的 Ollama OpenAI 端点参数（spike 实测唯一有效方式）；换非 thinking 模型可设 "" 不传
   stall_threshold_hours: 3.0  # 推送停摆回退阈值（小时）
 
 web:

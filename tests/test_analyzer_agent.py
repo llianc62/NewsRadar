@@ -395,3 +395,42 @@ class TestTransportErrorClassification:
         assert all(it.get("sentiment_score") is not None for it in items)  # jieba 兜底
         assert "_distilled" not in items[0]
         db.record_failure.assert_not_called()
+
+
+# ── reasoning_effort（qwen3 关 thinking 的 Ollama 参数） ────────────
+
+
+class TestReasoningEffort:
+    def test_reasoning_effort_passed_when_configured(self, monkeypatch):
+        captured = {}
+
+        class SpyClient:
+            def __init__(self, **kwargs):
+                captured.update(kwargs)
+
+        monkeypatch.setattr("news.analyzer.agent.OpenAIClient", SpyClient)
+        cfg = make_config()
+        cfg["analyzer"]["distill"]["reasoning_effort"] = "none"
+        AgentAnalyzer(cfg)
+        assert captured.get("reasoning_effort") == "none"
+
+    def test_reasoning_effort_absent_or_empty_not_passed(self, monkeypatch):
+        captured = []
+
+        class SpyClient:
+            def __init__(self, **kwargs):
+                captured.append(kwargs)
+
+        monkeypatch.setattr("news.analyzer.agent.OpenAIClient", SpyClient)
+        AgentAnalyzer(make_config())
+        cfg = make_config()
+        cfg["analyzer"]["distill"]["reasoning_effort"] = ""
+        AgentAnalyzer(cfg)
+        assert len(captured) == 2
+        assert all("reasoning_effort" not in kw for kw in captured)
+
+    def test_real_client_carries_reasoning_effort(self):
+        cfg = make_config()
+        cfg["analyzer"]["distill"]["reasoning_effort"] = "none"
+        analyzer = AgentAnalyzer(cfg)
+        assert analyzer._client.reasoning_effort == "none"

@@ -63,7 +63,7 @@ def test_dim_mismatch_blocks_registration(capsys):
 def test_load_batch_distill_config_normalizes():
     from config import _load_batch_distill_config
     assert _load_batch_distill_config({}) == {"enabled": False, "interval_min": 120,
-        "claim_limit": 20, "stall_threshold_hours": 3.0}
+        "claim_limit": 20, "reasoning_effort": "none", "stall_threshold_hours": 3.0}
     d = _load_batch_distill_config({"batch_distill": {"enabled": True, "interval_min": "60"}})
     assert d["enabled"] is True and d["interval_min"] == 60
 
