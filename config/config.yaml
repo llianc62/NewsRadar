@@ -350,9 +350,7 @@ analyzer:
 batch_distill:
   enabled: false          # 本地批量提炼开关（部署时设 true；回滚即设回 false）
   interval_min: 120       # 批量间隔（分钟；spike 可定稿调整，如 60）
-  since: ""               # 空=首次启用时刻（自动写入 distill_state）；也可显式 "YYYY-MM-DD HH:MM"
-  claim_limit: 20         # 每次领取篇数
-  lease_seconds: 7200     # 领取租约（崩溃后过期回收）
+  claim_limit: 20         # 每页读取候选篇数（滚动窗口，见 crawler.failure_retention_days）
   stall_threshold_hours: 3.0  # 推送停摆回退阈值（小时）
 
 web:
