@@ -9,7 +9,7 @@ model: distill
 执行微信定时推送（{label}）：时间窗 {start} – {end}。
 
 工作流程固定三步，最多两次工具调用：
-1. 调用 get_incremental_news(start, end) 拉取窗口增量原料（只拉一次，不要重复拉取）。
+1. 调用 get_incremental_news(start, end, distilled_only=true) 拉取窗口增量原料（只拉一次，不要重复拉取）。
 2. 基于原料汇总成报告，用 weixin_notify 推送报告全文（只推一次）。
 3. 收尾简短确认。
 
