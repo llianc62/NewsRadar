@@ -21,6 +21,7 @@ import random
 import re
 import threading
 import time
+from datetime import datetime, timedelta
 import requests
 from requests.adapters import HTTPAdapter
 
@@ -1367,15 +1368,13 @@ class Crawler:
         self._get_pg_db().upsert_news_embeddings(
             [(u, v) for u, v in zip(urls, vectors)])
 
-    def _distill_article(self, pg: Any, row: Dict[str, Any]) -> bool:
-        """提炼单篇已入库文章并写两张派生表，返回是否成功。
+    def _distill_article(
+        self, pg: Any, row: Dict[str, Any], analyzer: Any,
+    ) -> Optional[dict]:
+        """提炼单篇已入库文章，返回原样结果 dict 或 None（语义失败）。
 
-        *row* 需含 url/title/source_name/published_at/content
-        （来自 :meth:`PostgreSQL.get_news_content`）。
+        不做任何持久化；传输异常（DistillTransportError）透传。
         """
-        analyzer = self._get_analyzer()
-        if not hasattr(analyzer, "distill_batch"):
-            return False
         item = {
             "url": row["url"],
             "title": row.get("title", ""),
@@ -1383,16 +1382,12 @@ class Crawler:
             "published_at": str(row.get("published_at") or ""),
             "content": row.get("content", ""),
         }
-        result = analyzer.distill_batch([item])[0]
-        if result is None:
-            return False
-        item["_distilled"] = result
-        self._persist_distilled([item])
-        self._persist_embeddings([item])
-        return True
+        return analyzer.distill_batch([item])[0]
 
-    def _retry_one_distill(self, pg: Any, task: Dict[str, Any]) -> bool:
-        """重试单条 distill 任务：重读正文 → 提炼 → 落库 → 标 completed。"""
+    def _retry_one_distill(
+        self, pg: Any, task: Dict[str, Any], analyzer: Any,
+    ) -> bool:
+        """重试单条 distill 任务：重读正文 → 提炼 → 事务落库 → 标 completed。"""
         url = (task.get("context") or {}).get("url", "")
         if not url:
             pg.mark_failure_completed(task["id"])
@@ -1403,19 +1398,32 @@ class Crawler:
             # 重新入队，当前任务不占重试位
             pg.mark_failure_completed(task["id"])
             return False
-        if self._distill_article(pg, row):
-            pg.mark_failure_completed(task["id"])
-            print(f"[Crawler] Retry success (distill): {url}")
-            return True
-        pg.mark_failure_retried(task["id"], error="distill failed")
-        print(f"[Crawler] Retry failed (distill): {url}")
-        return False
+        result = self._distill_article(pg, row, analyzer)
+        if result is None:
+            pg.mark_failure_retried(task["id"], error="distill failed")
+            print(f"[Crawler] Retry failed (distill): {url}")
+            return False
+        ok = pg.apply_distill_result(
+            row["url"], self._content_hash(row.get("content") or ""), result)
+        if not ok:
+            pg.mark_failure_retried(task["id"], error="content changed")
+            print(f"[Crawler] Retry skipped (distill, hash guard): {url}")
+            return False
+        item = {
+            "url": row["url"],
+            "title": row.get("title", ""),
+            "source_name": row.get("source_name", ""),
+            "published_at": str(row.get("published_at") or ""),
+            "_distilled": result,
+        }
+        self._persist_embeddings([item])
+        pg.mark_failure_completed(task["id"])
+        print(f"[Crawler] Retry success (distill): {url}")
+        return True
 
-    def _retry_distill_failures(self) -> Dict[str, int]:
+    def _retry_distill_failures(self, analyzer: Any) -> Dict[str, int]:
         """重试 pending 的 distill 失败任务（指数退避由 SQL 侧保证）。"""
-        analyzer = self._get_analyzer()
-        if not hasattr(analyzer, "distill_batch"):
-            return {"total": 0, "success": 0}
+        from news.analyzer.agent import DistillTransportError
         pg = self._get_pg_db()
         tasks = pg.get_pending_failures(
             task_type="distill", limit=self.retry_batch_size,
@@ -1430,7 +1438,9 @@ class Crawler:
             if self._stopping():
                 break
             try:
-                ok = self._retry_one_distill(pg, task)
+                ok = self._retry_one_distill(pg, task, analyzer)
+            except DistillTransportError:
+                raise
             except Exception as e:
                 print(f"[Crawler] Retry task {task.get('id')} error "
                       f"(skipped, non-fatal): {e}")
@@ -1443,6 +1453,8 @@ class Crawler:
     def backfill_distilled(
         self,
         pg: Any,
+        analyzer: Any,
+        *,
         days: Optional[int] = None,
         date_from: Optional[str] = None,
         date_to: Optional[str] = None,
@@ -1451,75 +1463,94 @@ class Crawler:
     ) -> Dict[str, int]:
         """补齐"有正文但无新鲜提炼行"的孤儿（同构 content backfill）。
 
-        覆盖 daemon 停机漏提炼 / cloud sync 合并的新行 / refetch 后
-        content_hash 失配的过期行 / 提炼时 LLM 挂掉的历史孤儿。排除
-        pending(已排队)与 failed(重试打满)任务记录。daemon 每轮重试后
-        跑（*days* 窗口 + retry_batch_size 上限）；CLI 存量回填走
-        *date_from*/*date_to* 范围 + 显式 *limit* 上限。
+        非 dry_run 经领取接口互斥领取逐条提炼（语义失败由 analyzer 记
+        failed_tasks）；dry_run 仅反连接计数不 claim 不调 LLM。
 
         Raises:
             ValueError: 既无 *days* 窗口又无 *limit*——无上限全库反连接
                 （带正文逐行 sha256）不可接受，必须显式约束。
         """
-        # 非 agent 后端先短路：不跑反连接查询（jieba 模式 --dry-run
-        # 也不该全库扫一遍）
-        if not hasattr(self._get_analyzer(), "distill_batch"):
-            print("[Crawler] analyzer 非 agent 后端，无提炼写入方，跳过 backfill")
-            return {"total": 0, "success": 0, "failed": 0}
         if days is None and limit is None:
             raise ValueError(
                 "backfill_distilled 需要 days 窗口或显式 limit，"
                 "拒绝无上限全库回填")
 
-        try:
-            # 堵口: 黑名单源文章永无提炼行,不排除的话每轮 backfill
-            # 都会捡回烧 LLM,fetch 路径省的 token 原样烧回。
-            skip_sources = (
-                self._config.get("analyzer", {}).get("distill", {})
-                or {}).get("skip_sources") or []
-            rows = list(pg.get_missing_distilled_articles(
-                days=days, date_from=date_from, date_to=date_to,
-                limit=self.retry_batch_size if days is not None else limit,
-                skip_sources=skip_sources,
-            ))
-        except Exception as e:
-            print(f"[Crawler] Distill backfill query error (non-fatal): {e}")
-            return {"total": 0, "success": 0, "failed": 0}
-
+        skip_sources = (
+            self._config.get("analyzer", {}).get("distill", {})
+            or {}
+        ).get("skip_sources") or []
         if dry_run:
+            try:
+                rows = list(pg.get_missing_distilled_articles(
+                    days=days, date_from=date_from, date_to=date_to,
+                    limit=self.retry_batch_size if days is not None else limit,
+                    skip_sources=skip_sources,
+                ))
+            except Exception as e:
+                print(f"[Crawler] Distill backfill query error (non-fatal): {e}")
+                return {"total": 0, "success": 0, "failed": 0}
             # 中文 ≈ 2 字符/token 的量级估算，够决策不够记账
             est = sum(min(len(r.get("content") or ""), 3000) for r in rows) // 2
             return {"total": len(rows), "estimated_tokens": est,
                     "success": 0, "failed": 0}
 
+        claim_kwargs: Dict[str, Any] = {
+            "limit": self.retry_batch_size if days is not None else limit,
+            "skip_sources": skip_sources,
+        }
+        if days is not None:
+            claim_kwargs["since"] = (
+                datetime.now() - timedelta(days=days)
+            ).strftime("%Y-%m-%d %H:%M:%S")
+        if date_from:
+            claim_kwargs["date_from"] = date_from
+        if date_to:
+            claim_kwargs["date_to"] = date_to
+        try:
+            rows = list(pg.claim_missing_distilled_articles(**claim_kwargs))
+        except Exception as e:
+            print(f"[Crawler] Distill backfill query error (non-fatal): {e}")
+            return {"total": 0, "success": 0, "failed": 0}
+
         if not rows:
             return {"total": 0, "success": 0, "failed": 0}
 
+        from news.analyzer.agent import DistillTransportError
         print(f"[Crawler] Backfill: {len(rows)} article(s) without "
               f"fresh distilled row")
         success = failed = 0
+        all_urls = [r.get("url", "") for r in rows]
+        processed = set()
         for row in rows:
             if self._stopping():
                 break
-            context = {
-                "url": row.get("url", ""),
-                "title": row.get("title", ""),
-                "source_id": row.get("source_id", ""),
-                "source_name": row.get("source_name", ""),
-                "error": "backfill: distilled row missing",
-            }
+            url = row.get("url", "")
             try:
-                task_id = pg.record_failure("distill", context, self.max_retry)
-                if task_id is None:
-                    continue  # 并发下已有记录，交给常规退避
-                if self._retry_one_distill(pg, {"id": task_id, "context": context}):
-                    success += 1
-                else:
-                    failed += 1
-            except Exception as e:
-                print(f"[Crawler] Distill backfill task error "
-                      f"(skipped, non-fatal): {e}")
+                result = self._distill_article(pg, row, analyzer)
+            except DistillTransportError:
+                remaining = [r.get("url", "") for r in rows
+                             if r.get("url", "") not in processed]
+                pg.release_distill_claims(remaining)
+                raise
+            processed.add(url)
+            if result is None:
+                failed += 1
                 continue
+            ok = pg.apply_distill_result(
+                url, self._content_hash(row.get("content") or ""), result)
+            if not ok:
+                failed += 1
+                continue
+            success += 1
+            item = {
+                "url": url,
+                "title": row.get("title", ""),
+                "source_name": row.get("source_name", ""),
+                "published_at": str(row.get("published_at") or ""),
+                "_distilled": result,
+            }
+            self._persist_embeddings([item])
+        pg.release_distill_claims(all_urls)
         return {"total": len(rows), "success": success, "failed": failed}
 
     def retry_failed_tasks(self) -> dict:
@@ -1586,16 +1617,20 @@ class Crawler:
 
         # 3. Retry distill failures + backfill 无提炼行的孤儿
         #    （依赖正文已在库——必须排在 content 重试之后）
-        try:
-            dist_result = self._retry_distill_failures()
-            result["distill_retried"] = dist_result["total"]
-            result["distill_success"] = dist_result["success"]
-            pg = self._get_pg_db()
-            backfill = self.backfill_distilled(
-                pg, days=self.failure_retention_days)
-            result["distill_backfilled"] = backfill["success"]
-        except Exception as e:
-            print(f"[Crawler] Distill retry error (non-fatal): {e}")
+        #    门控：仅回滚态（backend=agent）保留爬取周期内蒸馏重试/补齐；
+        #    批量态由 DistillBatchJob 驱动。
+        analyzer = self._get_analyzer()
+        if hasattr(analyzer, "distill_batch"):
+            try:
+                dist_result = self._retry_distill_failures(analyzer)
+                result["distill_retried"] = dist_result["total"]
+                result["distill_success"] = dist_result["success"]
+                pg = self._get_pg_db()
+                backfill = self.backfill_distilled(
+                    pg, analyzer, days=self.failure_retention_days)
+                result["distill_backfilled"] = backfill["success"]
+            except Exception as e:
+                print(f"[Crawler] Distill retry error (non-fatal): {e}")
 
         print(f"[Crawler] Lazy retry done: {result}")
         return result

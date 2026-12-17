@@ -379,3 +379,40 @@ class TestGetMarketSummary:
         assert params[0] == 1
         assert params[1] == "%芯片%"
         assert params[2].adapted == [{"name": "芯片"}]
+
+
+class TestApplyDistillResult:
+    def test_hash_guard_zero_rows_skips_both_writes(self, db, mock_cursor):
+        mock_cursor.fetchone.return_value = None   # UPDATE ... RETURNING 0 行
+        ok = db.apply_distill_result("https://a/1", "h1", {
+            "summary": "摘要", "keywords": ["k"], "sentiment": 60,
+            "event_type": "market", "entities": [], "key_facts": [],
+            "significance": 50, "model": "qwen3:8b"})
+        assert ok is False
+        sqls = [c[0][0] for c in mock_cursor.execute.call_args_list]
+        assert len(sqls) == 1 and "UPDATE news_articles" in sqls[0]
+        assert "COALESCE" in sqls[0] and "RETURNING id" in sqls[0]
+        assert not any("news_distilled" in s for s in sqls)
+
+    def test_guard_ok_writes_distilled_in_same_tx(self, db, mock_cursor):
+        mock_cursor.fetchone.return_value = (1,)
+        with patch("psycopg2.extras.execute_values") as mock_ev:
+            ok = db.apply_distill_result("https://a/1", "h1", {
+                "summary": "摘要", "keywords": ["k"], "sentiment": 60,
+                "event_type": "market", "entities": [], "key_facts": [],
+                "significance": 50, "model": "qwen3:8b"})
+        assert ok is True
+        sqls = [c[0][0] for c in mock_cursor.execute.call_args_list]
+        assert "UPDATE news_articles" in sqls[0] and "RETURNING id" in sqls[0]
+        assert "INSERT INTO news_distilled" in mock_ev.call_args[0][1]
+
+    def test_none_and_empty_keywords_preserve_main_table(self, db, mock_cursor):
+        """LLM 坏值 None 与 keywords=[] 都不覆盖主表已有值（CTO 重要 7）。"""
+        mock_cursor.fetchone.return_value = (1,)
+        with patch("psycopg2.extras.execute_values"):
+            db.apply_distill_result("https://a/1", "h1", {
+                "summary": None, "keywords": [], "sentiment": None,
+                "event_type": None, "entities": [], "key_facts": [],
+                "significance": None, "model": "m"})
+        first_params = mock_cursor.execute.call_args_list[0][0][1]
+        assert first_params[:3] == (None, None, None)   # COALESCE 三参全 None（[] 已转 None）

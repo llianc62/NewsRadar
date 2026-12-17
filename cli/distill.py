@@ -56,9 +56,11 @@ def distill(
     db.connect()
     db.init_schema()
     try:
+        from news.analyzer.agent import AgentAnalyzer
         crawler = Crawler(config, pg_db=db)
+        analyzer = AgentAnalyzer(config, db=db)
         result = crawler.backfill_distilled(
-            db, date_from=start or None, date_to=end or None,
+            db, analyzer, date_from=start or None, date_to=end or None,
             limit=limit, dry_run=dry_run)
     finally:
         db.close()
