@@ -35,6 +35,8 @@ _db: PostgreSQL | None = None
 _analyzer = None  # JiebaAnalyzer | None，复用抓取管线的 jieba 分析器
 _embedding = None  # EmbeddingClient | None，语义检索工具用
 _blacklist: list = []  # notification.black_list，get_incremental_news 下推 SQL
+_stall_threshold_hours: float = 3.0  # 停摆判定阈值（batch_distill 配置）
+_stall_skip_sources: list = []  # 停摆判定排除的提炼黑名单源
 
 
 def _sentiment_label(score: int) -> str:
@@ -49,6 +51,7 @@ def _sentiment_label(score: int) -> str:
 def init_db(config_path: str = "config/config.yaml") -> None:
     """初始化数据库连接（FastMCP lifespan 中调用）。"""
     global _db, _analyzer, _embedding, _blacklist
+    global _stall_threshold_hours, _stall_skip_sources
     from config import load_config
 
     cfg = load_config(config_path)
@@ -56,6 +59,11 @@ def init_db(config_path: str = "config/config.yaml") -> None:
     _db.connect()
     _blacklist = list(
         cfg.get("notification", {}).get("black_list", []) or [])
+    _stall_threshold_hours = float(
+        (cfg.get("batch_distill") or {}).get("stall_threshold_hours", 3.0))
+    _stall_skip_sources = list(
+        ((cfg.get("analyzer") or {}).get("distill") or {})
+        .get("skip_sources") or [])
     # 固定用 JiebaAnalyzer，不随 analyzer.backend 走：backend=agent 时
     # analyze_sentiment MCP 工具对任意裸文本触发 LLM 提炼是不可接受的。
     try:
@@ -307,18 +315,22 @@ _INCREMENTAL_BUDGET = 120_000
 
 
 @mcp.tool()
-def get_incremental_news(start: str, end: str, max_items: int = 500) -> str:
+def get_incremental_news(start: str, end: str, max_items: int = 500,
+                         distilled_only: bool = False) -> str:
     """拉取时间窗 [start, end) 内的增量新闻原料（报告 agent 专用）。
 
     返回**预渲染纯文本**（非 JSON）：首行原料头（含总条数与覆盖度），
     逐条一行标题 + 摘要/关键事实（服务端 _render_item 同款格式，未提炼
     条目仅标题行）。黑名单下推 SQL、按热度倒序；材料超字符预算时按热度
     截断，覆盖度在首行（任何一层截断都不丢）。
+    distilled_only=True 时只拉已提炼条目（未提炼的不进报告）；批量停摆
+    时服务端自动回退全量（title-only）。
 
     Args:
         start: 窗口起点（YYYY-MM-DD HH:MM）
         end: 窗口终点（YYYY-MM-DD HH:MM，不含）
         max_items: 返回条数上限（默认 500，最大 500）
+        distilled_only: True 时只拉已提炼条目；停摆时自动回退
     """
     if _db is None or not _db.is_connected:
         raise RuntimeError("数据库未连接")
@@ -329,6 +341,9 @@ def get_incremental_news(start: str, end: str, max_items: int = 500) -> str:
     items = _db.get_news_in_window(
         start, end, max_items,
         source_id_blacklist=_blacklist, include_distilled=True,
+        distilled_only=distilled_only,
+        stall_threshold_hours=_stall_threshold_hours,
+        stall_skip_sources=_stall_skip_sources,
     )
     rendered = [_render_item(i + 1, it) for i, it in enumerate(items)]
     # shortcut: 「今日」在跨天窗口（周一早轮、跨多日临时请求）下不准，主人已知；要准确时改含起点的区间式

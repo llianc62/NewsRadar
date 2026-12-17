@@ -229,6 +229,39 @@ def _load_analyzer_config(raw: Dict) -> Dict:
     }
 
 
+def _load_batch_distill_config(raw: Dict) -> Dict:
+    """加载 ``batch_distill`` 配置段（本地批量提炼开关/间隔/领取参数）。"""
+    bd = raw.get("batch_distill", {}) or {}
+    enabled = bd.get("enabled", False)
+    if isinstance(enabled, str):
+        enabled = enabled.strip().lower() in ("1", "true", "yes", "on")
+    else:
+        enabled = bool(enabled)
+
+    def _to_int(v, default):
+        try:
+            return int(v)
+        except (TypeError, ValueError):
+            return default
+
+    def _to_float(v, default):
+        try:
+            return float(v)
+        except (TypeError, ValueError):
+            return default
+
+    raw_effort = bd.get("reasoning_effort", "none")
+    return {
+        "enabled": enabled,
+        "interval_min": _to_int(bd.get("interval_min", 120), 120),
+        "claim_limit": _to_int(bd.get("claim_limit", 20), 20),
+        "reasoning_effort": (
+            "none" if raw_effort is None else str(raw_effort).strip()),
+        "stall_threshold_hours": _to_float(
+            bd.get("stall_threshold_hours", 3.0), 3.0),
+    }
+
+
 def _load_models_config(agent_section: Dict) -> dict:
     """加载 ``agent.models`` 配置段 - key 为别名，value 为 {protocol, model, api_key, base_url}。
 
@@ -400,6 +433,7 @@ def load_config(path: str = "config/config.yaml") -> Dict[str, Any]:
         "postgresql": _load_postgresql_config(raw),
         "web": _load_web_config(raw),
         "analyzer": _load_analyzer_config(raw),
+        "batch_distill": _load_batch_distill_config(raw),
         "agent": _load_agent_config(raw),
         "knowledge": _load_knowledge_config(raw),
         "mcp_server": _load_mcp_server_config(raw),

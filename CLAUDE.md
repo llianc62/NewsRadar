@@ -86,7 +86,7 @@ python -m cli knowledge search "查询语句" --namespace buffett        # 语�
 python -m cli knowledge list --namespace buffett                    # 查看切片数
 python -m cli knowledge clear --namespace buffett --force           # 清空命名空间
 
-# News distillation backfill (requires analyzer.backend: agent + MODELS_DISTILL_*)
+# News distillation backfill (requires 本地 Ollama 的 MODELS_DISTILL_*（base_url 指向 localhost）与 batch_distill 配置段；不再依赖 analyzer.backend)
 python -m cli distill --start "2026-11-01" --end "2026-11-30"      # 存量提炼回填
 python -m cli distill --dry-run                                    # 只估数量与 token
 
@@ -188,7 +188,7 @@ All fetchers return `list[dict]` — flat list of standardised item dicts. Failu
 ### Storage (详见 [docs/storage.md](docs/storage.md))
 
 - **PostgreSQL** — canonical store. ThreadedConnectionPool, batch UPSERT, GIN+trigram CJK search. Two UPSERT templates: `_UPDATE_SET` (preserve content) / `_UPDATE_SET_OVERWRITE` (replace).
-- **新闻提炼派生层** — `news_distilled`（LLM 提炼行，url 键 + `content_hash` 新鲜度校验 + `summary` 副表优先水合）+ `news_embeddings`（整篇向量，维度同 `KNOWLEDGE_EMBEDDING_DIM`）。`news_articles` schema 零改动；jieba 模式无写入方，表空即降级。写入链：`fetch_all`/单条 `fetch` persist 后 `_persist_distilled`/`_persist_embeddings`；重试 + backfill 走 `failed_tasks` type=`distill`；CLI `python -m cli distill` 存量回填。
+- **新闻提炼派生层** — `news_distilled`（LLM 提炼行，url 键 + `content_hash` 新鲜度校验 + `summary` 副表优先水合）+ `news_embeddings`（整篇向量，维度同 `KNOWLEDGE_EMBEDDING_DIM`）。`news_articles` schema 零改动；jieba 模式无写入方，表空即降级。写入方：**`news/distill_batch.py` 的 `DistillBatchJob`**（daemon `DistillBatch` 定时任务 + `batch_distill.enabled` 开关，每 2h 批量、本地 Ollama、spike 定档 `qwen3:8b`、并发 1；窗口候选读取 → `_distill_article` → `apply_distill_result` 单篇事务 → embeddings 补写 → `_retry_distill_failures`/`backfill_distilled`）；`analyzer.backend` 只管爬取链路（jieba），`_retry_distill_failures`/`backfill_distilled` 由批量任务驱动（回滚态 backend=agent 仍走 crawler 门控段 + `fetch_all`/单条 `fetch` persist 后 `_persist_distilled`/`_persist_embeddings` 旧挂接）；语义失败走 `failed_tasks` type=`distill` 重试预算；推送 `get_incremental_news(…, distilled_only=true)`；CLI `python -m cli distill` 存量回填。口径：候选读取/回填/停摆判定统一按 `crawler.failure_retention_days`（默认 7 天）滚动窗口收口（每轮末尾 `backfill_distilled(days=...)` 同口径安全网；更早历史不回填，需 CLI 手动）；无领取/状态表（只读候选查询 + 逐篇单行事务幂等，CLI×daemon 并发最多重复调用一次本地 LLM，`DistillBatchJob` 本轮内存去重防同轮重复）。
 - **SQLite + S3** — Cloud CI backend. One `.db` per day, uploaded to S3.
 - **Cloud sync** — downloads daily DBs, enriches content, UPSERTs into PG.
 - **FileStorage** — ABC with Local/S3 implementations for article images.
@@ -200,7 +200,7 @@ All fetchers return `list[dict]` — flat list of standardised item dicts. Failu
 - **Sentiment**: jieba tokenization + 4 dictionaries (positive/negative/negation/degree), tanh mapping to 0-100.
 - **Keywords**: TF-IDF with custom IDF corpus from DB articles, TextRank fallback with POS filtering.
 
-Config: `analyzer.enabled: true/false`, `analyzer.backend: jieba | agent`（yaml 默认 `jieba`（CI 无 env）；本地 `.env` 设 `ANALYZER_BACKEND=agent` 启用 LLM 提炼；agent = LLM 提炼，需 `MODELS_DISTILL_*`，缺配置 fail fast；降级三层见 [docs/agent/news-distillation.md](docs/agent/news-distillation.md) §5）。
+Config: `analyzer.enabled: true/false`, `analyzer.backend: jieba | agent`（只管爬取链路；yaml 默认 `jieba`（CI 无 env）；本地 `.env` 设 `ANALYZER_BACKEND=agent` 仅回滚云端逐篇提炼时用，agent 档需 `MODELS_DISTILL_*`，缺配置 fail fast）；派生层批量提炼受独立开关 `batch_distill.enabled` 控制（`batch_distill.interval_min` 默认 120、本地 Ollama、spike 定档 `qwen3:8b`、`batch_distill.reasoning_effort` 默认 `none` 用于关 qwen3 thinking，换非 thinking 模型可设 `""` 不传）；`batch_distill.enabled=true` 且 `analyzer.backend=agent` 仍生效时启动告警（防漏删 `ANALYZER_BACKEND` 覆盖）；降级三层见 [docs/agent/news-distillation.md](docs/agent/news-distillation.md) §5）。
 
 ### Web frontend (详见 [docs/web.md](docs/web.md))
 
@@ -525,8 +525,16 @@ hub._clients["default"] = mock_client  # 注入 mock
 |--------|------|
 | `MODELS_<NAME>_{MODEL,BASE_URL,API_KEY}` | 覆盖 `agent.models.<name>`（`DEFAULT`/`QUICK`/`DEEP` 三档），优先级高于 YAML |
 | `KNOWLEDGE_{ENABLED,EMBEDDING_BASE_URL,EMBEDDING_API_KEY,EMBEDDING_MODEL,EMBEDDING_DIM,TOP_K}` | 知识库开关与 embedding（本机 Ollama：`http://localhost:11434/v1` + `nomic-embed-text` + 768 维） |
-| `ANALYZER_BACKEND` | 覆盖 `analyzer.backend`（`jieba` \| `agent`）；yaml 默认 `jieba`，本地 `.env` 设 `agent` 启用 LLM 提炼；不配则静默走 jieba |
-| `MODELS_DISTILL_{MODEL,BASE_URL,API_KEY}` | 提炼 LLM（`agent.models.distill` 档，`analyzer.backend: agent` 必填，缺 key 即 fail fast；离线档指 Ollama 即切） |
+| `ANALYZER_BACKEND` | 覆盖 `analyzer.backend`（`jieba` \| `agent`，只管爬取链路）；yaml 默认 `jieba`；批量提炼不依赖它（见 `batch_distill.enabled`） |
+| `MODELS_DISTILL_{MODEL,BASE_URL,API_KEY}` | 提炼 LLM（`agent.models.distill` 档；`analyzer.backend: agent` 回滚档必填、缺 key 即 fail fast；本地批量：`.env` 指向 `http://localhost:11434/v1` + `batch_distill.enabled: true`，部署删 `ANALYZER_BACKEND=agent`） |
+
+### 本地批量提炼部署/回滚（一次性切换）
+
+1. `ollama pull qwen3:8b`
+2. `.env` 删除 `ANALYZER_BACKEND=agent` 行，设 `MODELS_DISTILL_BASE_URL=http://localhost:11434/v1`、`MODELS_DISTILL_MODEL=qwen3:8b`、`MODELS_DISTILL_API_KEY=ollama`
+3. `config/config.yaml` 设 `batch_distill.enabled: true`（`reasoning_effort` 默认 `none` 关 qwen3 thinking；非 thinking 模型可设 `""`）
+4. 重启 daemon（注册 `DistillBatch`，每 120 分钟）；回滚 = `batch_distill.enabled: false` + 恢复 `.env` 的 `ANALYZER_BACKEND=agent` 行
+5. 首跑观察：首轮结束后看日志 `success>0`（若 `aborted` 整轮中止，检查模型是否已 pull / Ollama 可达；模型未 pull 的 404/429 归传输级熔断，不记单篇失败）
 
 Agent 依赖 `config.yaml` 的 `agent.models` 段（`default`/`quick`/`deep` 是模型档位，不是 agent 类型），api_key 建议留空由环境变量注入：
 

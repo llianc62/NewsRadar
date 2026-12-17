@@ -16,6 +16,7 @@ import sys
 import signal
 import asyncio
 import logging
+import threading
 import uvicorn
 
 from config import load_config
@@ -26,6 +27,7 @@ from agent.agent import ensure_default_agent
 from agent.factory import AgentFactory, load_base_prompt
 from agent.mcp.supervisor import MCPSupervisor
 from daemon import TaskScheduler
+from news.distill_batch import load_batch_config, register_batch_job
 
 _SHUTDOWN_TIMEOUT = 10  # seconds to wait for async tasks to finish
 
@@ -176,6 +178,14 @@ class NewsRadarDaemon:
 
         self._scheduler.register("Crawl", self._crawl_job, crawl_interval)
         self._scheduler.register("Sync", self._sync_job, sync_interval)
+        batch_cfg = load_batch_config(self.config)
+        if batch_cfg["enabled"]:
+            batch_crawler = Crawler(self.config, pg_db=self.db,
+                                    stop_event=self._scheduler.stop_event)
+            self._distill_lock = threading.Lock()
+            register_batch_job(self._scheduler, self.config, self.db,
+                               batch_crawler, lock=self._distill_lock,
+                               stop_event=self._scheduler.stop_event)
         await self._scheduler.start()
 
         # 6. MCP 子进程看门狗(崩溃自动重启;两段都关时不注册)

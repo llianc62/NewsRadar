@@ -626,7 +626,9 @@ class TestGetIncrementalNews:
             r_bl()
         db.get_news_in_window.assert_called_once_with(
             "2026-12-08 20:00", "2026-12-09 09:00", 500,
-            source_id_blacklist=["people", "xinhua"], include_distilled=True)
+            source_id_blacklist=["people", "xinhua"], include_distilled=True,
+            distilled_only=False, stall_threshold_hours=3.0,
+            stall_skip_sources=[])
 
     def test_zero_items_header_only(self):
         db = MagicMock()
