@@ -44,6 +44,23 @@ def test_waf_challenge_detects_access_verification(crawler):
     assert crawler._looks_like_waf_challenge(html) is True
 
 
+def test_waf_challenge_detects_volcengine(crawler):
+    html = ('<script type="application/json" '
+            'id="__waf_verification_challenge">{"v":1}</script>')
+    assert crawler._looks_like_waf_challenge(html) is True
+
+
+def test_waf_challenge_detects_volcengine_text(crawler):
+    html = '<p class="title">正在进行安全检测...</p>'
+    assert crawler._looks_like_waf_challenge(html) is True
+
+
+def test_waf_challenge_negative_36kr_mentions_volcengine(crawler):
+    """正常文章提到火山引擎不应误判为挑战页。"""
+    html = "<html><body><h1>火山引擎发布新模型</h1><p>36氪获悉...</p></body></html>"
+    assert crawler._looks_like_waf_challenge(html) is False
+
+
 def test_waf_challenge_negative_normal_content(crawler):
     html = "<html><body><h1>当AI模型被按下暂停键</h1><p>Anthropic...</p></body></html>"
     assert crawler._looks_like_waf_challenge(html) is False
