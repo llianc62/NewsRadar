@@ -71,7 +71,7 @@ class StorageTarget(Enum):
 
 MAX_IMAGE_PROCESSOR_WORKERS = 20  # Limit for concurrent image downloads
 
-_WAF_DOMAINS: frozenset[str] = frozenset({"xueqiu.com", "huxiu.com", "juejin.cn"})
+_WAF_DOMAINS: frozenset[str] = frozenset({"xueqiu.com", "huxiu.com", "juejin.cn", "36kr.com"})
 
 _DB_KEY_DATE_RE = re.compile(r"(\d{4}-\d{2}-\d{2})")
 
@@ -549,6 +549,9 @@ class Crawler:
     _WAF_CHALLENGE_SIGNS = (
         "aliyun_waf_aa", "aliyunCaptcha", "滑动验证",
         "Access Verification", "slide to complete",
+        # 火山引擎 WAF:挑战页 script id 在 head 前 5000 字符内;
+        # 正文文案在 body 末尾,页头极长时仅靠文案会漏检。
+        "__waf_verification_challenge", "正在进行安全检测",
     )
 
     def _looks_like_waf_challenge(self, html: Optional[str]) -> bool:
