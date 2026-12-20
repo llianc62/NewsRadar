@@ -592,6 +592,8 @@ class Crawler:
         with self._crawl4ai_lock:
             if self._crawl4ai_crawler is not None:
                 return
+            if self._stopping():
+                return
             # crawl4ai 在 import 时读取该变量打印云服务广告，必须先于 import 设置
             os.environ.setdefault("CRAWL4AI_NO_CLOUD_NOTICE", "1")
             from crawl4ai import AsyncWebCrawler, BrowserConfig
@@ -638,6 +640,8 @@ class Crawler:
                 if self._crawl4ai_crawler is None:
                     return  # 并发线程已回收过
                 self._close_crawl4ai()
+            if self._stopping():
+                return  # 终态：只关旧浏览器，不重建
             # 锁外重建 — _ensure_crawl4ai 内部自加 _crawl4ai_lock
             self._ensure_crawl4ai()
 
@@ -679,6 +683,8 @@ class Crawler:
             return None, "stopped"
 
         self._ensure_crawl4ai()
+        if self._crawl4ai_crawler is None:
+            return None, "stopped"
         from crawl4ai import CrawlerRunConfig
 
         config = CrawlerRunConfig(
@@ -2114,7 +2120,10 @@ class Crawler:
             self._close_crawl4ai()
 
     def _close_crawl4ai(self) -> None:
-        """Shut down the crawl4ai background loop + crawler."""
+        """Shut down the crawl4ai background loop + crawler.
+
+        Caller must hold ``_crawl4ai_lock``.
+        """
         crawler = self._crawl4ai_crawler
         loop = self._crawl4ai_loop
         if crawler is not None and loop is not None:
