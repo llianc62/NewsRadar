@@ -2049,7 +2049,12 @@ class Crawler:
         """停止并释放本实例自建的资源（终态、幂等、线程安全、不抛异常）。
 
         与 :meth:`close` 区分：不 ``join`` 在途 worker，也不碰注入的共享
-        ``pg_db`` —— DB 生命周期归 daemon。stop 后懒创建一律拒绝新建。
+        ``pg_db`` —— DB 生命周期归 daemon。
+
+        stop 后 ``session()`` / ``_get_executor()`` /
+        ``_get_image_processor()`` 与 crawl4ai 浏览器拒绝新建；
+        ``_get_analyzer()`` 与 ``_get_embedding_client()`` 有意不限制 ——
+        drain 仍需要 analyzer，embedding client 是普通对象、随实例 GC 释放。
         """
         with self._stop_lock:
             if self._stopped:
@@ -2116,6 +2121,9 @@ class Crawler:
         if self._sqlite is not None:
             self._sqlite.cleanup()
             self._sqlite = None
+        if self._embedding_client is not None:
+            self._embedding_client.close()
+            self._embedding_client = None
         with self._crawl4ai_lock:
             self._close_crawl4ai()
 
