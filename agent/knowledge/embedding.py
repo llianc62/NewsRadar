@@ -63,3 +63,7 @@ class EmbeddingClient:
             data = sorted(resp.data, key=lambda d: d.index)
             out.extend(d.embedding for d in data)
         return out
+
+    def close(self) -> None:
+        """Release the underlying OpenAI/httpx connection pool."""
+        self._client.close()
