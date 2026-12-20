@@ -3,6 +3,7 @@
 
 设计文档：docs/superpowers/specs/2026-11-25-graceful-shutdown-stop-event-design.md
 """
+import asyncio
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -421,3 +422,102 @@ def test_getter_racing_stop_shuts_down_created_pool(monkeypatch):
     assert not t.is_alive()
     assert shutdowns == [False]
     assert c._executor is None
+
+
+def test_ensure_crawl4ai_does_not_create_after_stop(monkeypatch):
+    c = _make_crawler(stop_event=threading.Event())
+    c.stop()
+
+    def _boom():
+        raise AssertionError("stop 后不得创建 crawl4ai 事件循环")
+
+    monkeypatch.setattr("news.crawler.asyncio.new_event_loop", _boom)
+
+    c._ensure_crawl4ai()
+
+    assert c._crawl4ai_crawler is None
+    assert c._crawl4ai_loop is None
+    assert c._crawl4ai_loop_thread is None
+
+
+def test_recycle_closes_old_browser_but_does_not_rebuild_after_stop(monkeypatch):
+    c = _make_crawler(stop_event=threading.Event())
+    c._crawl4ai_crawler = MagicMock()
+    c._stopped = True
+    closed = MagicMock()
+    ensured = MagicMock()
+    monkeypatch.setattr(c, "_close_crawl4ai", closed)
+    monkeypatch.setattr(c, "_ensure_crawl4ai", ensured)
+
+    c._recycle_crawl4ai()
+
+    closed.assert_called_once()
+    ensured.assert_not_called()
+
+
+def test_download_crawl4ai_returns_stopped_when_stopped_during_ensure(monkeypatch):
+    c = _make_crawler(stop_event=threading.Event())
+    c.max_retry = 1
+
+    def fake_ensure():
+        c._crawl4ai_crawler = None
+
+    monkeypatch.setattr(c, "_ensure_crawl4ai", fake_ensure)
+
+    assert c._download_with_crawl4ai("https://www.huxiu.com/a.html", 30) == (None, "stopped")
+
+
+def test_stop_during_inflight_arun_does_not_resurrect_browser(monkeypatch):
+    """arun 在途时 stop → 重试路径回收旧浏览器后不重建，crawl4ai 资源最终为 None。"""
+    c = _make_crawler(stop_event=threading.Event())
+    loop = asyncio.new_event_loop()
+    loop_thread = threading.Thread(target=loop.run_forever, daemon=True)
+    loop_thread.start()
+    started = threading.Event()
+    release = threading.Event()
+
+    class _SlowCrawler:
+        async def arun(self, url, config):
+            started.set()
+            release.wait(5)
+            raise RuntimeError("browser closed")
+
+        async def close(self):
+            return None
+
+    c._crawl4ai_loop = loop
+    c._crawl4ai_loop_thread = loop_thread
+    c._crawl4ai_crawler = _SlowCrawler()
+
+    rebuild_calls = []
+
+    def spy_ensure():
+        if c._stopped:
+            rebuild_calls.append(1)
+
+    monkeypatch.setattr(c, "_ensure_crawl4ai", spy_ensure)
+
+    result = {}
+
+    def _run_download():
+        result["value"] = c._download_with_crawl4ai(
+            "https://www.huxiu.com/a.html", 30)
+
+    download_thread = threading.Thread(target=_run_download, daemon=True)
+    download_thread.start()
+    assert started.wait(5), "arun 未启动"
+    stop_thread = threading.Thread(target=c.stop, daemon=True)
+    stop_thread.start()
+    deadline = time.time() + 5
+    while not c._stopped and time.time() < deadline:
+        time.sleep(0.01)
+    release.set()
+    download_thread.join(10)
+    stop_thread.join(10)
+
+    assert not download_thread.is_alive()
+    assert not stop_thread.is_alive()
+    assert result["value"] == (None, "stopped")
+    assert rebuild_calls == []
+    assert c._crawl4ai_crawler is None
+    assert c._crawl4ai_loop_thread is None
