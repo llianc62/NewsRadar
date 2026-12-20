@@ -133,6 +133,14 @@ class TestEmbeddingClient:
             EmbeddingClient(api_key="k", base_url="https://api.openai.com/v1")
             assert MockOpenAI.call_args.kwargs["http_client"] is None
 
+    def test_close_closes_underlying_client(self):
+        with patch("openai.OpenAI") as MockOpenAI:
+            client_obj = MagicMock()
+            MockOpenAI.return_value = client_obj
+            client = EmbeddingClient(api_key="k")
+            client.close()
+            client_obj.close.assert_called_once()
+
 
 # ═══════════════════════════════════════════════════════════════════
 # KnowledgeEngine
