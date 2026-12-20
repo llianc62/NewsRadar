@@ -303,4 +303,4 @@ NewsRadar/
 
 ## License
 
-[MITNC-1.0](LICENSE)（MIT + NO CLAUDE License）— source-available，对除 Anthropic, PBC 及其关联方之外的所有人按 MIT 条款授权。详见 [LICENSE](LICENSE)。
+[MITNC-1.0](LICENSE)（MIT + NO CLAUDE License）— source-available，对除 Anthropic, PBC 及其关联方之外的所有人按 MIT 条款授权。
