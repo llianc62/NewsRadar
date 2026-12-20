@@ -180,11 +180,16 @@ class Crawler:
         self._crawl4ai_lock = threading.Lock()
         self._crawl4ai_arun_lock = threading.Lock()
 
+        # 终态标记与清理权锁：stop() 之后一切懒创建拒绝新建
+        self._stopped = False
+        self._stop_lock = threading.Lock()
+
     # ── Shutdown ─────────────────────────────────────────────────────
 
     def _stopping(self) -> bool:
-        """daemon 关闭信号是否已置位（worker 线程检查点）。"""
-        return self._stop_event is not None and self._stop_event.is_set()
+        """是否已停止（stop() 终态或 daemon 关闭信号）。"""
+        return self._stopped or (
+            self._stop_event is not None and self._stop_event.is_set())
 
     # ── HTTP session ─────────────────────────────────────────────────
 
@@ -202,24 +207,27 @@ class Crawler:
         return response
 
     def session(self) -> requests.Session:
-        if self._session is None:
-            self._session = requests.Session()
-            # 并发线程共享本 session，per-host 池必须 >= max_workers，
-            # 否则同源批量抓取（如 nea 全指向 www.nea.gov.cn）连接用完即弃
-            adapter = HTTPAdapter(pool_maxsize=self.max_workers,
-                                  pool_connections=self.max_workers)
-            self._session.mount("http://", adapter)
-            self._session.mount("https://", adapter)
-            self._session.headers.update({
-                "User-Agent": (
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko)"
-                ),
-                "Accept": "text/html,application/xhtml+xml",
-                "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-            })
-            self._session.hooks["response"].append(self._hook_response_encoding)
-        return self._session
+        with self._stop_lock:
+            if self._stopped:
+                raise RuntimeError("Crawler stopped")
+            if self._session is None:
+                self._session = requests.Session()
+                # 并发线程共享本 session，per-host 池必须 >= max_workers，
+                # 否则同源批量抓取（如 nea 全指向 www.nea.gov.cn）连接用完即弃
+                adapter = HTTPAdapter(pool_maxsize=self.max_workers,
+                                      pool_connections=self.max_workers)
+                self._session.mount("http://", adapter)
+                self._session.mount("https://", adapter)
+                self._session.headers.update({
+                    "User-Agent": (
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                        "AppleWebKit/537.36 (KHTML, like Gecko)"
+                    ),
+                    "Accept": "text/html,application/xhtml+xml",
+                    "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+                })
+                self._session.hooks["response"].append(self._hook_response_encoding)
+            return self._session
 
     # ── Lazy resources ───────────────────────────────────────────────
 
@@ -243,17 +251,23 @@ class Crawler:
         return self._sqlite
 
     def _get_executor(self) -> ThreadPoolExecutor:
-        if self._executor is None:
-            self._executor = ThreadPoolExecutor(max_workers=self.max_workers)
-        return self._executor
+        with self._stop_lock:
+            if self._stopped:
+                raise RuntimeError("Crawler stopped")
+            if self._executor is None:
+                self._executor = ThreadPoolExecutor(max_workers=self.max_workers)
+            return self._executor
 
     def _get_image_processor(self) -> ImageProcessor:
-        if self._image_processor is None:
-            self._image_processor = ImageProcessor(
-                max_workers=MAX_IMAGE_PROCESSOR_WORKERS,
-                stop_event=self._stop_event,
-            )
-        return self._image_processor
+        with self._stop_lock:
+            if self._stopped:
+                raise RuntimeError("Crawler stopped")
+            if self._image_processor is None:
+                self._image_processor = ImageProcessor(
+                    max_workers=MAX_IMAGE_PROCESSOR_WORKERS,
+                    stop_event=self._stop_event,
+                )
+            return self._image_processor
 
     def _get_analyzer(self):
         if self._analyzer is None:
@@ -2026,21 +2040,58 @@ class Crawler:
         }
 
     def stop(self) -> None:
-        """关闭信号：取消池内排队任务、停浏览器。不等待、不关共享资源。
+        """停止并释放本实例自建的资源（终态、幂等、线程安全、不抛异常）。
 
-        与 :meth:`close` 区分：不 ``join`` 在途 worker，也不碰 ``pg_db`` /
-        SQLite —— DB 生命周期归 daemon。
+        与 :meth:`close` 区分：不 ``join`` 在途 worker，也不碰注入的共享
+        ``pg_db`` —— DB 生命周期归 daemon。stop 后懒创建一律拒绝新建。
         """
-        # 不能 cancel_futures=True：直接取消排队 future 不会唤醒
-        # as_completed 的 waiter，会让正在 drain 的批次永久阻塞。
-        # 排队任务由 worker 入口的 _stopping() 检查秒退。
+        with self._stop_lock:
+            if self._stopped:
+                return
+            self._stopped = True
+
+        # 清理在锁外逐项执行：任何一项失败只记日志，不向调用方抛异常。
         if self._executor is not None:
-            self._executor.shutdown(wait=False)
+            try:
+                # 不能 cancel_futures=True：直接取消排队 future 不会唤醒
+                # as_completed 的 waiter，会让正在 drain 的批次永久阻塞。
+                # 排队任务由 worker 入口的 _stopping() 检查秒退。
+                self._executor.shutdown(wait=False)
+            except Exception as e:
+                print(f"[Crawler] stop error (executor): {e}")
+            self._executor = None
         if self._image_processor is not None:
-            self._image_processor.stop()
+            try:
+                self._image_processor.stop()
+            except Exception as e:
+                print(f"[Crawler] stop error (image_processor): {e}")
+            self._image_processor = None
         # shortcut: _close_crawl4ai 内部最多等 30s close + 10s join，挂在坏浏览器
         # 上会突破关闭时间上界；真遇到再改为后台线程回收。
-        self._close_crawl4ai()
+        with self._crawl4ai_lock:
+            try:
+                self._close_crawl4ai()
+            except Exception as e:
+                print(f"[Crawler] stop error (crawl4ai): {e}")
+        if self._session is not None:
+            try:
+                self._session.close()
+            except Exception as e:
+                print(f"[Crawler] stop error (session): {e}")
+            self._session = None
+        if self._sqlite is not None:
+            try:
+                # daemon 路径 _sqlite 为空（走 POSTGRESQL）；与 close() 对称清理
+                self._sqlite.cleanup()
+            except Exception as e:
+                print(f"[Crawler] stop error (sqlite): {e}")
+            self._sqlite = None
+        if self._embedding_client is not None:
+            try:
+                self._embedding_client.close()
+            except Exception as e:
+                print(f"[Crawler] stop error (embedding_client): {e}")
+            self._embedding_client = None
 
     def close(self) -> None:
         """Close connections, thread pools, and resources."""
@@ -2059,7 +2110,8 @@ class Crawler:
         if self._sqlite is not None:
             self._sqlite.cleanup()
             self._sqlite = None
-        self._close_crawl4ai()
+        with self._crawl4ai_lock:
+            self._close_crawl4ai()
 
     def _close_crawl4ai(self) -> None:
         """Shut down the crawl4ai background loop + crawler."""

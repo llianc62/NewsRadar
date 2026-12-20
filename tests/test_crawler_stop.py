@@ -166,6 +166,7 @@ def test_stop_does_not_hang_batch_parse(monkeypatch):
     （实测 daemon Ctrl+C 后进程永不退出的根因）
     """
     c = _make_crawler(stop_event=threading.Event())
+    c._executor = ThreadPoolExecutor(max_workers=2)
 
     def slow(_item):
         time.sleep(0.005)
@@ -267,11 +268,156 @@ def test_fetch_all_persists_all_items_after_stop(monkeypatch):
 
 def test_stop_shuts_pool_without_waiting_and_stops_images():
     c = _make_crawler(stop_event=threading.Event())
-    c._executor = MagicMock()
-    c._image_processor = MagicMock()
+    executor = c._executor = MagicMock()
+    image_processor = c._image_processor = MagicMock()
 
     c.stop()
 
     # 不得 cancel_futures：直接取消 future 不会唤醒 as_completed（会永久挂死）
-    c._executor.shutdown.assert_called_once_with(wait=False)
-    c._image_processor.stop.assert_called_once()
+    executor.shutdown.assert_called_once_with(wait=False)
+    image_processor.stop.assert_called_once()
+
+
+def test_stop_closes_all_owned_resources_but_not_injected_pg_db():
+    c = _make_crawler(stop_event=threading.Event())
+    shared_pg = MagicMock()
+    c._pg_db = shared_pg
+    executor = c._executor = MagicMock()
+    image_processor = c._image_processor = MagicMock()
+    session = c._session = MagicMock()
+    sqlite = c._sqlite = MagicMock()
+    embedding_client = c._embedding_client = MagicMock()
+
+    c.stop()
+
+    executor.shutdown.assert_called_once_with(wait=False)
+    image_processor.stop.assert_called_once()
+    session.close.assert_called_once()
+    sqlite.cleanup.assert_called_once()
+    embedding_client.close.assert_called_once()
+    shared_pg.close.assert_not_called()
+    assert c._pg_db is shared_pg
+    assert c._executor is None
+    assert c._image_processor is None
+    assert c._session is None
+    assert c._sqlite is None
+    assert c._embedding_client is None
+
+
+def test_stop_closes_crawl4ai_under_lock(monkeypatch):
+    c = _make_crawler(stop_event=threading.Event())
+    observed = {}
+
+    def fake_close():
+        observed["locked"] = c._crawl4ai_lock.locked()
+
+    monkeypatch.setattr(c, "_close_crawl4ai", fake_close)
+
+    c.stop()
+
+    assert observed == {"locked": True}
+
+
+def test_stop_is_idempotent():
+    c = _make_crawler(stop_event=threading.Event())
+    executor = c._executor = MagicMock()
+    session = c._session = MagicMock()
+
+    c.stop()
+    c.stop()
+
+    executor.shutdown.assert_called_once()
+    session.close.assert_called_once()
+
+
+def test_stop_concurrent_calls_clean_only_once():
+    c = _make_crawler(stop_event=threading.Event())
+    entered = threading.Event()
+    release = threading.Event()
+
+    def slow_shutdown(wait=False):
+        entered.set()
+        release.wait(1.0)
+
+    executor = c._executor = MagicMock()
+    executor.shutdown.side_effect = slow_shutdown
+    session = c._session = MagicMock()
+
+    t1 = threading.Thread(target=c.stop)
+    t1.start()
+    assert entered.wait(2), "第一个 stop() 未进入清理"
+    c.stop()  # 第二个调用应立刻返回，不进入清理
+    assert session.close.call_count == 0
+    release.set()
+    t1.join(5)
+    assert not t1.is_alive()
+    assert executor.shutdown.call_count == 1
+    assert session.close.call_count == 1
+
+
+def test_stop_isolates_step_errors(monkeypatch):
+    c = _make_crawler(stop_event=threading.Event())
+    executor = c._executor = MagicMock()
+    executor.shutdown.side_effect = RuntimeError("boom")
+    image_processor = c._image_processor = MagicMock()
+    session = c._session = MagicMock()
+
+    def dead_browser():
+        raise RuntimeError("dead browser")
+
+    monkeypatch.setattr(c, "_close_crawl4ai", dead_browser)
+
+    c.stop()  # 不得抛出
+
+    image_processor.stop.assert_called_once()
+    session.close.assert_called_once()
+    assert c._executor is None
+    assert c._image_processor is None
+    assert c._session is None
+
+
+def test_lazy_getters_refuse_creation_after_stop():
+    c = _make_crawler(stop_event=threading.Event())
+    c.stop()
+
+    with pytest.raises(RuntimeError, match="Crawler stopped"):
+        c.session()
+    with pytest.raises(RuntimeError, match="Crawler stopped"):
+        c._get_executor()
+    with pytest.raises(RuntimeError, match="Crawler stopped"):
+        c._get_image_processor()
+
+
+def test_stopping_true_after_stop_even_without_stop_event():
+    c = _make_crawler(stop_event=None)
+    assert c._stopping() is False
+    c.stop()
+    assert c._stopping() is True
+
+
+def test_getter_racing_stop_shuts_down_created_pool(monkeypatch):
+    """getter 与 stop 受控交错：stop 之后刚创建的池也必须被回收，不泄漏。"""
+    c = _make_crawler(stop_event=threading.Event())
+    constructed = threading.Event()
+    shutdowns = []
+
+    class _FakeExecutor:
+        def __init__(self, max_workers=None):
+            constructed.set()
+            time.sleep(0.2)
+
+        def shutdown(self, wait=False):
+            shutdowns.append(wait)
+
+    monkeypatch.setattr("news.crawler.ThreadPoolExecutor", _FakeExecutor)
+
+    got = {}
+    t = threading.Thread(target=lambda: got.setdefault("ex", c._get_executor()))
+    t.start()
+    assert constructed.wait(2), "getter 未开始构造"
+    c.stop()
+    t.join(5)
+
+    assert not t.is_alive()
+    assert shutdowns == [False]
+    assert c._executor is None
