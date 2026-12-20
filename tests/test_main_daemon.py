@@ -6,6 +6,7 @@ test_daemon_scheduler.py / test_mcp_supervisor.py。
 """
 import asyncio
 import inspect
+import threading
 from unittest.mock import MagicMock
 
 import pytest
@@ -238,3 +239,153 @@ def test_news_mcp_disabled_keeps_weixin_server_cfg():
 
     cfgs = _mcp_server_cfgs(_mcp_configs(False, True))
     assert [c["module"] for c in cfgs] == ["agent.mcp.weixin_server"]
+
+
+class _RunNowScheduler:
+    """最小 scheduler：run_blocking 用 to_thread 真在 worker 线程里执行 work。"""
+
+    def __init__(self):
+        self.stop_event = threading.Event()
+        self.seen = []
+
+    async def run_blocking(self, crawler, work):
+        self.seen.append(crawler)
+        return await asyncio.to_thread(work)
+
+
+def _job_daemon():
+    from main import NewsRadarDaemon
+
+    daemon = object.__new__(NewsRadarDaemon)
+    daemon.config = {}
+    daemon.db = MagicMock()
+    daemon._scheduler = _RunNowScheduler()
+    return daemon
+
+
+@pytest.mark.asyncio
+async def test_crawl_job_stops_fresh_crawler_each_run(monkeypatch):
+    events = []
+    created = []
+
+    class _FakeCrawler:
+        def __init__(self, *args, **kwargs):
+            created.append(self)
+            self.cycle_tid = None
+            self.stop_tid = None
+            events.append("init")
+
+        def crawl_cycle(self):
+            events.append("cycle")
+            self.cycle_tid = threading.get_ident()
+            return {"success": True, "summary": "ok", "count": 1}
+
+        def stop(self):
+            events.append("stop")
+            self.stop_tid = threading.get_ident()
+
+    monkeypatch.setattr("main.Crawler", _FakeCrawler)
+    daemon = _job_daemon()
+    loop_tid = threading.get_ident()
+
+    first = await daemon._crawl_job()
+    second = await daemon._crawl_job()
+
+    assert first == second == {"success": True, "summary": "ok", "count": 1}
+    assert events == ["init", "cycle", "stop", "init", "cycle", "stop"]
+    assert len(created) == 2 and created[0] is not created[1]
+    assert daemon._scheduler.seen == created
+    for cr in created:
+        assert cr.stop_tid == cr.cycle_tid, "stop() 必须在 worker 线程执行"
+        assert cr.stop_tid != loop_tid, "stop() 不得在 event loop 线程执行"
+
+
+@pytest.mark.asyncio
+async def test_sync_job_stops_fresh_crawler_each_run(monkeypatch):
+    events = []
+    created = []
+
+    class _FakeCrawler:
+        def __init__(self, *args, **kwargs):
+            created.append(self)
+            self.cycle_tid = None
+            self.stop_tid = None
+            events.append("init")
+
+        def sync_cycle(self):
+            events.append("cycle")
+            self.cycle_tid = threading.get_ident()
+            return {"success": True, "summary": "ok", "count": 0}
+
+        def stop(self):
+            events.append("stop")
+            self.stop_tid = threading.get_ident()
+
+    monkeypatch.setattr("main.Crawler", _FakeCrawler)
+    daemon = _job_daemon()
+    loop_tid = threading.get_ident()
+
+    await daemon._sync_job()
+
+    assert events == ["init", "cycle", "stop"]
+    assert daemon._scheduler.seen == created
+    assert created[0].stop_tid == created[0].cycle_tid
+    assert created[0].stop_tid != loop_tid
+
+
+@pytest.mark.asyncio
+async def test_crawl_job_stops_crawler_when_cycle_raises(monkeypatch):
+    stopped = []
+    created = []
+    cycle_tid = []
+
+    class _FakeCrawler:
+        def __init__(self, *args, **kwargs):
+            created.append(self)
+
+        def crawl_cycle(self):
+            cycle_tid.append(threading.get_ident())
+            raise RuntimeError("boom")
+
+        def stop(self):
+            stopped.append(threading.get_ident())
+
+    monkeypatch.setattr("main.Crawler", _FakeCrawler)
+    daemon = _job_daemon()
+    loop_tid = threading.get_ident()
+
+    with pytest.raises(RuntimeError, match="boom"):
+        await daemon._crawl_job()
+
+    assert daemon._scheduler.seen == created
+    assert stopped == cycle_tid
+    assert stopped != [loop_tid]
+
+
+@pytest.mark.asyncio
+async def test_sync_job_stops_crawler_when_cycle_raises(monkeypatch):
+    stopped = []
+    created = []
+    cycle_tid = []
+
+    class _FakeCrawler:
+        def __init__(self, *args, **kwargs):
+            created.append(self)
+
+        def sync_cycle(self):
+            cycle_tid.append(threading.get_ident())
+            raise RuntimeError("boom")
+
+        def stop(self):
+            stopped.append(threading.get_ident())
+
+    monkeypatch.setattr("main.Crawler", _FakeCrawler)
+    daemon = _job_daemon()
+    loop_tid = threading.get_ident()
+
+    with pytest.raises(RuntimeError, match="boom"):
+        await daemon._sync_job()
+
+    assert daemon._scheduler.seen == created
+    assert stopped == cycle_tid
+    assert stopped != [loop_tid]
