@@ -73,13 +73,27 @@ class NewsRadarDaemon:
         """Fetch news (with content) → save to PostgreSQL → retry failures."""
         crawler = Crawler(self.config, pg_db=self.db,
                           stop_event=self._scheduler.stop_event)
-        return await self._scheduler.run_blocking(crawler, crawler.crawl_cycle)
+
+        def run():
+            try:
+                return crawler.crawl_cycle()
+            finally:
+                crawler.stop()
+
+        return await self._scheduler.run_blocking(crawler, run)
 
     async def _sync_job(self) -> dict:
         """Sync cloud SQLite data into PostgreSQL."""
         crawler = Crawler(self.config, pg_db=self.db,
                           stop_event=self._scheduler.stop_event)
-        return await self._scheduler.run_blocking(crawler, crawler.sync_cycle)
+
+        def run():
+            try:
+                return crawler.sync_cycle()
+            finally:
+                crawler.stop()
+
+        return await self._scheduler.run_blocking(crawler, run)
 
     # ── Agent factory ────────────────────────────────────────────
 
