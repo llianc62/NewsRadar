@@ -5,6 +5,10 @@ crawler:
   timeout: 30
   max_retry: 3
   max_workers: 20
+  source_workers: 8       # 并行抓源线程池（每源一个 Fetcher 实例）
+  image_max_workers: 16   # 独立图片更新 pipeline 的 HTTP worker 数
+  download_images: true   # 图片更新 pipeline 开关；false 时正文保留远程图片 URL
+  image_update_circle: 60 # 图片更新 job 周期（分钟）
   failure_retention_days: 7  # failed_tasks 过期清理（天）
   retry_batch_size: 200     # 每轮重试的失败任务上限（新任务优先）
   waf_request_interval: 3   # WAF 站浏览器请求最小间隔（秒，+1s 随机抖动）
@@ -322,7 +326,7 @@ postgresql:
   user: "newsradar"
   password: "newsradar"
   min_connections: 2
-  max_connections: 10
+  max_connections: 48   # 连接池预算：主链路 20 + 图片 16 + 其余余量
 
 analyzer:
   enabled: true

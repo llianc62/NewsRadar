@@ -151,3 +151,73 @@ def test_hot_news_route_faceted_call_args():
     # 关键字列表仍随 tier/sentiment/search 收窄
     assert db.get_keyword_counts.call_args.kwargs["search"] == "英伟达"
     assert db.get_keyword_counts.call_args.kwargs["tier"] == 2
+
+
+def test_run_fetch_url_calls_fetch_without_image_kwargs():
+    from web.news import _run_fetch_url
+    from news.crawler import OutputStyle
+
+    db = MagicMock()
+    db.get_article_by_url.return_value = {"id": 3}
+    crawler = MagicMock()
+    notif = {}
+    ns = MagicMock()
+    _run_fetch_url("https://e/a", crawler, notif, db, ns)
+    crawler.fetch.assert_called_once()
+    args, kwargs = crawler.fetch.call_args
+    assert args[0] == "https://e/a"
+    assert args[1] == OutputStyle.POSTGRESQL and args[2] is True
+    assert "with_image" not in kwargs and "target_storage" not in kwargs
+    assert notif["status"] == "completed" and notif["article_id"] == 3
+
+
+def test_run_refetch_calls_enrich_without_image_kwargs():
+    from web.news import _run_refetch
+
+    db = MagicMock()
+    db.get_news_by_id.return_value = {
+        "id": 1, "title": "t", "url": "https://e/a",
+        "source_name": "s", "content": "",
+    }
+    crawler = MagicMock()
+
+    def enrich(article):
+        article["content"] = "new body"
+
+    crawler.enrich_content.side_effect = enrich
+    notif = {}
+    ns = MagicMock()
+    _run_refetch(1, crawler, notif, db, ns)
+    crawler.enrich_content.assert_called_once()
+    assert crawler.enrich_content.call_args.kwargs == {}
+    assert notif["status"] == "completed"
+
+
+# ── _resolve_image_paths 单趟锚定解析 ──────────────────────────────
+
+
+def test_resolve_image_paths_anchored_single_pass_idempotent():
+    from web.news import _resolve_image_paths
+
+    md = ("![a](news/2026-12-21/images/a.jpg) ![b](images/old.jpg) "
+          "![c](https://cdn/x/images/y.jpg) ![d](/media/news/a.jpg)")
+    out = _resolve_image_paths(md, "2026-12-20 10:00:00")
+    assert "/media/news/2026-12-21/images/a.jpg" in out
+    assert "/media/news/2026-12-20/images/old.jpg" in out
+    assert "https://cdn/x/images/y.jpg" in out
+    assert "![d](/media/news/a.jpg)" in out
+    assert _resolve_image_paths(out, "2026-12-20 10:00:00") == out
+
+
+def test_resolve_image_paths_html_src_and_fallback_today():
+    from datetime import datetime
+    from web.news import _resolve_image_paths
+
+    md = ('<img src="news/2026-12-21/images/a.jpg">'
+          '<img src="images/old.png">'
+          '<img src="//cdn/x/images/y.jpg">')
+    out = _resolve_image_paths(md, datetime(2026, 12, 20, 8, 0, 0))
+    assert '/media/news/2026-12-21/images/a.jpg' in out
+    assert '/media/news/2026-12-20/images/old.png' in out
+    assert '//cdn/x/images/y.jpg' in out
+    assert _resolve_image_paths(out, "2026-12-20") == out

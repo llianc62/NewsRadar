@@ -32,6 +32,19 @@ from news.distill_batch import load_batch_config, register_batch_job
 _SHUTDOWN_TIMEOUT = 10  # seconds to wait for async tasks to finish
 
 
+def _image_update_interval(config: dict) -> int | None:
+    """ImageUpdate job interval in minutes (None when download_images=false)."""
+    crawler_cfg = config.get("crawler", {})
+    raw = crawler_cfg.get("download_images", True)
+    if isinstance(raw, str):
+        enabled = raw.strip().lower() in ("true", "1", "yes")
+    else:
+        enabled = bool(raw)
+    if not enabled:
+        return None
+    return int(crawler_cfg.get("image_update_circle", 60))
+
+
 def _mcp_server_cfgs(config: dict) -> list[dict]:
     """按两段 enabled 过滤出 supervisor 的子进程配置（news 与 weixin 独立）。"""
     cfgs = []
@@ -90,6 +103,19 @@ class NewsRadarDaemon:
         def run():
             try:
                 return crawler.sync_cycle()
+            finally:
+                crawler.stop()
+
+        return await self._scheduler.run_blocking(crawler, run)
+
+    async def _image_update_job(self) -> dict:
+        """Lazy image update pipeline — fresh Crawler per round, always stopped."""
+        crawler = Crawler(self.config, pg_db=self.db,
+                          stop_event=self._scheduler.stop_event)
+
+        def run():
+            try:
+                return crawler.update_images()
             finally:
                 crawler.stop()
 
@@ -192,6 +218,10 @@ class NewsRadarDaemon:
 
         self._scheduler.register("Crawl", self._crawl_job, crawl_interval)
         self._scheduler.register("Sync", self._sync_job, sync_interval)
+        image_interval = _image_update_interval(self.config)
+        if image_interval is not None:
+            self._scheduler.register(
+                "ImageUpdate", self._image_update_job, image_interval)
         batch_cfg = load_batch_config(self.config)
         if batch_cfg["enabled"]:
             batch_crawler = Crawler(self.config, pg_db=self.db,

@@ -351,6 +351,20 @@ class TestArticleHasContent:
         assert call_args[1][0] == "https://example.com/test"
 
 
+    def test_article_has_content_by_guid_checks_sql(self, pg_db, mock_conn_cursor):
+        mock_conn_cursor.fetchone.return_value = [1]
+        assert pg_db.article_has_content_by_guid("rss-a", "g1") is True
+        call_args = mock_conn_cursor.execute.call_args[0]
+        sql, params = call_args[0], call_args[1]
+        assert "source_id = %s" in sql and "guid = %s" in sql
+        assert "content IS NOT NULL" in sql and "content != ''" in sql
+        assert params == ("rss-a", "g1")
+
+    def test_article_has_content_by_guid_false(self, pg_db, mock_conn_cursor):
+        mock_conn_cursor.fetchone.return_value = None
+        assert pg_db.article_has_content_by_guid("rss-a", "missing") is False
+
+
 class TestMarkFailureCompleted:
     """Tests for PostgreSQL.mark_failure_completed."""
 
@@ -407,10 +421,11 @@ class TestMarkFailureRetried:
         assert "status = 'pending'" in sql
 
     def test_mark_failure_retried_accepts_error(self, pg_db, mock_conn_cursor):
-        """Accepts optional error parameter."""
+        """Persists the optional error into context; binds (error, task_id)."""
         pg_db.mark_failure_retried(42, error="connection timeout")
         call_args = mock_conn_cursor.execute.call_args[0]
-        assert call_args[1][0] == 42  # task_id is the first param
+        assert call_args[1] == ("connection timeout", 42)
+        assert "jsonb_build_object('error', %s)" in call_args[0]
 
 
 class TestCleanupExpiredFailures:
@@ -568,13 +583,62 @@ def _task(task_id, url):
     }
 
 
+from concurrent.futures import Future as _Future
+
+from news.downloader import DownloadResponse
+from news.models import NewsItem
+
+_RESULT = {"markdown": "正文内容", "title": "Parsed", "author": "A",
+           "published_at": "2026-12-01 00:00:00", "summary": "S",
+           "category": "C", "tags": ["t"]}
+
+
+class _FakeDownloader:
+    def __init__(self, responses=None):
+        self.responses = dict(responses or {})
+        self.requests = []
+        self.futures = {}
+
+    def submit(self, req):
+        self.requests.append(req)
+        fut = _Future()
+        self.futures[req.url] = fut
+        if req.url in self.responses:
+            res = self.responses[req.url]
+            if res is not None:
+                fut.set_result(res)
+        return fut
+
+
+class _FakeParser:
+    def __init__(self, result=_RESULT):
+        self.result = result
+        self.calls = []
+
+    def parse(self, source_id, html, url=""):
+        self.calls.append((source_id, html, url))
+        if self.result is None:
+            return None
+        return dict(self.result)
+
+
+def _ok(url):
+    return DownloadResponse(ok=True, html=f"<html>{url}</html>")
+
+
+def _wire_retry(crawler, monkeypatch, responses=None, parser_result=_RESULT):
+    dl = _FakeDownloader(responses)
+    parser = _FakeParser(parser_result)
+    monkeypatch.setattr(crawler, "_get_main_downloader", lambda: dl)
+    monkeypatch.setattr(crawler, "_get_analyzer", lambda: None)
+    monkeypatch.setattr(crawler, "parser", parser)
+    return dl, parser
+
+
 class TestRetryLoopIsolation:
     """One bad task must not abort the whole retry round."""
 
     def test_content_retry_continues_past_bad_task(self, retry_crawler, mock_pg):
-        """A task raising during processing is skipped, the next one
-        still runs (regression: duplicate-key rows used to kill the
-        whole loop at the first task)."""
         tasks = [_task(1, "https://example.com/bad"), _task(2, "https://example.com/good")]
         mock_pg.get_pending_failures.return_value = tasks
 
@@ -584,15 +648,12 @@ class TestRetryLoopIsolation:
             return False
 
         mock_pg.article_has_content.side_effect = has_content
-        retry_crawler._download_and_parse = MagicMock(return_value=True)
-
         retried = retry_crawler._retry_content_fetch_failures()
-
         assert len(retried) == 1
         item, task_id = retried[0]
-        assert item["url"] == "https://example.com/good"
+        assert isinstance(item, NewsItem)
+        assert item.url == "https://example.com/good"
         assert task_id == 2
-        # 成功路径不再立即标完成 — 必须等 persist 之后。
         mock_pg.mark_failure_completed.assert_not_called()
 
     def test_content_retry_uses_batch_limit(self, retry_crawler, mock_pg):
@@ -603,38 +664,43 @@ class TestRetryLoopIsolation:
             task_type="content_fetch", limit=50, backoff_base_minutes=60,
         )
 
-    def test_image_retry_continues_past_bad_task(self, retry_crawler, mock_pg):
-        """Image retry loop also isolates per-task exceptions."""
-        tasks = [_task(1, "https://example.com/img1.jpg")]
-        mock_pg.get_pending_failures.return_value = tasks
-        processor = MagicMock()
-        processor.download.side_effect = RuntimeError("boom")
-        retry_crawler._get_image_processor = MagicMock(return_value=processor)
+    def test_image_retry_moved_to_update_images(self, retry_crawler, mock_pg):
+        """image_download retry is owned by Crawler.update_images(), not retry_failed_tasks."""
+        mock_pg.cleanup_expired_failures.return_value = 0
+        mock_pg.get_pending_failures.return_value = []
+        mock_pg.get_missing_content_articles.return_value = []
 
-        result = retry_crawler._retry_image_download_failures()
+        result = retry_crawler.retry_failed_tasks()
 
-        assert result == {"total": 1, "success": 0}
+        task_types = [c.kwargs.get("task_type")
+                      for c in mock_pg.get_pending_failures.call_args_list]
+        assert task_types == ["content_fetch"]
+        assert result["image_retried"] == 0
+        assert result["image_success"] == 0
 
     def test_retry_failed_tasks_cleans_up_expired_first(self, retry_crawler, mock_pg):
         """retry_failed_tasks invokes cleanup_expired_failures each cycle."""
         mock_pg.cleanup_expired_failures.return_value = 5
         mock_pg.get_pending_failures.return_value = []
+        mock_pg.get_missing_content_articles.return_value = []
 
         result = retry_crawler.retry_failed_tasks()
 
         mock_pg.cleanup_expired_failures.assert_called_once_with(7)
         assert result["content_retried"] == 0
 
-    def test_retry_marks_completed_only_after_persist(self, retry_crawler, mock_pg):
+    def test_retry_marks_completed_only_after_persist(
+        self, retry_crawler, mock_pg, monkeypatch,
+    ):
         """根因回归:persist 成功且 DB 已有正文之后才把任务标 completed。"""
         mock_pg.cleanup_expired_failures.return_value = 0
         mock_pg.get_pending_failures.return_value = [
             _task(9, "https://example.com/a")]
         mock_pg.get_missing_content_articles.return_value = []
-        # 第一次是重试前的去重检查(无正文),persist 之后第二次检查为真。
         mock_pg.article_has_content.side_effect = [False, True]
-        retry_crawler._download_and_parse = MagicMock(return_value=True)
-        retry_crawler.enrich_content = MagicMock()
+        _wire_retry(retry_crawler, monkeypatch,
+                    {"https://example.com/a": _ok("a")})
+        retry_crawler._analyze_items = MagicMock()
 
         order = []
         mock_pg.mark_failure_completed.side_effect = (
@@ -645,11 +711,13 @@ class TestRetryLoopIsolation:
         result = retry_crawler.retry_failed_tasks()
 
         assert result["content_success"] == 1
+        assert result["content_retried"] == 1
         assert order == [("persist",), ("completed", 9)]
         assert mock_pg.article_has_content.call_count == 2
+        retry_crawler._analyze_items.assert_not_called()
 
     def test_retry_persist_without_content_does_not_mark_completed(
-        self, retry_crawler, mock_pg,
+        self, retry_crawler, mock_pg, monkeypatch,
     ):
         """回归:persist 未抛异常但 DB 仍无正文(如热榜冲突被跳过) -> 不标 completed。"""
         mock_pg.cleanup_expired_failures.return_value = 0
@@ -657,21 +725,20 @@ class TestRetryLoopIsolation:
             _task(12, "https://example.com/c")]
         mock_pg.get_missing_content_articles.return_value = []
         mock_pg.article_has_content.return_value = False
-        retry_crawler._download_and_parse = MagicMock(return_value=True)
-        retry_crawler.enrich_content = MagicMock()
+        _wire_retry(retry_crawler, monkeypatch,
+                    {"https://example.com/c": _ok("c")})
         retry_crawler.persist = MagicMock()
-        retry_crawler._retry_image_download_failures = MagicMock(
-            return_value={"total": 0, "success": 0})
 
         result = retry_crawler.retry_failed_tasks()
 
         mock_pg.mark_failure_completed.assert_not_called()
         mock_pg.mark_failure_retried.assert_called_once_with(
             12, error="persist did not write content")
+        mock_pg.record_failure.assert_not_called()
         assert result["content_success"] == 0
 
     def test_retry_marks_only_persisted_items_completed(
-        self, retry_crawler, mock_pg,
+        self, retry_crawler, mock_pg, monkeypatch,
     ):
         """逐条校验:写回成功的那条标 completed,没写回的进重试退避。"""
         mock_pg.cleanup_expired_failures.return_value = 0
@@ -682,37 +749,43 @@ class TestRetryLoopIsolation:
         mock_pg.get_missing_content_articles.return_value = []
         # 重试前两条都无正文;persist 后只有第一条写回。
         mock_pg.article_has_content.side_effect = [False, False, True, False]
-        retry_crawler._download_and_parse = MagicMock(return_value=True)
-        retry_crawler.enrich_content = MagicMock()
+        _wire_retry(retry_crawler, monkeypatch, {
+            "https://example.com/ok": _ok("ok"),
+            "https://example.com/missing": _ok("missing"),
+        })
+        retry_crawler._analyze_items = MagicMock()
         retry_crawler.persist = MagicMock()
-        retry_crawler._retry_image_download_failures = MagicMock(
-            return_value={"total": 0, "success": 0})
 
         result = retry_crawler.retry_failed_tasks()
 
         mock_pg.mark_failure_completed.assert_called_once_with(1)
         mock_pg.mark_failure_retried.assert_called_once_with(
             2, error="persist did not write content")
+        retry_crawler._analyze_items.assert_not_called()
         assert result["content_success"] == 1
 
-    def test_retry_persist_failure_keeps_task_pending(self, retry_crawler, mock_pg):
-        """persist 抛异常 -> 不标 completed(任务保持 pending 下轮重试),不丢正文。"""
+    def test_retry_persist_failure_keeps_task_pending(
+        self, retry_crawler, mock_pg, monkeypatch,
+    ):
+        """persist 抛异常 -> 不标 completed/retried(任务保持 pending),不丢正文。"""
         mock_pg.cleanup_expired_failures.return_value = 0
         mock_pg.get_pending_failures.return_value = [
             _task(11, "https://example.com/b")]
         mock_pg.get_missing_content_articles.return_value = []
         mock_pg.article_has_content.return_value = False
-        retry_crawler._download_and_parse = MagicMock(return_value=True)
-        retry_crawler.enrich_content = MagicMock()
+        _wire_retry(retry_crawler, monkeypatch,
+                    {"https://example.com/b": _ok("b")})
         retry_crawler.persist = MagicMock(side_effect=RuntimeError("s3 down"))
 
         result = retry_crawler.retry_failed_tasks()
 
         mock_pg.mark_failure_completed.assert_not_called()
+        mock_pg.mark_failure_retried.assert_not_called()
+        mock_pg.record_failure.assert_not_called()
         assert result["content_success"] == 0
 
     def test_retry_checks_normalized_url_after_persist(
-        self, retry_crawler, mock_pg,
+        self, retry_crawler, mock_pg, monkeypatch,
     ):
         """persist 后的 article_has_content 校验用归一后的 URL。"""
         mock_pg.cleanup_expired_failures.return_value = 0
@@ -720,18 +793,132 @@ class TestRetryLoopIsolation:
             _task(21, "https://example.com/a?utm_source=x")]
         mock_pg.get_missing_content_articles.return_value = []
         mock_pg.article_has_content.side_effect = [False, True]
-        retry_crawler._download_and_parse = MagicMock(return_value=True)
-        retry_crawler.enrich_content = MagicMock()
+        dl, _ = _wire_retry(retry_crawler, monkeypatch,
+                            {"https://example.com/a": _ok("a")})
         retry_crawler.persist = MagicMock()
-        retry_crawler._retry_image_download_failures = MagicMock(
-            return_value={"total": 0, "success": 0})
 
         result = retry_crawler.retry_failed_tasks()
 
         assert result["content_success"] == 1
+        assert dl.requests[0].url == "https://example.com/a"
         for call_args in mock_pg.article_has_content.call_args_list:
             assert call_args[0][0] == "https://example.com/a"
         mock_pg.mark_failure_completed.assert_called_once_with(21)
+
+    def test_retry_failure_uses_mark_failure_retried_with_error(
+        self, retry_crawler, mock_pg, monkeypatch,
+    ):
+        """parse 失败 -> mark_failure_retried(task_id, error=No content extracted)。"""
+        mock_pg.cleanup_expired_failures.return_value = 0
+        mock_pg.get_pending_failures.return_value = [
+            _task(3, "https://example.com/c")]
+        mock_pg.get_missing_content_articles.return_value = []
+        mock_pg.article_has_content.return_value = False
+        _wire_retry(retry_crawler, monkeypatch,
+                    {"https://example.com/c": _ok("c")}, parser_result=None)
+        retry_crawler._analyze_items = MagicMock()
+        retry_crawler.persist = MagicMock()
+
+        result = retry_crawler.retry_failed_tasks()
+
+        mock_pg.mark_failure_retried.assert_called_once_with(
+            3, error="No content extracted")
+        mock_pg.mark_failure_completed.assert_not_called()
+        mock_pg.record_failure.assert_not_called()
+        retry_crawler._analyze_items.assert_not_called()
+        retry_crawler.persist.assert_not_called()
+        assert result["content_success"] == 0
+        assert result["content_retried"] == 0
+
+    def test_retry_http_failure_keeps_original_error(
+        self, retry_crawler, mock_pg, monkeypatch,
+    ):
+        """重试 HTTP 失败 -> mark_failure_retried 保留原 HTTP 错误,不 record_failure。"""
+        mock_pg.cleanup_expired_failures.return_value = 0
+        mock_pg.get_pending_failures.return_value = [
+            _task(4, "https://example.com/d")]
+        mock_pg.get_missing_content_articles.return_value = []
+        mock_pg.article_has_content.return_value = False
+        _wire_retry(retry_crawler, monkeypatch, {
+            "https://example.com/d": DownloadResponse(
+                ok=False, error="503 Service Unavailable")})
+
+        result = retry_crawler.retry_failed_tasks()
+
+        mock_pg.mark_failure_retried.assert_called_once_with(
+            4, error="503 Service Unavailable")
+        mock_pg.record_failure.assert_not_called()
+        mock_pg.mark_failure_completed.assert_not_called()
+        assert result["content_success"] == 0
+
+    def test_retry_stopped_keeps_pending(
+        self, retry_crawler, mock_pg, monkeypatch,
+    ):
+        """stop 中断 -> 不 completed/retried、不 persist,任务保持 pending。"""
+        import threading
+        import time
+        ev = threading.Event()
+        retry_crawler._stop_event = ev
+        mock_pg.cleanup_expired_failures.return_value = 0
+        mock_pg.get_pending_failures.return_value = [
+            _task(5, "https://example.com/stop")]
+        mock_pg.get_missing_content_articles.return_value = []
+        mock_pg.article_has_content.return_value = False
+        dl, _ = _wire_retry(retry_crawler, monkeypatch)  # pending future
+        retry_crawler.persist = MagicMock()
+        result_box = {}
+        t = threading.Thread(
+            target=lambda: result_box.setdefault(
+                "res", retry_crawler.retry_failed_tasks()))
+        t.start()
+        deadline = time.monotonic() + 2
+        while not dl.requests and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert dl.requests
+        ev.set()
+        t.join(2)
+        assert not t.is_alive()
+        mock_pg.mark_failure_completed.assert_not_called()
+        mock_pg.mark_failure_retried.assert_not_called()
+        mock_pg.record_failure.assert_not_called()
+        retry_crawler.persist.assert_not_called()
+        assert result_box["res"]["content_success"] == 0
+
+    def test_backfill_records_first_then_batch_settles(
+        self, retry_crawler, mock_pg, monkeypatch,
+    ):
+        """backfill 先 record_failure 建 pending 再进同一批次;失败带真实错误。"""
+        order = []
+        mock_pg.cleanup_expired_failures.return_value = 0
+        mock_pg.get_pending_failures.return_value = []
+        mock_pg.get_missing_content_articles.return_value = [{
+            "url": "https://example.com/orphan", "source_id": "test",
+            "source_type": "rss", "source_name": "Test", "title": "Orphan",
+            "guid": "g", "mobile_url": "", "published_at": "", "rank": 0,
+        }]
+        mock_pg.record_failure.side_effect = (
+            lambda *a: order.append("record") or 5)
+        mock_pg.article_has_content.return_value = False
+        dl, _ = _wire_retry(
+            retry_crawler, monkeypatch,
+            {"https://example.com/orphan": _ok("o")}, parser_result=None)
+        orig_submit = dl.submit
+
+        def submit(req):
+            order.append("submit")
+            return orig_submit(req)
+
+        dl.submit = submit
+        retry_crawler._analyze_items = MagicMock()
+
+        result = retry_crawler.retry_failed_tasks()
+
+        assert order[0] == "record" and "submit" in order
+        mock_pg.mark_failure_retried.assert_called_once_with(
+            5, error="No content extracted")
+        mock_pg.mark_failure_completed.assert_not_called()
+        retry_crawler._analyze_items.assert_not_called()
+        assert result["content_success"] == 0
 
 
 class TestRecordFailureContext:
@@ -747,68 +934,34 @@ class TestRecordFailureContext:
         context = mock_pg.record_failure.call_args[0][1]
         assert context["error"] == "404 Not Found"
 
-    def test_parse_none_records_failure(self, retry_crawler, mock_pg, monkeypatch):
-        """解析返回 None -> 记失败任务(No content extracted),返回 False。"""
-        fake_resp = MagicMock()
-        fake_resp.text = "<html><body>noise</body></html>"
-        monkeypatch.setattr(
-            "news.crawler.http_get_with_retry",
-            MagicMock(return_value=(fake_resp, None)),
-        )
-        monkeypatch.setattr(
-            retry_crawler.parser, "parse", MagicMock(return_value=None))
-        item = {
-            "url": "https://example.com/parse-none",
-            "source_id": "test", "title": "t",
-        }
+    def test_parse_none_records_failure(
+        self, retry_crawler, mock_pg, monkeypatch,
+    ):
+        """正常主链路解析 None -> 记 content_fetch 失败(No content extracted)。"""
+        from news.crawler import OutputStyle
 
-        assert retry_crawler._download_and_parse(item) is False
+        _wire_retry(retry_crawler, monkeypatch, {
+            "https://example.com/parse-none":
+                DownloadResponse(ok=True, html="<html><body>noise</body></html>"),
+        }, parser_result=None)
+        mock_pg.get_urls_with_content.return_value = set()
+
+        class _SR:
+            def fetch_all(self):
+                return [NewsItem(title="t", source_id="test",
+                                 source_type="rss",
+                                 url="https://example.com/parse-none")]
+
+        monkeypatch.setattr(retry_crawler, "_get_source_runner", lambda: _SR())
+        retry_crawler._analyze_items = MagicMock()
+
+        res = retry_crawler.fetch_all(OutputStyle.POSTGRESQL, with_content=True)
+
+        assert res["persisted"] == 0 and res["failed"] == 1
         mock_pg.record_failure.assert_called_once()
         assert mock_pg.record_failure.call_args[0][0] == "content_fetch"
         assert mock_pg.record_failure.call_args[0][1]["error"] == "No content extracted"
-
-    def test_retry_parse_none_marks_retried_with_real_error(
-        self, retry_crawler, mock_pg, monkeypatch,
-    ):
-        """重试解析 None -> mark_failure_retried 带真实错误,不标 completed。"""
-        mock_pg.get_pending_failures.return_value = [
-            _task(3, "https://example.com/c")]
-        mock_pg.article_has_content.return_value = False
-        fake_resp = MagicMock()
-        fake_resp.text = "<html><body>noise</body></html>"
-        monkeypatch.setattr(
-            "news.crawler.http_get_with_retry",
-            MagicMock(return_value=(fake_resp, None)),
-        )
-        monkeypatch.setattr(
-            retry_crawler.parser, "parse", MagicMock(return_value=None))
-
-        retried = retry_crawler._retry_content_fetch_failures()
-
-        assert retried == []
-        mock_pg.mark_failure_completed.assert_not_called()
-        mock_pg.mark_failure_retried.assert_called_once_with(
-            3, error="No content extracted")
-        mock_pg.record_failure.assert_called_once()
-        assert mock_pg.record_failure.call_args[0][1]["error"] == "No content extracted"
-
-    def test_retry_http_failure_keeps_original_error(
-        self, retry_crawler, mock_pg, monkeypatch,
-    ):
-        """重试 HTTP 失败 -> mark_failure_retried 保留原 HTTP 错误。"""
-        mock_pg.get_pending_failures.return_value = [
-            _task(4, "https://example.com/d")]
-        mock_pg.article_has_content.return_value = False
-        monkeypatch.setattr(
-            "news.crawler.http_get_with_retry",
-            MagicMock(return_value=(None, "503 Service Unavailable")),
-        )
-
-        retried = retry_crawler._retry_content_fetch_failures()
-
-        assert retried == []
-        mock_pg.mark_failure_retried.assert_called_once_with(
-            4, error="503 Service Unavailable")
+        retry_crawler._analyze_items.assert_called_once()
 
     """Tests for PostgreSQL.find_articles_by_image_url."""
 
@@ -898,19 +1051,23 @@ class TestBackfillMissingContent:
             "mobile_url": "", "published_at": "", "rank": 0,
         }
 
-    def test_backfill_records_and_retries_success(self, retry_crawler, mock_pg):
-        """孤儿被补录并立即重试成功,返回 (item, task_id),暂不标 completed。"""
+    def test_backfill_records_and_returns_candidate(self, retry_crawler, mock_pg):
+        """孤儿先 record_failure 建 pending,返回 (NewsItem, task_id),不标 completed。"""
         mock_pg.get_missing_content_articles.return_value = [self._row()]
         mock_pg.record_failure.return_value = 77
-        mock_pg.article_has_content.return_value = False
-        retry_crawler._download_and_parse = MagicMock(return_value=True)
 
         retried = retry_crawler._backfill_missing_content_failures(mock_pg)
 
-        assert [it["url"] for it, _ in retried] == ["https://example.com/orphan"]
-        assert retried[0][1] == 77
+        assert len(retried) == 1
+        item, task_id = retried[0]
+        assert isinstance(item, NewsItem)
+        assert item.url == "https://example.com/orphan"
+        assert task_id == 77
+        mock_pg.record_failure.assert_called_once()
+        assert mock_pg.record_failure.call_args[0][0] == "content_fetch"
         ctx = mock_pg.record_failure.call_args[0][1]
         assert ctx["error"] == "backfill: content missing"
+        assert mock_pg.record_failure.call_args[0][2] == retry_crawler.max_retry
         # 标完成推迟到 persist 之后。
         mock_pg.mark_failure_completed.assert_not_called()
 
@@ -918,25 +1075,31 @@ class TestBackfillMissingContent:
         """已有记录(record_failure 返回 None)则不重试。"""
         mock_pg.get_missing_content_articles.return_value = [self._row()]
         mock_pg.record_failure.return_value = None
-        retry_crawler._download_and_parse = MagicMock(return_value=True)
 
         retried = retry_crawler._backfill_missing_content_failures(mock_pg)
 
         assert retried == []
-        retry_crawler._download_and_parse.assert_not_called()
 
-    def test_backfill_failure_enters_backoff(self, retry_crawler, mock_pg):
-        """补录后立即重试失败 -> mark_failure_retried(进入正常退避)。"""
+    def test_backfill_failure_enters_backoff(
+        self, retry_crawler, mock_pg, monkeypatch,
+    ):
+        """补录后进入批次失败 -> mark_failure_retried(真实错误,进入正常退避)。"""
+        mock_pg.cleanup_expired_failures.return_value = 0
+        mock_pg.get_pending_failures.return_value = []
         mock_pg.get_missing_content_articles.return_value = [self._row()]
         mock_pg.record_failure.return_value = 5
         mock_pg.article_has_content.return_value = False
-        retry_crawler._download_and_parse = MagicMock(return_value=False)
+        _wire_retry(retry_crawler, monkeypatch, {
+            "https://example.com/orphan": DownloadResponse(
+                ok=False, error="HTTP failed after retries"),
+        })
 
-        retried = retry_crawler._backfill_missing_content_failures(mock_pg)
+        result = retry_crawler.retry_failed_tasks()
 
-        assert retried == []
         mock_pg.mark_failure_retried.assert_called_once_with(
             5, error="HTTP failed after retries")
+        mock_pg.mark_failure_completed.assert_not_called()
+        assert result["content_success"] == 0
 
     def test_backfill_stopping_breaks(self, retry_crawler, mock_pg):
         """关闭信号置位 -> 不补录也不重试。"""
@@ -965,7 +1128,6 @@ class TestBackfillMissingContent:
         mock_pg.get_missing_content_articles.assert_called_once_with(
             days=7, limit=50)
         assert result["content_retried"] == 0
-
 
 # ═══════════════════════════════════════════════════════════════════
 # Integration tests (require PostgreSQL + test infrastructure)
@@ -1157,13 +1319,15 @@ class TestRetryFailedTasksIntegration:
         finally:
             self._cleanup_test_data(integration_pg_db, [test_url])
 
-    def test_retry_image_download_flow(self, integration_pg_db, integration_crawler):
-        """Pending image_download task -> retry -> success -> content updated."""
+    def test_update_images_flow(self, integration_pg_db, integration_crawler, tmp_path):
+        """update_images(article_urls=..., force=True) downloads, saves and applies."""
+        import tempfile
+        from storage.files import LocalStorage
+
         article_url = "https://example.com/test-image-article"
         image_url = "https://www.python.org/static/img/python-logo.png"
 
         try:
-            # Insert an article that references the image URL in its content
             with integration_pg_db.get_conn() as conn:
                 with conn.cursor() as cur:
                     cur.execute(
@@ -1175,23 +1339,17 @@ class TestRetryFailedTasksIntegration:
                         (
                             "test", "Test Source", "rss", 4,
                             article_url, "Test Image Article",
-                            f"Some content with image: {image_url}",
+                            f"![img]({image_url})",
                             "local",
                         ),
                     )
 
-            # Record image download failure
-            integration_pg_db.record_failure(
-                "image_download",
-                {"url": image_url, "target_dir": "news/test/images"},
-            )
+            with tempfile.TemporaryDirectory() as td:
+                result = integration_crawler.update_images(
+                    article_urls=[article_url], force=True,
+                    image_storage=LocalStorage(td))
+            assert result["downloaded"] >= 1 and result["applied"] >= 1, result
 
-            result = integration_crawler.retry_failed_tasks()
-            assert result["image_retried"] >= 1, (
-                f"Expected image_retried >= 1, got {result}"
-            )
-
-            # Verify the content was updated (image URL replaced with local path)
             with integration_pg_db.get_conn() as conn:
                 with conn.cursor() as cur:
                     cur.execute(
@@ -1202,7 +1360,7 @@ class TestRetryFailedTasksIntegration:
             assert row is not None, "Article should exist"
             updated_content = row[0]
             assert "images/" in updated_content, (
-                "Content should contain local image path after retry"
+                "Content should contain local image path after update"
             )
             assert image_url not in updated_content, (
                 "Original image URL should have been replaced"

@@ -135,14 +135,14 @@ class AgentAnalyzer(Analyzer):
 
         黑名单源（``distill.skip_sources``）不调 LLM，直接 jieba 回填
         sentiment，且**不设置** ``_distilled``（不写 news_distilled /
-        news_embeddings）。成功条目带 ``item['_distilled']``（供
+        news_embeddings）。成功条目带 ``_distilled``（供
         analyze_keywords / 持久化消费）；失败条目走 jieba 兜底，
-        主表永远有值。
+        主表永远有值。兼容 dict 与 NewsItem。
         """
         skip = [it for it in items
-                if it.get("source_name") in self._skip_sources]
+                if self._get_value(it, "source_name") in self._skip_sources]
         rest = [it for it in items
-                if it.get("source_name") not in self._skip_sources]
+                if self._get_value(it, "source_name") not in self._skip_sources]
         if skip:
             self._jieba.analyze_sentiment(skip)
         if not rest:
@@ -158,20 +158,21 @@ class AgentAnalyzer(Analyzer):
             if result is None:
                 self._jieba.analyze_sentiment([item])
                 continue
-            item["_distilled"] = result
+            self._set_value(item, "_distilled", result)
             if result["sentiment"] is None:
                 self._jieba.analyze_sentiment([item])
             else:
-                item["sentiment_score"] = result["sentiment"]
+                self._set_value(item, "sentiment_score", result["sentiment"])
             if result.get("summary"):
-                item["summary"] = result["summary"]
+                self._set_value(item, "summary", result["summary"])
 
     def analyze_keywords(self, items: list) -> None:
-        """从 ``item['_distilled']`` 回填 tags，无提炼结果的条目 jieba 兜底。"""
-        distilled = [it for it in items if isinstance(it, dict) and it.get("_distilled")]
+        """从 ``_distilled`` 回填 tags，无提炼结果的条目 jieba 兜底。"""
+        distilled = [it for it in items if self._get_value(it, "_distilled")]
         for it in distilled:
-            it["tags"] = it["_distilled"]["keywords"]
-        plain = [it for it in items if not (isinstance(it, dict) and it.get("_distilled"))]
+            self._set_value(
+                it, "tags", self._get_value(it, "_distilled")["keywords"])
+        plain = [it for it in items if not self._get_value(it, "_distilled")]
         if plain:
             self._jieba.analyze_keywords(plain)
 
@@ -250,12 +251,12 @@ class AgentAnalyzer(Analyzer):
                 last_err = exc
         raise RuntimeError(f"distill JSON 无效: {last_err}")
 
-    def _build_prompt(self, item: dict) -> str:
-        content = (item.get("content") or "")[:self._truncate_chars]
+    def _build_prompt(self, item: Any) -> str:
+        content = (self._get_value(item, "content") or "")[:self._truncate_chars]
         return DISTILL_PROMPT % {
-            "title": item.get("title") or "",
-            "source_name": item.get("source_name") or "",
-            "published_at": item.get("published_at") or "",
+            "title": self._get_value(item, "title") or "",
+            "source_name": self._get_value(item, "source_name") or "",
+            "published_at": self._get_value(item, "published_at") or "",
             "content": content,
         }
 
@@ -306,19 +307,19 @@ class AgentAnalyzer(Analyzer):
             "significance": _clamp_score(data.get("significance")),
         }
 
-    def _record_distill_failure(self, item: dict, error: str) -> None:
+    def _record_distill_failure(self, item: Any, error: str) -> None:
         """LLM 失败记 failed_tasks（type='distill'）进重试循环。"""
         if self._db is None:
             return
-        url = item.get("url", "") if isinstance(item, dict) else ""
+        url = self._get_value(item, "url", "") or ""
         if not url:
             return
         try:
             self._db.record_failure("distill", {
                 "url": url,
-                "title": item.get("title", ""),
-                "source_id": item.get("source_id", ""),
-                "source_name": item.get("source_name", ""),
+                "title": self._get_value(item, "title", "") or "",
+                "source_id": self._get_value(item, "source_id", "") or "",
+                "source_name": self._get_value(item, "source_name", "") or "",
                 "error": error,
             })
         except Exception:

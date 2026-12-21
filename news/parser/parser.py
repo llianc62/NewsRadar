@@ -56,8 +56,8 @@ class HtmlParser:
 
         流水线: _extract → _preprocess → metadata → readability → markdownify → result
 
-        Does **not** download or process images — callers should use
-        :class:`ImageProcessor` separately.
+        Does **not** download or process images — callers use the image
+        update pipeline / Downloader separately.
 
         Args:
             html: Raw HTML text.

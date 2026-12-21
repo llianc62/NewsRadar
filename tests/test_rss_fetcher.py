@@ -63,7 +63,8 @@ class TestMaxAgeDaysFiltering:
 
     def test_drops_items_older_than_max_age(self):
         """Items older than max_age_days should be dropped."""
-        fetcher = RssFetcher(_cfg(max_age_days=1))
+        cfg = _cfg(max_age_days=1)
+        fetcher = RssFetcher(cfg, cfg["crawler"]["rss"]["sources"][0])
 
         now = _recent_iso(0)
         old = _days_ago_iso(3)  # 3 days old → should be dropped
@@ -76,7 +77,7 @@ class TestMaxAgeDaysFiltering:
         with patch.object(fetcher._parser, "parse", return_value=parsed), \
              patch("news.fetcher.rss.http_get_with_retry",
                    return_value=(MagicMock(text="<rss/>"), None)):
-            entries, err = fetcher.fetch_feed(fetcher._feeds[0])
+            entries, err = fetcher.fetch_feed(fetcher._feed)
 
         assert err is None
         assert len(entries) == 1
@@ -84,7 +85,8 @@ class TestMaxAgeDaysFiltering:
 
     def test_keeps_items_within_max_age(self):
         """Items younger than max_age_days should be kept."""
-        fetcher = RssFetcher(_cfg(max_age_days=2))
+        cfg = _cfg(max_age_days=2)
+        fetcher = RssFetcher(cfg, cfg["crawler"]["rss"]["sources"][0])
 
         parsed = [
             _make_item("yesterday", _days_ago_iso(1)),
@@ -94,14 +96,15 @@ class TestMaxAgeDaysFiltering:
         with patch.object(fetcher._parser, "parse", return_value=parsed), \
              patch("news.fetcher.rss.http_get_with_retry",
                    return_value=(MagicMock(text="<rss/>"), None)):
-            entries, err = fetcher.fetch_feed(fetcher._feeds[0])
+            entries, err = fetcher.fetch_feed(fetcher._feed)
 
         assert err is None
         assert len(entries) == 2
 
     def test_keeps_items_without_published_at(self):
         """Items with empty published_at should be kept (can't determine age)."""
-        fetcher = RssFetcher(_cfg(max_age_days=1))
+        cfg = _cfg(max_age_days=1)
+        fetcher = RssFetcher(cfg, cfg["crawler"]["rss"]["sources"][0])
 
         parsed = [
             _make_item("no_date", ""),
@@ -111,14 +114,15 @@ class TestMaxAgeDaysFiltering:
         with patch.object(fetcher._parser, "parse", return_value=parsed), \
              patch("news.fetcher.rss.http_get_with_retry",
                    return_value=(MagicMock(text="<rss/>"), None)):
-            entries, err = fetcher.fetch_feed(fetcher._feeds[0])
+            entries, err = fetcher.fetch_feed(fetcher._feed)
 
         assert err is None
         assert len(entries) == 2
 
     def test_max_age_days_none_disables_filtering(self):
         """max_age_days=None should skip filtering entirely."""
-        fetcher = RssFetcher(_cfg())  # no max_age_days set → defaults to None
+        cfg = _cfg()
+        fetcher = RssFetcher(cfg, cfg["crawler"]["rss"]["sources"][0])  # no max_age_days set → defaults to None
 
         parsed = [
             _make_item("very_old", _days_ago_iso(30)),
@@ -128,14 +132,15 @@ class TestMaxAgeDaysFiltering:
         with patch.object(fetcher._parser, "parse", return_value=parsed), \
              patch("news.fetcher.rss.http_get_with_retry",
                    return_value=(MagicMock(text="<rss/>"), None)):
-            entries, err = fetcher.fetch_feed(fetcher._feeds[0])
+            entries, err = fetcher.fetch_feed(fetcher._feed)
 
         assert err is None
         assert len(entries) == 2  # both kept
 
     def test_max_age_days_zero_disables_filtering(self):
         """max_age_days=0 should skip filtering."""
-        fetcher = RssFetcher(_cfg(max_age_days=0))
+        cfg = _cfg(max_age_days=0)
+        fetcher = RssFetcher(cfg, cfg["crawler"]["rss"]["sources"][0])
 
         parsed = [
             _make_item("old", _days_ago_iso(30)),
@@ -144,14 +149,15 @@ class TestMaxAgeDaysFiltering:
         with patch.object(fetcher._parser, "parse", return_value=parsed), \
              patch("news.fetcher.rss.http_get_with_retry",
                    return_value=(MagicMock(text="<rss/>"), None)):
-            entries, err = fetcher.fetch_feed(fetcher._feeds[0])
+            entries, err = fetcher.fetch_feed(fetcher._feed)
 
         assert err is None
         assert len(entries) == 1
 
     def test_unparseable_date_is_kept(self):
         """Items with unparseable published_at → keep (fail safe)."""
-        fetcher = RssFetcher(_cfg(max_age_days=1))
+        cfg = _cfg(max_age_days=1)
+        fetcher = RssFetcher(cfg, cfg["crawler"]["rss"]["sources"][0])
 
         parsed = [
             _make_item("bad_date", "not a valid date"),
@@ -161,7 +167,7 @@ class TestMaxAgeDaysFiltering:
         with patch.object(fetcher._parser, "parse", return_value=parsed), \
              patch("news.fetcher.rss.http_get_with_retry",
                    return_value=(MagicMock(text="<rss/>"), None)):
-            entries, err = fetcher.fetch_feed(fetcher._feeds[0])
+            entries, err = fetcher.fetch_feed(fetcher._feed)
 
         assert err is None
         assert len(entries) == 2  # bad_date item kept (fail safe)
@@ -175,28 +181,30 @@ class TestMaxItemsTruncation:
     """max_items caps the number of entries."""
 
     def test_truncates_to_max_items(self):
-        fetcher = RssFetcher(_cfg(max_items=3))
+        cfg = _cfg(max_items=3)
+        fetcher = RssFetcher(cfg, cfg["crawler"]["rss"]["sources"][0])
 
         parsed = [_make_item(f"item_{i}", _recent_iso(0)) for i in range(10)]
 
         with patch.object(fetcher._parser, "parse", return_value=parsed), \
              patch("news.fetcher.rss.http_get_with_retry",
                    return_value=(MagicMock(text="<rss/>"), None)):
-            entries, err = fetcher.fetch_feed(fetcher._feeds[0])
+            entries, err = fetcher.fetch_feed(fetcher._feed)
 
         assert err is None
         assert len(entries) == 3
 
     def test_max_items_zero_no_truncation(self):
         """max_items=0 means no limit."""
-        fetcher = RssFetcher(_cfg())  # defaults to 0
+        cfg = _cfg()
+        fetcher = RssFetcher(cfg, cfg["crawler"]["rss"]["sources"][0])  # defaults to 0
 
         parsed = [_make_item(f"item_{i}", _recent_iso(0)) for i in range(50)]
 
         with patch.object(fetcher._parser, "parse", return_value=parsed), \
              patch("news.fetcher.rss.http_get_with_retry",
                    return_value=(MagicMock(text="<rss/>"), None)):
-            entries, err = fetcher.fetch_feed(fetcher._feeds[0])
+            entries, err = fetcher.fetch_feed(fetcher._feed)
 
         assert err is None
         assert len(entries) == 50
@@ -211,7 +219,8 @@ class TestMaxItemsAndMaxAgeDays:
 
     def test_max_items_then_max_age(self):
         """Order: truncate by max_items → filter by age."""
-        fetcher = RssFetcher(_cfg(max_items=5, max_age_days=1))
+        cfg = _cfg(max_items=5, max_age_days=1)
+        fetcher = RssFetcher(cfg, cfg["crawler"]["rss"]["sources"][0])
 
         # 10 items, first 5 are old, last 5 are fresh
         parsed = [
@@ -223,7 +232,7 @@ class TestMaxItemsAndMaxAgeDays:
         with patch.object(fetcher._parser, "parse", return_value=parsed), \
              patch("news.fetcher.rss.http_get_with_retry",
                    return_value=(MagicMock(text="<rss/>"), None)):
-            entries, err = fetcher.fetch_feed(fetcher._feeds[0])
+            entries, err = fetcher.fetch_feed(fetcher._feed)
 
         assert err is None
         # After max_items=5 truncation: only first 5 (old) remain

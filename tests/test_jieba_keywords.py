@@ -16,14 +16,7 @@ def _test_config():
     """Minimal config the Crawler constructor accepts."""
     return {
         "app": {"timezone": "Asia/Shanghai"},
-        "storage": {
-            "resource": {
-                "endpoint_url": "http://localhost:9000",
-                "bucket_name": "test-bucket",
-                "access_key_id": "test-key",
-                "secret_access_key": "test-secret",
-            },
-        },
+        "storage": {"local": {"data_path": "output"}},
     }
 
 
@@ -272,115 +265,93 @@ def test_analyze_keywords_batch_sets_tags_on_items():
     assert items[1]["tags"] == []
 
 
-# ── 集成：_download_and_parse preserves parser tags ─────────────────
+# ── 集成：主链路保留 parser tags ───────────────────────────────────
 
-def test_download_and_parse_preserves_meta_tags_when_present(monkeypatch):
+def _run_pipeline_tags(monkeypatch, result: dict) -> list:
+    """Run Crawler.fetch_all main pipeline with fake downloader/parser."""
+    from concurrent.futures import Future
+    from types import SimpleNamespace
+    from news.crawler import Crawler, OutputStyle
+    from news.downloader import DownloadResponse
+    from news.models import NewsItem
+
+    crawler = Crawler(_test_config())
+
+    class FakeDownloader:
+        def submit(self, req):
+            fut = Future()
+            fut.set_result(DownloadResponse(ok=True, html="<html></html>"))
+            return fut
+
+    class FakeParserRegistry:
+        def parse(self, source_id, html, url=""):
+            return dict(result)
+
+    class FakeSR:
+        def fetch_all(self):
+            return [NewsItem(title="", source_id="test", source_type="rss",
+                             url="https://example.com/news/2")]
+
+    captured = []
+    monkeypatch.setattr(crawler, "_get_source_runner", lambda: FakeSR())
+    monkeypatch.setattr(crawler, "_get_main_downloader", lambda: FakeDownloader())
+    monkeypatch.setattr(crawler, "parser", FakeParserRegistry())
+    monkeypatch.setattr(crawler, "_get_analyzer", lambda: None)
+    monkeypatch.setattr(crawler, "persist",
+                        lambda item, output_style: captured.append(item) or None)
+    try:
+        res = crawler.fetch_all(OutputStyle.MARKDOWN, with_content=True)
+        assert res["persisted"] == 1
+    finally:
+        crawler.stop()
+    assert len(captured) == 1
+    return captured[0].tags
+
+
+def test_pipeline_preserves_meta_tags_when_present(monkeypatch):
     """当 trafilatura 有 tags 时，保留原始 tags"""
-    import storage.s3
-    monkeypatch.setattr(storage.s3.S3Client, "_ensure_bucket", lambda self: None)
-    from news.crawler import Crawler
-    import news.crawler as crawler_mod
-
-    class FakeParserRegistry:
-        def parse(self, source_id, html, url=""):
-            return {
-                "markdown": "正文内容。",
-                "title": "测试",
-                "author": "",
-                "published_at": "",
-                "summary": "",
-                "category": "",
-                "tags": ["编辑标注", "原创"],
-            }
-
-    monkeypatch.setattr(crawler_mod, "parser", FakeParserRegistry())
-    crawler = Crawler(_test_config())
-
-    class FakeResp:
-        text = "<html></html>"
-        def raise_for_status(self):
-            pass
-
-    monkeypatch.setattr(crawler.session(), "get", lambda url, timeout, headers=None: FakeResp())
-
-    item = {"url": "https://example.com/news/2", "source_id": "test"}
-    ok = crawler._download_and_parse(item)
-    assert ok is True
-    assert item["tags"] == ["编辑标注", "原创"]
+    tags = _run_pipeline_tags(monkeypatch, {
+        "markdown": "正文内容。",
+        "title": "测试",
+        "author": "",
+        "published_at": "",
+        "summary": "",
+        "category": "",
+        "tags": ["编辑标注", "原创"],
+    })
+    assert tags == ["编辑标注", "原创"]
 
 
-def test_download_and_parse_empty_tags_stays_empty(monkeypatch):
-    """parser 返回空 tags 时保持空列表，keywords 由上层 fetch_all 统一处理"""
-    import storage.s3
-    monkeypatch.setattr(storage.s3.S3Client, "_ensure_bucket", lambda self: None)
-    from news.crawler import Crawler
-    import news.crawler as crawler_mod
-
-    class FakeParserRegistry:
-        def parse(self, source_id, html, url=""):
-            return {
-                "markdown": (
-                    "美国前总统特朗普在G7峰会期间与日本首相高市早苗会谈，"
-                    "双方讨论了贸易和安全议题。特朗普表示将继续推动双边合作。"
-                    "会谈持续约两小时，会后双方发表了联合声明。"
-                ),
-                "title": "测试标题",
-                "author": "",
-                "published_at": "",
-                "summary": "",
-                "category": "",
-                "tags": [],  # 无 tags → 不再在 _download_and_parse 中 fallback
-            }
-
-    monkeypatch.setattr(crawler_mod, "parser", FakeParserRegistry())
-    crawler = Crawler(_test_config())
-
-    class FakeResp:
-        text = "<html></html>"
-        def raise_for_status(self):
-            pass
-
-    monkeypatch.setattr(crawler.session(), "get", lambda url, timeout, headers=None: FakeResp())
-
-    item = {"url": "https://example.com/news/1", "source_id": "test"}
-    ok = crawler._download_and_parse(item)
-    assert ok is True
-    assert item["tags"] == []  # keywords 由 fetch_all 的 analyze_keywords(items) 统一处理
+def test_pipeline_empty_tags_stays_empty(monkeypatch):
+    """parser 返回空 tags 时保持空列表，keywords 由上层 analyze 统一处理"""
+    tags = _run_pipeline_tags(monkeypatch, {
+        "markdown": (
+            "美国前总统特朗普在G7峰会期间与日本首相高市早苗会谈，"
+            "双方讨论了贸易和安全议题。特朗普表示将继续推动双边合作。"
+            "会谈持续约两小时，会后双方发表了联合声明。"
+        ),
+        "title": "测试标题",
+        "author": "",
+        "published_at": "",
+        "summary": "",
+        "category": "",
+        "tags": [],  # 无 tags → 不在下载解析阶段 fallback
+    })
+    assert tags == []
 
 
-def test_download_and_parse_short_content_preserves_tags(monkeypatch):
+def test_pipeline_short_content_preserves_tags(monkeypatch):
     """正文短时 tags 保持 parser 返回的原值"""
-    import storage.s3
-    monkeypatch.setattr(storage.s3.S3Client, "_ensure_bucket", lambda self: None)
-    from news.crawler import Crawler
-    import news.crawler as crawler_mod
-
-    class FakeParserRegistry:
-        def parse(self, source_id, html, url=""):
-            return {
-                "markdown": "短。",
-                "title": "测试",
-                "author": "",
-                "published_at": "",
-                "summary": "",
-                "category": "",
-                "tags": [],
-            }
-
-    monkeypatch.setattr(crawler_mod, "parser", FakeParserRegistry())
-    crawler = Crawler(_test_config())
-
-    class FakeResp:
-        text = "<html></html>"
-        def raise_for_status(self):
-            pass
-
-    monkeypatch.setattr(crawler.session(), "get", lambda url, timeout, headers=None: FakeResp())
-
-    item = {"url": "https://example.com/news/3", "source_id": "test"}
-    ok = crawler._download_and_parse(item)
-    assert ok is True
-    assert item["tags"] == []
+    tags = _run_pipeline_tags(monkeypatch, {
+        "markdown": "短。",
+        "title": "测试",
+        "author": "",
+        "published_at": "",
+        "summary": "",
+        "category": "",
+        "tags": [],
+    })
+    assert tags == []
 
 
 # ── _clean_tags 标签清理测试 ──────────────────────────────────────────

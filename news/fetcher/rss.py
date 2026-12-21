@@ -10,20 +10,20 @@ Provides:
 
 import html
 import json
-import random
 import re
-import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlparse
 
 import feedparser
 import requests
 
 from news.fetcher.fetcher import Fetcher
+from news.models import NewsItem
 from news.parser.parser import HtmlParser
-from utils import DEFAULT_TIMEZONE, http_get_with_retry
+from utils import DEFAULT_TIMEZONE, clean_url, http_get_with_retry
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -365,46 +365,41 @@ class RSSParser:
 
 
 class RssFetcher(Fetcher):
-    """Fetch and parse multiple RSS/Atom/JSON Feed sources.
-
-    Receives the full application config and extracts the
-    ``crawler.rss`` section internally.
+    """Fetch and parse one RSS/Atom/JSON feed.
 
     Usage::
 
-        fetcher = RssFetcher(config, timezone="Asia/Shanghai")
-        results = fetcher.fetch()
+        fetcher = RssFetcher(config, feed_cfg, timezone="Asia/Shanghai")
+        items = fetcher.fetch_items()
     """
 
-    def __init__(self, config: dict, timezone: str = DEFAULT_TIMEZONE):
+    def __init__(
+        self, config: dict, feed_cfg: dict,
+        timezone: str = DEFAULT_TIMEZONE,
+    ):
         cfg = config.get("crawler", {}).get("rss", {})
-        self._enabled = cfg.get("enabled", False)
+        self._feed_cfg = feed_cfg
+        self._feed = RSSFeedConfig(
+            id=feed_cfg.get("id", ""),
+            name=feed_cfg.get("name", ""),
+            url=feed_cfg.get("url", ""),
+            max_items=feed_cfg.get("max_items", 0),
+            enabled=feed_cfg.get("enabled", True),
+            max_age_days=feed_cfg.get("max_age_days"),
+        )
+        self._feed.enabled = self._feed_cfg.get("enabled", True)
+        self.source_id = self._feed.id
+        self.source_name = self._feed.name
+        self.source_type = "rss"
+        self.enabled = bool(
+            cfg.get("enabled", False) and self._feed.enabled
+            and self.source_id and self._feed.url
+        )
         self._interval = cfg.get("interval", 1000)
         self._timeout = cfg.get("timeout", 30)
         self._timezone = timezone
-
-        # Build feed config list
-        self._feeds = []
-        for feed_cfg in cfg.get("sources", []):
-            feed = RSSFeedConfig(
-                id=feed_cfg.get("id", ""),
-                name=feed_cfg.get("name", ""),
-                url=feed_cfg.get("url", ""),
-                max_items=feed_cfg.get("max_items", 0),
-                enabled=feed_cfg.get("enabled", True),
-                max_age_days=feed_cfg.get("max_age_days"),
-            )
-            if feed.id and feed.url:
-                self._feeds.append(feed)
-
-        self._active_feeds = [f for f in self._feeds if f.enabled]
         self._parser = RSSParser()
         self._session = self._create_session()
-
-    @property
-    def enabled(self) -> bool:
-        """Whether this fetcher has enabled feeds."""
-        return self._enabled and len(self._active_feeds) > 0
 
     @staticmethod
     def _fix_response_encoding(response, *args, **kwargs):
@@ -591,41 +586,40 @@ class RssFetcher(Fetcher):
             print(f"[RSS] {feed.name}: {error}")
             return [], error
 
-    # ── All feeds (the Fetcher interface) ──────────────────────────
+    # ── Fetcher interface ──────────────────────────────────────────
 
-    def fetch(self) -> List[Dict[str, Any]]:
-        """Fetch all enabled feeds with rate limiting and jitter.
-
-        Failed feeds are logged internally and excluded from results.
-
-        Returns:
-            Flat list of standardised item dicts.
-        """
+    def fetch_items(self, limiter=None) -> List[NewsItem]:
+        """Fetch this feed, returning cleaned/validated :class:`NewsItem`."""
         if not self.enabled:
             return []
 
-        all_items: List[Dict[str, Any]] = []
-        failed_ids: List[str] = []
+        host = urlparse(self._feed.url).hostname or ""
+        if limiter is not None:
+            limiter.wait(host, self._interval, jitter_ratio=0.2)
 
-        print(f"[RSS] Fetching {len(self._active_feeds)} feeds...")
+        entries, error = self.fetch_feed(self._feed)
+        if error:
+            return []
 
-        for i, feed in enumerate(self._active_feeds):
-            # Rate limiting with jitter (skip before the first request)
-            if i > 0:
-                interval_s = self._interval / 1000
-                jitter = random.uniform(-0.2, 0.2) * interval_s
-                time.sleep(interval_s + jitter)
-
-            entries, error = self.fetch_feed(feed)
-
-            if error:
-                failed_ids.append(feed.id)
-            else:
-                all_items.extend(entries)
-
-        print(
-            f"[RSS] Done: {len(all_items)} items, "
-            f"{len(failed_ids)} feeds failed"
-        )
-
-        return all_items
+        items: List[NewsItem] = []
+        for e in entries:
+            url = clean_url(e.get("url", "") or "")
+            guid = e.get("guid", "") or url
+            items.append(NewsItem(
+                title=e.get("title", "") or "",
+                source_id=self.source_id,
+                source_name=e.get("source_name", self.source_name) or self.source_name,
+                source_type="rss",
+                url=url,
+                mobile_url=e.get("mobile_url", "") or "",
+                rank=0,
+                guid=guid,
+                published_at=e.get("published_at", "") or "",
+                summary=e.get("summary", "") or "",
+                author=e.get("author", "") or "",
+                content=e.get("content", "") or "",
+                category=e.get("category", "") or "",
+                tags=e.get("tags", []) or [],
+                ranks=[],
+            ))
+        return self._filter_valid(items)

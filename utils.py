@@ -75,7 +75,7 @@ COMMON_TRACKING_PARAMS = {
 }
 
 
-def normalize_url(url: str, platform_id: str = "") -> str:
+def clean_url(url: str, platform_id: str = "") -> str:
     """Normalize URL by removing tracking parameters.
 
     Args:

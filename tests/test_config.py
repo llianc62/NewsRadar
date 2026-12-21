@@ -213,3 +213,35 @@ def test_batch_distill_reasoning_effort_configurable(tmp_path):
     path = _write_config(
         tmp_path, "batch_distill:\n  reasoning_effort: \"\"\n", "re.yaml")
     assert load_config(str(path))["batch_distill"]["reasoning_effort"] == ""
+
+
+# ── downloader refactor: 新配置键与连接池预算 ─────────────────────────
+
+from config import _load_crawler_config, _load_postgresql_config
+from utils import clean_url
+
+
+def test_new_crawler_keys_via_whitelist():
+    cfg = _load_crawler_config({"crawler": {
+        "source_workers": 3, "image_max_workers": 5,
+        "download_images": False, "image_update_circle": 20,
+    }})
+    assert cfg["source_workers"] == 3 and cfg["image_max_workers"] == 5
+    assert cfg["download_images"] is False and cfg["image_update_circle"] == 20
+    d = _load_crawler_config({})
+    assert d["source_workers"] == 8 and d["image_max_workers"] == 16
+    assert d["download_images"] is True and d["image_update_circle"] == 60
+    assert _load_postgresql_config({})["max_connections"] == 48
+
+
+def test_clean_url_keeps_old_semantics():
+    assert clean_url("https://x/a?id=2&utm_source=s#frag") == "https://x/a?id=2"
+    assert clean_url("https://x/a#frag") == "https://x/a#frag"
+    assert clean_url("https://x/a?utm_source=s") == "https://x/a"
+
+
+def test_pool_budget_invariant_in_config_yaml():
+    from config import load_config
+    cfg = load_config("config/config.yaml")
+    c = cfg["crawler"]
+    assert c["max_workers"] + c["image_max_workers"] + 12 <= cfg["postgresql"]["max_connections"]

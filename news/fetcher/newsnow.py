@@ -3,19 +3,21 @@
 
 Provides:
 - ``NewsFetcher`` — low-level HTTP client for the NewsNow API
-- ``NewsnowFetcher`` — high-level :class:`Fetcher` subclass
+- ``NewsnowFetcher`` — per-platform :class:`Fetcher` subclass
 """
 
 import json
 import random
 import time
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Dict, List, Optional, Tuple, Union
+from urllib.parse import urlparse
 
 import requests
 
 from news.fetcher.fetcher import Fetcher
-from utils import MAX_IMMEDIATE_RETRIES
+from news.models import NewsItem
+from utils import MAX_IMMEDIATE_RETRIES, clean_url
 
 # Default request headers (Chrome UA, Accept JSON, zh-CN)
 _DEFAULT_HEADERS = {
@@ -39,8 +41,8 @@ _DEFAULT_HEADERS = {
 class NewsFetcher:
     """Low-level HTTP client for the NewsNow hot-list API.
 
-    Handles retry with exponential backoff, jittered rate limiting,
-    and response parsing.  Used internally by :class:`NewsnowFetcher`.
+    Handles retry with exponential backoff for a single platform request.
+    Used internally by :class:`NewsnowFetcher`.
     """
 
     def __init__(self, url: str, timeout: int = 20):
@@ -105,161 +107,90 @@ class NewsFetcher:
 
         return None, id_value, alias
 
-    def crawl_websites(
-        self,
-        ids_list: List[Union[str, Tuple[str, str]]],
-        interval: int = 2000,
-    ) -> Dict:
-        """Batch-crawl multiple platforms with rate limiting and jitter.
-
-        Args:
-            ids_list: List of platform IDs (str) or (id, alias) tuples.
-            interval: Minimum interval between requests in milliseconds.
-
-        Returns:
-            {source_id: {title: {"ranks": [1,2], "url": "...", "mobileUrl": "..."}}}
-            Failed sources are logged and excluded from results.
-        """
-        results: Dict[str, Dict] = {}
-        failed_ids: List[str] = []
-
-        for i, id_info in enumerate(ids_list):
-            id_value = id_info[0] if isinstance(id_info, tuple) else id_info
-
-            response, _, _ = self.fetch_data(id_info)
-
-            if response:
-                try:
-                    data = json.loads(response)
-                    results[id_value] = {}
-
-                    updated_ts = data.get("updatedTime")
-                    if updated_ts:
-                        published_date = datetime.fromtimestamp(
-                            updated_ts / 1000
-                        ).strftime("%Y-%m-%d")
-                    else:
-                        published_date = datetime.now().strftime("%Y-%m-%d")
-
-                    raw_items = data.get("items", [])
-                    total = len(raw_items)
-
-                    for index, item in enumerate(raw_items, 1):
-                        title = item.get("title")
-                        # Skip invalid titles (None, float, empty)
-                        if (
-                            title is None
-                            or isinstance(title, float)
-                            or not str(title).strip()
-                        ):
-                            continue
-                        title = str(title).strip()
-                        url = item.get("url", "")
-                        mobile_url = item.get("mobileUrl", "")
-
-                        rank_entry = [index, total]
-
-                        if title in results[id_value]:
-                            results[id_value][title]["ranks"].append(rank_entry)
-                        else:
-                            results[id_value][title] = {
-                                "ranks": [rank_entry],
-                                "url": url,
-                                "mobileUrl": mobile_url,
-                                "published_at": published_date,
-                            }
-                except json.JSONDecodeError:
-                    print(f"Failed to parse response for {id_value}")
-                    failed_ids.append(id_value)
-                except Exception as e:
-                    print(f"Error processing data for {id_value}: {e}")
-                    failed_ids.append(id_value)
-            else:
-                failed_ids.append(id_value)
-
-            # Rate limiting with jitter (skip after the last request)
-            if i < len(ids_list) - 1:
-                jitter = random.uniform(-0.15, 0.15) * interval
-                actual_interval = max(50, interval + jitter)
-                time.sleep(actual_interval / 1000)
-
-        print(f"Success: {list(results.keys())}, Failed: {failed_ids}")
-        return results
-
 
 # ═══════════════════════════════════════════════════════════════════
-# NewsnowFetcher — Fetcher subclass
+# NewsnowFetcher — per-source Fetcher subclass
 # ═══════════════════════════════════════════════════════════════════
 
 
 class NewsnowFetcher(Fetcher):
-    """Fetch hot-list news from the NewsNow API.
+    """Fetch one hot-list platform from the NewsNow API."""
 
-    Receives the full application config and extracts the
-    ``crawler.newsnow`` section internally.
-
-    Usage::
-
-        fetcher = NewsnowFetcher(config)
-        results = fetcher.fetch()
-    """
-
-    def __init__(self, config: dict):
+    def __init__(self, config: dict, source: dict):
         cfg = config.get("crawler", {}).get("newsnow", {})
-        self._enabled = cfg.get("enabled", True)
-        self._url = cfg.get("url", "https://newsnow.busiyi.world/api/s")
-        self._timeout = cfg.get("timeout", 30)
+        self.source_id = source.get("id", "") or ""
+        self.source_name = source.get("name", self.source_id) or self.source_id
+        self.source_type = "hotlist"
+        self.enabled = bool(
+            cfg.get("enabled", True) and source.get("enabled", True)
+            and self.source_id
+        )
         self._interval = cfg.get("interval", 1000)
-        self._sources = cfg.get("sources", [])
-
+        self._timeout = cfg.get("timeout", 30)
+        self._url = cfg.get("url", "https://newsnow.busiyi.world/api/s")
         self._client = NewsFetcher(url=self._url, timeout=self._timeout)
 
-    @property
-    def enabled(self) -> bool:
-        """Whether this fetcher has sources configured."""
-        return self._enabled and len(self._sources) > 0
-
-    def fetch(self) -> List[Dict[str, Any]]:
-        """Fetch hot-list data from all configured sources.
-
-        Returns:
-            Flat list of standardised item dicts.
-        """
+    def fetch_items(self, limiter=None) -> List[NewsItem]:
         if not self.enabled:
             return []
 
-        # Build source-id -> display-name lookup
-        id_to_name: Dict[str, str] = {
-            s["id"]: s.get("name", s["id"]) for s in self._sources
-        }
+        host = urlparse(self._url).hostname or ""
+        if limiter is not None:
+            limiter.wait(host, self._interval, jitter_ratio=0.15)
 
-        ids_list = [(s["id"], s["name"]) for s in self._sources]
-        results = self._client.crawl_websites(ids_list, self._interval)
+        response, _, _ = self._client.fetch_data(
+            (self.source_id, self.source_name))
+        if not response:
+            return []
 
-        items: List[Dict[str, Any]] = []
-        for source_id, titles_data in results.items():
-            source_name = id_to_name.get(source_id, source_id)
-            for title, info in titles_data.items():
-                ranks = info.get("ranks", [])
-                items.append({
-                    "title": title,
-                    "source_id": source_id,
-                    "source_name": source_name,
-                    "source_type": "hotlist",
-                    "url": info.get("url", ""),
-                    "mobile_url": info.get("mobileUrl", ""),
-                    "rank": ranks[0][0] if ranks else 99,
-                    "guid": "",
-                    "published_at": info.get("published_at", ""),
-                    "summary": "",
-                    "author": "",
-                    "content": "",
-                    "category": "",
-                    "tags": [],
-                    "ranks": ranks,
-                    "heat_score": round(
-                        max(0, min(100, (1 - ranks[0][0] / ranks[0][1]) * 100))
-                    ) if ranks else 0,
-                })
+        try:
+            data = json.loads(response)
+            updated_ts = data.get("updatedTime")
+            if updated_ts:
+                published_date = datetime.fromtimestamp(
+                    updated_ts / 1000
+                ).strftime("%Y-%m-%d")
+            else:
+                published_date = datetime.now().strftime("%Y-%m-%d")
 
-        return items
+            raw_items = data.get("items", [])
+            total = len(raw_items)
+            merged: Dict[str, NewsItem] = {}
+            order: List[str] = []
+
+            for index, item in enumerate(raw_items, 1):
+                title = item.get("title")
+                if title is None or isinstance(title, float) or not str(title).strip():
+                    continue
+                title = str(title).strip()
+                url = clean_url(item.get("url", "") or "")
+                mobile_url = item.get("mobileUrl", "") or ""
+                rank_entry = [index, total]
+
+                if title in merged:
+                    merged[title].ranks.append(rank_entry)
+                    continue
+
+                if total > 0:
+                    heat = round(max(0, min(100, (1 - index / total) * 100)))
+                else:
+                    heat = 0
+                merged[title] = NewsItem(
+                    title=title,
+                    source_id=self.source_id,
+                    source_name=self.source_name,
+                    source_type="hotlist",
+                    url=url,
+                    mobile_url=mobile_url,
+                    rank=index,
+                    guid="",
+                    published_at=published_date,
+                    ranks=[rank_entry],
+                    heat_score=heat,
+                )
+                order.append(title)
+
+            return self._filter_valid([merged[t] for t in order])
+        except Exception as e:
+            print(f"[NewsnowFetcher] Parse error for {self.source_id}: {e}")
+            return []

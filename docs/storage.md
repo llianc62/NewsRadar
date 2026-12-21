@@ -23,7 +23,8 @@ storage/
 - **批量 UPSERT**：`execute_values` + `ON CONFLICT ... DO UPDATE`
 - **去重**：hotlist 按 `source_id + url`，RSS 按 `source_id + guid`
 - **全文搜索**：GIN 索引 + `pg_bigm`/`pg_trgm` 扩展，支持 CJK 的 `to_tsvector('simple', ...)` 和 `ILIKE` 模糊搜索
-- **两种 UPSERT 模板**：`_UPDATE_SET` 保留已有 content，`_UPDATE_SET_OVERWRITE` 替换（manual/articles 需要完整刷新）
+- **两种 UPSERT 模板**：`_UPDATE_SET` 保留已有 content，`_UPDATE_SET_OVERWRITE` 替换（manual/articles 需要完整刷新）；热榜冲突仅在已有行正文为空且新正文非空时回填 content（`_HOTLIST_INSERT_SQL`）
+- **图片更新回写**：`apply_image_updates(article_id, mapping, image_storage)` 单事务 `SELECT ... FOR UPDATE` 锁定最新 content，单趟锚定替换本地图片路径（Markdown 图片目标 / HTML `src`；legacy 裸 `images/...` 依 `candidate_dates` + `FileStorage.exists` 归一，未命中保留且不更新 `updated_at`；新映射按 old_url 长度降序），同事务按 `sha256(content[:4000])` 刷新 `news_distilled.content_hash`。辅助方法：`find_articles_by_image_urls`（单条批量查询）、`list_failure_urls`、`mark_failure_retried(task_id, error)` 把 error 合并进 `failed_tasks.context`
 - **Schema 迁移**：`_run_migrations()` 幂等迁移（4 个 migration），在每次 `init_schema()` 时执行
 
 ### 迁移历史
@@ -58,8 +59,8 @@ GitHub Actions 中的轻量级存储：
 
 1. 从 S3 下载每日 SQLite DB 文件
 2. 筛选 `crawled_at` 晚于 PG 最新云同步时间的行
-3. 补下载正文 + 图片（`enrich_content`）
-4. UPSERT 到 PG（`crawled_from="cloud"`）
+3. 补下载正文（`enrich_content`，不含图片/不 analyze/不 persist）
+4. UPSERT 到 PG（`crawled_from="cloud"`）；图片由独立 ImageUpdate pipeline（`update_images`）后续按 `updated_at` 窗口本地化
 
 云端快照的 heat_score 为百分位值（`total=0`，被 `_process_hotlist_heat` 跳过，原值保留）。后续 daemon 自己抓取时增量算法接管。
 
@@ -70,7 +71,9 @@ GitHub Actions 中的轻量级存储：
 - **LocalStorage**：本地文件系统
 - **S3Storage**：MinIO/S3 兼容对象存储
 
-接口：`save(path, data)` / `get(path) → bytes | None`。由 `ImageProcessor` 使用。
+接口：`save(data, path, content_type="")` / `get(path)` / `exists(path) -> bool`（Local 判断文件存在，S3 `head_object` 404 返回 False）。
+
+图片本地化由 `Crawler.update_images()` 独立 pipeline 完成：图片保存到带日期路径 `news/{D}/images/xxx`（保存重试 3 次），批次末通过 `apply_image_updates` 单事务回写正文（web `_resolve_image_paths` 单趟锚定解析旧裸 `images/...` 与带日期路径；远程 URL / `/media/...` 不动）。旧 `ImageProcessor` 类已删除。
 
 S3 配置有两套（均在 `config.yaml` 的 `storage` 段）：
 

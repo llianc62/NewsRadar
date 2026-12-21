@@ -27,6 +27,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+from news.crawler import OutputStyle
 from web.config import render_template
 from news.constants import (
     SENTIMENT_NEGATIVE_THRESHOLD,
@@ -36,7 +37,7 @@ from news.constants import (
     TIER_LABELS,
 )
 from storage.files import FileStorage, LocalStorage, S3Storage
-from utils import format_date_today, normalize_url
+from utils import format_date_today, clean_url
 
 router = APIRouter()
 
@@ -48,11 +49,18 @@ _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 # ═══════════════════════════════════════════════════════════════════
 
 
-def _resolve_image_paths(content: str, updated_at) -> str:
-    """Replace ``images/`` with ``/media/news/YYYY-MM-DD/images/``.
+_MD_IMG_TARGET_RE = re.compile(r'(!\[[^\]]*\]\()([^\s)]+)([^)]*\))')
+_HTML_IMG_SRC_RE = re.compile(
+    r'(<img\b[^>]*?\bsrc=)(["\'])([^"\']+)(\2)', re.IGNORECASE)
+_DATED_IMG_PATH_RE = re.compile(r'^news/\d{4}-\d{2}-\d{2}/images/')
 
-    The date is extracted from *updated_at*, matching crawler.py's
-    image save path (current day); falls back to today when empty.
+
+def _resolve_image_paths(content: str, updated_at) -> str:
+    """Resolve local image paths to ``/media/...`` URLs (anchored, single pass).
+
+    - ``news/YYYY-MM-DD/images/...`` → ``/media/news/YYYY-MM-DD/images/...``
+    - legacy bare ``images/...`` → ``/media/news/{updated_at date}/images/...``
+    - remote URLs, ``//...``, ``/media/...`` are left untouched; idempotent.
     """
     if not content or "images/" not in content:
         return content
@@ -63,8 +71,22 @@ def _resolve_image_paths(content: str, updated_at) -> str:
             date_str = str(updated_at)[:10]
     else:
         date_str = date_type.today().isoformat()
-    media_prefix = f"/media/news/{date_str}/images/"
-    return content.replace("images/", media_prefix)
+
+    def _rewrite(target: str) -> str:
+        if _DATED_IMG_PATH_RE.match(target):
+            return "/media/" + target
+        if target.startswith("images/"):
+            return f"/media/news/{date_str}/{target}"
+        return target
+
+    def _md_sub(m):
+        return m.group(1) + _rewrite(m.group(2)) + m.group(3)
+
+    def _html_sub(m):
+        return m.group(1) + m.group(2) + _rewrite(m.group(3)) + m.group(4)
+
+    content = _MD_IMG_TARGET_RE.sub(_md_sub, content)
+    return _HTML_IMG_SRC_RE.sub(_html_sub, content)
 
 
 def _remove_filter(request: Request, key: str, value: Optional[str] = None) -> str:
@@ -137,7 +159,7 @@ def _run_fetch_url(url: str, crawler, notif: dict, db, ns) -> None:
     try:
         notif["status"] = "running"
         ns.push_sse_event({"type": "update", "notification": dict(notif)})
-        crawler.fetch(url, 1, True, True)  # OutputStyle.POSTGRESQL = 1
+        crawler.fetch(url, OutputStyle.POSTGRESQL, True)
         notif["status"] = "completed"
         article = db.get_article_by_url(url)
         if article:
@@ -159,7 +181,7 @@ def _run_refetch(article_id: int, crawler, notif: dict, db, ns) -> None:
             raise ValueError("文章不存在")
 
         article["content"] = ""
-        crawler.enrich_content(article, with_image=True)
+        crawler.enrich_content(article)
         if not article.get("content"):
             # 抓取失败/被关闭信号打断:不写回空正文,保留库中原正文
             raise RuntimeError("正文抓取失败,已保留原正文")
@@ -542,7 +564,7 @@ async def fetch_news_by_url(request: Request):
             status_code=400,
         )
     # 与抓取管线同一归一口径:查重与落库都用去跟踪参数后的 URL
-    url = normalize_url(url)
+    url = clean_url(url)
 
     db = request.app.state.db
     crawler = request.app.state.crawler
