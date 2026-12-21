@@ -116,74 +116,103 @@ NewsRadar is a **news aggregation system** with two operational modes sharing th
 ### News fetch pipeline
 
 ```
-Config sources ──► NewsnowFetcher (hot-list API) ──► NewsData ──► Storage backend
-              ──► RssFetcher (RSS/Atom/JSON Feed) ──┘
-                                                    └── Optional: trafilatura body + images
+Config sources ──► Fetcher 实例（每源一个）──► SourceRunner 并行抓源 + 配置顺序合并
+                                                         │
+                       去重（URL priority / (source_id,guid)）+ 跳过已有正文
+                                                         │
+                    主链路 Downloader（HTML WorkerPool / WAF 域名 lane）
+                                                         │
+                 Parser.parse → analyze → 立即 persist → PG 派生层（不等图片）
+                                                         │
+                     独立 lazy ImageUpdate pipeline（update_images）
+                                                         │
+                                         apply_image_updates（单事务回写路径 + hash）
 ```
 
-### Fetcher hierarchy
+### Fetcher / SourceRunner（`news/fetcher/`）
 
-```
-Fetcher (ABC, news/fetcher/fetcher.py)
-├── NewsnowFetcher — NewsNow 热点列表 API，逐 source 并发拉取
-└── RssFetcher     — RSS/Atom/JSON Feed，支持 If-Modified-Since
-```
-
-All fetchers return `list[dict]` — flat list of standardised item dicts. Failures are logged internally; fetchers never raise.
+- `Fetcher` ABC（`fetcher.py`）：`source_id/source_name/source_type/enabled`，`fetch_items(limiter=None) -> List[NewsItem]`；有效条件 `url` 非空或（`guid` 非空且 `content` 非空），产出前 `clean_url`；无效条目过滤日志。
+- `NewsnowFetcher(config, source)`：一个平台一个实例；保留 `NewsFetcher.fetch_data` 重试、同平台 title 合并/ranks/published_date 推导；限速经 `HostRateLimiter`（interval ±15%）。
+- `RssFetcher(config, feed_cfg, timezone=...)`：一个 feed 一个实例；保留 `max_items` / `max_age_days` 与无 URL inline `<content:encoded>` fallback（解析 markdown 放 `NewsItem.content`，保留 `guid`）；限速 ±20%。
+- `SourceRunner`（`runner.py`）：线程池 `source_workers` 并行 `fetch_items(limiter)`，全部返回后按配置顺序合并（不按完成顺序）；单源异常只日志返回空；`HostRateLimiter` per-host 锁 + 单调钟；线程池调用内创建并 join（CI 不残留线程）。
 
 ### OutputStyle 枚举
 
-`OutputStyle`（`news/crawler.py:38`）决定 `Crawler.persist()` 的路由：
+`OutputStyle`（`news/crawler.py`）决定 `Crawler.persist()` 路由：
 
 | 值 | 存储目标 | 场景 |
 |----|----------|------|
-| `POSTGRESQL` | PostgreSQL（UPSERT） | daemon 本地运行 |
+| `POSTGRESQL` | PostgreSQL（UPSERT；热榜冲突仅在已有正文为空时回填） | daemon 本地运行 |
 | `SQLITE` | SQLite（按日分库 `output/news_YYYY-MM-DD.db`） | Cloud CI |
 | `MARKDOWN` | 本地 `.md` 文件 | `grab-one` 调试 |
+| `HTML` | 本地 `.html` 文件 | `grab-one` 调试 |
 
 ### Crawler: fetch_all() 完整流程
 
-`Crawler.fetch_all()` 执行以下步骤（在 daemon 和 CLI 中共享）：
+`Crawler.fetch_all(output_style, with_content=False)`：
 
-1. **Fetch** — NewsnowFetcher + RssFetcher 并发拉取
-2. **Dedup** — `_dedup_items_by_url()` 按 URL 去重，同 URL 保留 priority 最高的来源
-3. **Skip existing** — `_filter_existing_content_urls()` 查询 PG，跳过已有正文的 URL
-4. **Enrich** — `enrich_content()` 双阶段管线：
-   - Phase 1: `_run_batch_parse()` — ThreadPoolExecutor 并发下载 HTML → parse Markdown
-   - Phase 2: `_run_batch_image_download()` — 收集图片 URL → 并发下载 → replace in-place
-5. **Analyze** — sentiment（仅正文非空项）+ heat score（全部项）
-6. **Persist** — `persist()` 按 OutputStyle 路由到对应后端
-7. **Retry** （仅 daemon） — `retry_failed_tasks()` 重试之前失败的 content_fetch 和 image_download
+1. **Source** — `SourceRunner` 并行抓源，按配置顺序合并。
+2. **Dedup / Skip** — `_dedup_items_by_url()`（URL priority 最高者胜；同 priority 保留先出现；无 URL 按 `(source_id, guid)` 去重）→ `_filter_existing_content_urls()`（PG 批量查已有正文；无 PG 一次探测失败整批跳过）。
+3. **主链路（with_content=True）** — 每个有 URL 条目创建文章状态并提交 HTML 到主链路 `Downloader`（`PRIORITY_HIGH`）；无 URL 但有 inline content 的条目直接进入 analyze/persist。continuation 在完成下载的 worker 线程锁外执行 `Parser.parse` →（analyze=True 时）`_analyze_items([item])` → **立即 `persist(item)`**（逐篇，不等其他下载/图片）；settled 校验：`save_news_data processed>0` 或回读 `article_has_content(url)` 为真；POSTGRESQL 下紧接着 `_persist_distilled`/`_persist_embeddings`。
+   - HTML 失败：非 stop 记 `failed_tasks(content_fetch, 真实错误)`，仍持久化元数据空正文行（只算 heat）。
+   - 解析 None：记 `failed_tasks(content_fetch, "No content extracted")`，仍持久化元数据空正文行。
+   - persist 失败/未写入：状态 failed，不标 persisted。
+   - stop/cancelled：不再提交剩余条目，迟到回调丢弃，不 persist、不记失败、不 submit；已 persist 文章保留。
+   - 返回 `{"total", "hotlist", "rss", "persisted", "failed"}`。
+4. **CI `with_content=False`** — 不创建 Downloader/线程/浏览器、不 import crawl4ai；保留 `_analyze_items`（heat）+ 单次批 `persist`，返回 `persisted=len(items), failed=0`。
+5. **`enrich_content(*items)`** — 只补正文（有 URL 无 content 的条目走 Downloader + Parser；dict 入口边界转 `NewsItem` 并写回 `title/content/author/published_at/summary/category/tags`）；不 analyze、不 persist、不下载图片。
+6. **`Crawler.fetch(url, output_style, with_content=True)`** — 单 URL 下载/解析/analyze/立即持久化；入口 `clean_url`；失败抛异常。
+
+### Downloader（`news/downloader.py`）
+
+唯一网络下载入口，主链路与图片 pipeline 各持有一个实例（池隔离）：
+
+- `DownloadRequest(url, kind, referer="", priority=0)` / `DownloadResponse(ok, error, html, content, content_type)`；`submit(req) -> Future` 非阻塞（优先级队列，高优先级先）；非法 URL 立即失败 `"invalid url: <url>"`；stop 后立即 `"stopped"`。
+- HTTP 通道：`requests.Session` + 连接池 ≥ workers + encoding hook；3 次尝试（2s/4s 退避，stop 可打断）。图片只走 HTTP（`kind="image"` 永远 `"http"`）。
+- WAF 浏览器通道：`resolve_channel(url, kind="html") -> "waf_browser" | "http"` 单点路由（裸域名 `{xueqiu.com, huxiu.com, juejin.cn, 36kr.com}`，去 `www.` 匹配，集合可注入）。每个 WAF 域名独立 lane（独立队列/worker/事件循环/`AsyncWebCrawler`，并发 1，独立 `waf_request_interval` 3s+抖动、`max_retry` 重试）；lane 状态 `starting|ready|failed` + `start_error`；启动失败返回 `"browser lane start failed: <err>"`（不误报 stopped），只有全局 stop 返回 `"stopped"`；挑战检测 `_WAF_CHALLENGE_SIGNS`（前 5000 字符）→ 回收重建浏览器（全新 profile，末次不回收）；close 超时兜底 `_force_stop_crawl4ai_driver`；图片永不走浏览器。
+- 生命周期：`Crawler.__init__` 不建 Downloader/线程/浏览器，模块顶层不 import crawl4ai；`stop()` 终态释放（不 join、不重建）、`close()` 释放并等待；均幂等、线程安全、不抛异常。
+
+### 图片更新 pipeline（lazy、独立、可关闭）
+
+`Crawler.update_images(article_urls=None, force=False, image_storage=None)`（daemon `ImageUpdate` job，每 `crawler.image_update_circle` 分钟新建 Crawler + `finally stop()`）：
+
+- `crawler.download_images=false` → no-op（不扫 DB/请求/记失败）；正文保留远程图片 URL。
+- 扫描 `updated_at >= now - failure_retention_days` 的文章（宽 SQL 预筛 `content ILIKE '%http%' OR '%<img%' OR '%![%'` + `_extract_image_urls`）；到期 pending 任务来自 `get_pending_failures(task_type="image_download")`，`blocked_urls = list_failure_urls("image_download") − jobs_by_url`（jobs 优先；`force=True` 跳过 blocked/pending 限制）；`article_urls` 指定时只扫描这些文章。
+- single-flight key `(id(storage), target_dir, url)`；到期任务用 context `target_dir`，新 URL 用 `news/{D}/images`；保存路径 `news/{D}/images/xxx`，保存重试 3 次。
+- 失败每 key 一次：到期任务 `mark_failure_retried(task_id, error=真实错误)`，新 URL `record_failure("image_download", {url,target_dir,article_url})`。
+- 批次末按文章调用 `apply_image_updates(article_id, mapping, storage)`（单事务 `FOR UPDATE`、单趟锚定路径、legacy 裸路径存在性归一、old_url 长度降序、同事务刷新 `news_distilled.content_hash`）；到期任务引用文章用一次 `find_articles_by_image_urls` 批量查询；apply 成功后才 `mark_failure_completed`。
+- stop 中断批次**完全不 apply**、不标 completed/retried、不记新失败；到期任务保持 pending 下轮重试。
+- web `_resolve_image_paths` 单趟锚定：`news/YYYY-MM-DD/images/...` → `/media/news/...`；旧裸 `images/...` → `/media/news/{updated_at 日期}/images/...`；远程/`/media/...` 不动，幂等。
 
 ### Cloud sync 流程
 
 `Crawler.sync_from_cloud()` 将 CI 抓取的 SQLite 快照增量合并到 PG：
 1. 查询 PG 中最新的 `crawled_from='cloud'` 记录的 `updated_at`
 2. 列出 S3 `db/` 前缀下所有 `.db` 文件，过滤日期 >= 阈值
-3. 逐日下载，按 `created_at` 过滤增量行，enrich → UPSERT（非 DO NOTHING，会刷新元数据）
+3. 逐日下载，按 `created_at` 过滤增量行，`enrich_content`（只补正文/不图片）→ UPSERT（非 DO NOTHING，会刷新元数据）；图片由 ImageUpdate pipeline 后续按 `updated_at` 窗口本地化
 
 ### 失败重试系统
 
-- `failed_tasks` 表记录失败的 content_fetch 和 image_download，带 `max_retry` 和 `retry_times`，context 含 `error` 失败原因
-- `retry_failed_tasks()` 每轮开始先清理超过 `failure_retention_days`（默认 7 天）的过期任务（全状态），再重试 pending 任务，成功标记 completed，失败递增 retry_times（打满转 `failed` 永久排除）
-- **无正文补录（backfill）**：`_backfill_missing_content_failures()` 在重试 pending 之后跑，用 `get_missing_content_articles()`（反连接 `NOT EXISTS`）找出「近 7 天无正文 **且** failed_tasks 无 pending/failed content_fetch 记录」的孤儿 URL（覆盖 daemon 关停期间不记表的失败 + 解析失败 + 「completed 但正文从未落库」的历史孤儿），逐条 `record_failure` 后立即 `_retry_one_content_fetch` 补抓。只排除 pending（已排队）与 failed（重试打满，避免每轮重锤、退避失效），**completed 不作为跳过依据**——旧版「先标完成、后落库」在 persist 被中断时会留下永久空正文
-- **重试标记时机**：`_retry_one_content_fetch` 下载成功**不立即** `mark_failure_completed`，而是返回 `(item, task_id)`；`retry_failed_tasks` 在 `enrich_content` + `persist` 成功之后才批量标 completed。persist 抛异常时任务保持 pending 下轮重试，避免「任务 completed、正文丢失」的静默孤儿
-- 重试批量上限 `retry_batch_size`（默认 200），`ORDER BY created_at DESC` 新任务优先；重试循环 per-task 异常隔离，单条坏任务只跳过不炸整轮
-- `mark_failure_retried` 撞唯一键冲突（同 URL 已有另一条 pending）自动降级标 completed 让位
-- image 重试必须在 content 重试 + persist 之后执行（需要文章已在 DB 中才能 UPDATE 图片路径）
+- `failed_tasks` 表记录失败的 content_fetch / image_download / distill，带 `max_retry`、`retry_times`，context 含 `error` 失败原因；`mark_failure_retried(task_id, error)` 把 error 合并进 context（参数绑定 `(error, task_id)`）。
+- `retry_failed_tasks()` 每轮先清理超过 `failure_retention_days`（默认 7 天）的过期任务，再做 **content_fetch 重试/backfill**（主链路批次，`analyze=False`）：
+  - `_retry_content_fetch_failures` 收集到期 pending 任务（URL 先 `clean_url`；已有正文直接 completed）；`_backfill_missing_content_failures` 对无正文且无 pending/failed 记录的近期文章先 `record_failure("content_fetch", context, max_retry)` 建 pending 再并入同一批次。
+  - 逐条结算：settled（persist 成功且校验通过）→ `mark_failure_completed`；failed(error) → `mark_failure_retried(task_id, error=真实错误)`（不再 `record_failure` 吞 pending）；stopped 或 persist 抛异常 → 保持 pending。
+  - 批量上限 `retry_batch_size`（默认 200）新任务优先；单条异常跳过不炸整轮。
+  - image_download 重试归属 `Crawler.update_images()`；distill 重试/backfill 保留在 `retry_failed_tasks()` 末尾（`backend=agent` 回滚态；批量由 `DistillBatchJob` 驱动）。
+- 指数退避：`get_pending_failures()` 只取距 `last_retry`（新任务取 `created_at`）已过 `retry_backoff_base_minutes * 2^retry_times` 分钟的任务（默认 60 → 1h/2h/4h…）。
 
 ### Key modules
-- `news/crawler.py` — `Crawler` class. Public API: `fetch()`, `fetch_all()`, `enrich_content()`, `sync_from_cloud()`, `retry_failed_tasks()`. WAF 站点(huxiu/xueqiu/juejin)用 crawl4ai(undetected+magic+simulate_user)下载 HTML 绕过阿里云滑块,拿到 HTML 后走现有 parser;非 WAF 站点走 requests。阿里云 WAF 按**浏览器会话(profile/cookie)**拉黑——同一浏览器内重试必再被挑战或再超时(挂起连接不返回滑块页),故检测到挑战页**或导航超时/抓取失败(success=False)** 后 `_recycle_crawl4ai()` 关停旧浏览器换全新 profile 再重试(同 IP 新浏览器立即放行)。`_throttle_waf_request()` 每次 arun 前补足 `waf_request_interval`(默认 3s+抖动)拉平同轮 burst;`_download_with_crawl4ai()` 返回 `(html, error)` 把真实失败原因写进 failed_tasks;`_close_crawl4ai()` 超时时兜底停 playwright driver 防 run-driver 进程泄漏。失败任务重试按 `retry_backoff_base_minutes` 指数退避,不再每轮重锤
+- `news/crawler.py` — `Crawler` 编排：主内容 pipeline（即时落库）、图片更新 pipeline（`update_images`）、content_fetch 重试、cloud sync；延迟资源加锁 double-check；专用单线程 Analyzer worker；共享 embedding 串行锁
+- `news/downloader.py` — `Downloader` / `DownloadRequest` / `DownloadResponse` / WAF 域名 lane（WorkerPool + HTTP/WAF 通道）
+- `news/fetcher/` — `Fetcher` ABC + `NewsnowFetcher`（按源实例）+ `RssFetcher`（按 feed 实例）+ `runner.py`（`HostRateLimiter` / `SourceRunner`）
 - `news/models.py` — `NewsItem` / `NewsData` dataclasses. `NewsItem.ranks` = `[[rank, total], ...]` JSONB; `heat_score` = 0-100
-- `news/fetcher/` — `Fetcher` ABC + `NewsnowFetcher` + `RssFetcher`
 - `news/parser/` — HtmlParser + Registry + 24 个站点解析器（29 条 source_id 注册）。Three-tier extraction: custom hook → readability → HTML-strip fallback
 - `news/analyzer/` — `Analyzer` ABC + `JiebaAnalyzer` (heat + sentiment + keywords) + `AgentAnalyzer` (LLM 提炼：一次调用产 `_distilled`，主表回填 summary/tags/sentiment，jieba 组合兜底)
-- `news/images.py` — `ImageProcessor`: concurrent download → `FileStorage` backend
 - `news/notifier.py` — HTML report + SMTP email
 - `news/keywords.py` — parses `frequency_words.txt` format
 - `news/constants.py` — tier labels/colors, source types, sentiment thresholds
-- `utils.py` — time formatting (timezone-aware, default `Asia/Shanghai`), `normalize_url()`
-- `config.py` — YAML + env vars, **env 优先级高于 YAML**
+- `utils.py` — time formatting (timezone-aware, default `Asia/Shanghai`), `clean_url()`
+- `config.py` — YAML + env vars, **env 优先级高于 YAML**；`crawler` 白名单含 `source_workers=8`、`image_max_workers=16`、`download_images=true`、`image_update_circle=60`；`postgresql.max_connections` 默认 48
 
 ### Storage (详见 [docs/storage.md](docs/storage.md))
 
@@ -454,11 +483,11 @@ To add a new site parser:
 
 ## Refetch behavior ⚠️
 
-`_download_and_parse()` overwrites ALL metadata fields directly — no manual clearing needed. **Only `content` must be cleared first** because `_run_batch_parse()` skips items that already have content.
+`enrich_content(*items)` only enriches items with a URL and empty `content` (already-contentful / no-URL items skipped) and does not analyze or persist; web refetch clears `content` on the article dict first, calls `enrich_content(article)`, then writes back `title/content/author/published_at/summary/category/tags`. Main pipeline `fetch()`/`fetch_all()` persist each parsed article immediately; images are localized later by `Crawler.update_images()` (never awaited by the main pipeline).
 
 ## Tests
 
-48 test files in `tests/`. Site-specific parser tests use real HTML fixtures in `tests/parser_sites/`（11 个站点 fixture 文件）. Shared fixtures in `conftest.py` and `conftest_db.py`.
+75 test files in `tests/`. Site-specific parser tests use real HTML fixtures in `tests/parser_sites/`（11 个站点 fixture 文件）. Shared fixtures in `conftest.py` and `conftest_db.py`.
 
 ### Agent test files
 
