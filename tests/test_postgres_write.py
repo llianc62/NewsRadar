@@ -41,11 +41,23 @@ class TestSaveNewsData:
         assert result == {"processed": 0, "skipped": 0}
 
     def test_hotlist_insert(self, db, mock_conn):
-        """hotlist 类型走 _HOTLIST_INSERT_SQL，SQL 含 ON CONFLICT (source_id, url)。"""
+        """hotlist 走 _HOTLIST_INSERT_SQL：冲突时仅旧正文为空才回填正文。"""
+        from storage.postgres import _HOTLIST_INSERT_SQL
         nd = _make_news_data({"src1": [_make_item("hotlist")]})
-        with patch.object(db, "_execute_batch", return_value=(1, 0)):
+        with patch.object(db, "_execute_batch", return_value=(1, 0)) as mock_batch:
             result = db.save_news_data(nd)
             assert result == {"processed": 1, "skipped": 0}
+        sql = mock_batch.call_args[0][1]
+        assert sql == _HOTLIST_INSERT_SQL
+        assert "ON CONFLICT (url)" in sql
+        assert "WHERE source_type = 'hotlist' AND url != ''" in sql
+        assert "DO UPDATE SET" in sql
+        assert "content = EXCLUDED.content" in sql
+        assert "updated_at = NOW()" in sql
+        assert "(news_articles.content IS NULL OR news_articles.content = '')" in sql
+        assert "EXCLUDED.content IS NOT NULL" in sql
+        assert "EXCLUDED.content != ''" in sql
+        assert "DO NOTHING" not in sql
 
     def test_rss_insert(self, db, mock_conn):
         """rss 类型走 (source_id, guid) 去重。"""
