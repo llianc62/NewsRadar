@@ -17,6 +17,7 @@ import asyncio
 import hashlib
 import json
 import os
+import queue
 import random
 import re
 import threading
@@ -38,6 +39,13 @@ from utils import (
     format_date_today, format_datetime_now, format_time_now, sanitize_filename,
     http_get_with_retry, clean_url,
 )
+
+
+def _item_get(item: Any, key: str, default: Any = None) -> Any:
+    """Read an item field from either a dict or a NewsItem."""
+    if isinstance(item, dict):
+        return item.get(key, default)
+    return getattr(item, key, default)
 
 
 def normalize_item_urls(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -184,6 +192,17 @@ class Crawler:
         self._stopped = False
         self._stop_lock = threading.Lock()
 
+        # 并发安全：延迟资源 double-check 锁 + embedding 调用串行锁
+        self._pg_lock = threading.Lock()
+        self._sqlite_lock = threading.Lock()
+        self._analyzer_lock = threading.Lock()
+        self._embedding_lock = threading.RLock()
+
+        # 专用单线程 Analyzer worker：agent 后端的 event loop / ChatOpenAI
+        # 仅在此线程创建与调用，多个 continuation 提交任务并等待结果
+        self._analyzer_queue: queue.Queue = queue.Queue()
+        self._analyzer_worker_thread: Optional[threading.Thread] = None
+
     # ── Shutdown ─────────────────────────────────────────────────────
 
     def _stopping(self) -> bool:
@@ -232,15 +251,24 @@ class Crawler:
     # ── Lazy resources ───────────────────────────────────────────────
 
     def _get_pg_db(self):
-        if self._pg_db is None:
+        if self._pg_db is not None:
+            return self._pg_db
+        with self._pg_lock:
+            if self._pg_db is not None:
+                return self._pg_db
             from storage.postgres import PostgreSQL
-            self._pg_db = PostgreSQL(self._config["postgresql"])
-            self._pg_db.connect()
-            self._pg_db.init_schema()
-        return self._pg_db
+            pg = PostgreSQL(self._config["postgresql"])
+            pg.connect()
+            pg.init_schema()
+            self._pg_db = pg
+            return self._pg_db
 
     def _get_sqlite_db(self):
-        if self._sqlite is None:
+        if self._sqlite is not None:
+            return self._sqlite
+        with self._sqlite_lock:
+            if self._sqlite is not None:
+                return self._sqlite
             from storage.sqlite import Sqlite
             storage_conf = self._config.get("storage", {})
             data_dir = storage_conf.get("local", {}).get("data_path", "output")
@@ -248,7 +276,7 @@ class Crawler:
                 data_dir=data_dir,
                 timezone=self._config.get("app", {}).get("timezone", "Asia/Shanghai"),
             )
-        return self._sqlite
+            return self._sqlite
 
     def _get_executor(self) -> ThreadPoolExecutor:
         with self._stop_lock:
@@ -270,14 +298,58 @@ class Crawler:
             return self._image_processor
 
     def _get_analyzer(self):
-        if self._analyzer is None:
+        if self._analyzer is not None:
+            return self._analyzer
+        with self._analyzer_lock:
+            if self._analyzer is not None:
+                return self._analyzer
             from news.analyzer import create_analyzer
             try:
                 db = self._get_pg_db()
             except Exception:
                 db = None
             self._analyzer = create_analyzer(self._config, db=db)
-        return self._analyzer
+            return self._analyzer
+
+    # ── Dedicated single-thread analyzer worker ─────────────────────
+
+    def _get_analyzer_worker(self) -> Optional[threading.Thread]:
+        with self._stop_lock:
+            t = self._analyzer_worker_thread
+            if t is not None and t.is_alive():
+                return t
+            if self._stopped:
+                return None
+            t = threading.Thread(
+                target=self._analyzer_worker_loop,
+                name="crawler-analyzer", daemon=True,
+            )
+            self._analyzer_worker_thread = t
+            t.start()
+            return t
+
+    def _analyzer_worker_loop(self) -> None:
+        while True:
+            task = self._analyzer_queue.get()
+            if task is None:
+                return
+            items, done, box = task
+            try:
+                self._run_analyze_items(items)
+            except BaseException as exc:
+                box[0] = exc
+            finally:
+                done.set()
+
+    def _stop_analyzer_worker(self) -> None:
+        with self._stop_lock:
+            t = self._analyzer_worker_thread
+            self._analyzer_worker_thread = None
+        if t is None:
+            return
+        self._analyzer_queue.put(None)
+        if t is not threading.current_thread():
+            t.join(timeout=5)
 
     def _build_source_tiers(self) -> dict:
         """Build ``{source_id: {tier, priority}}`` mapping from config."""
@@ -466,18 +538,41 @@ class Crawler:
             )
 
     def _analyze_items(self, *items) -> None:
-        """Run sentiment, keywords, and heat analysis on fetched items.
+        """Run sentiment, keywords, and heat via the dedicated analyzer worker.
 
-        Sentiment + keywords only for items with ``content`` body.
-        Heat is computed for ALL items (hotlist + RSS).
+        All analyzer calls run on one worker thread (the sole owner of the
+        agent backend's event loop / ChatOpenAI client); concurrent
+        continuations submit and wait for the result.
         """
+        items = list(items)
+        # Support both _analyze_items(item, ...) and _analyze_items([items])
+        flat: List[Any] = []
+        for arg in items:
+            if isinstance(arg, (list, tuple)):
+                flat.extend(arg)
+            else:
+                flat.append(arg)
+        items = flat
+        if not items:
+            return
+        worker = self._get_analyzer_worker()
+        if worker is None or worker is threading.current_thread():
+            self._run_analyze_items(items)
+            return
+        done = threading.Event()
+        box: List[Any] = [None]
+        self._analyzer_queue.put((items, done, box))
+        done.wait()
+        if box[0] is not None:
+            raise box[0]
+
+    def _run_analyze_items(self, items: List[Any]) -> None:
         analyzer = self._get_analyzer()
         if analyzer is None:
             return
 
-        items = list(items)
         # Sentiment + keywords: analyze items that have content body
-        contentful_items = [it for it in items if it.get("content")]
+        contentful_items = [it for it in items if _item_get(it, "content")]
         if contentful_items:
             analyzer.analyze_sentiment(contentful_items)
             analyzer.analyze_keywords(contentful_items)
@@ -488,9 +583,12 @@ class Crawler:
             # Inject tier from source config (fetcher item dicts
             # don't carry tier — it's added later during persistence)
             for it in items:
-                sid = it.get("source_id", "")
+                sid = _item_get(it, "source_id", "") or ""
                 ti = self._source_tiers.get(sid, {})
-                it.setdefault("tier", ti.get("tier", 4))
+                if isinstance(it, dict):
+                    it.setdefault("tier", ti.get("tier", 4))
+                elif sid in self._source_tiers:
+                    it.tier = ti.get("tier", 4)
             analyzer.analyze_heat(items)
 
     # ═══════════════════════════════════════════════════════════════════
@@ -1325,35 +1423,38 @@ class Crawler:
         缺 api_key 时返回 None 并只记一次日志：跳过向量写入、
         不阻塞抓取，检索侧自动走词面单通道。
         """
-        if self._embedding_checked:
+        with self._embedding_lock:
+            if self._embedding_checked:
+                return self._embedding_client
+            self._embedding_checked = True
+            kcfg = self._config.get("knowledge", {})
+            if not kcfg.get("embedding_api_key"):
+                print("[Crawler] KNOWLEDGE_EMBEDDING_API_KEY 未配置，"
+                      "跳过 news_embeddings 写入")
+                return None
+            try:
+                from agent.knowledge.embedding import EmbeddingClient
+                self._embedding_client = EmbeddingClient(
+                    kcfg["embedding_api_key"],
+                    kcfg.get("embedding_base_url", ""),
+                    kcfg.get("embedding_model", "text-embedding-3-small"),
+                )
+            except Exception as e:
+                print(f"[Crawler] EmbeddingClient 构建失败，跳过向量写入: {e}")
             return self._embedding_client
-        self._embedding_checked = True
-        kcfg = self._config.get("knowledge", {})
-        if not kcfg.get("embedding_api_key"):
-            print("[Crawler] KNOWLEDGE_EMBEDDING_API_KEY 未配置，"
-                  "跳过 news_embeddings 写入")
-            return None
-        try:
-            from agent.knowledge.embedding import EmbeddingClient
-            self._embedding_client = EmbeddingClient(
-                kcfg["embedding_api_key"],
-                kcfg.get("embedding_base_url", ""),
-                kcfg.get("embedding_model", "text-embedding-3-small"),
-            )
-        except Exception as e:
-            print(f"[Crawler] EmbeddingClient 构建失败，跳过向量写入: {e}")
-        return self._embedding_client
 
-    def _persist_distilled(self, items: List[Dict[str, Any]]) -> None:
-        """把 ``item['_distilled']`` 批量写入 news_distilled。"""
+    def _persist_distilled(self, items: List[Any]) -> None:
+        """把 ``_distilled`` 批量写入 news_distilled（兼容 dict/NewsItem）。"""
         rows = []
         for it in items:
-            d = it.get("_distilled")
-            if not d or not it.get("url") or not it.get("content"):
+            d = _item_get(it, "_distilled")
+            url = _item_get(it, "url", "")
+            content = _item_get(it, "content", "")
+            if not d or not url or not content:
                 continue
             rows.append({
-                "url": it["url"],
-                "content_hash": self._content_hash(it["content"]),
+                "url": url,
+                "content_hash": self._content_hash(content),
                 "summary": d.get("summary"),
                 "event_type": d.get("event_type"),
                 "entities": d.get("entities") or [],
@@ -1364,37 +1465,40 @@ class Crawler:
         if rows:
             self._get_pg_db().upsert_distilled(rows)
 
-    def _persist_embeddings(self, items: List[Dict[str, Any]]) -> None:
+    def _persist_embeddings(self, items: List[Any]) -> None:
         """把提炼成功的条目整篇向量化写入 news_embeddings。
 
         embed 文本 = 标题\\n来源\\n日期\\n新摘要（contextual retrieval
         技巧，显著改善语义对齐）。embedding 服务不可用则整批跳过。
+        embed 调用经实例锁串行（共享 client 非线程安全）。
         """
-        client = self._get_embedding_client()
-        if client is None:
-            return
         texts = []
         urls = []
         for it in items:
-            d = it.get("_distilled")
-            if not d or not it.get("url"):
+            d = _item_get(it, "_distilled")
+            url = _item_get(it, "url", "")
+            if not d or not url:
                 continue
-            date = str(it.get("published_at") or "")[:10]
-            summary = d.get("summary") or it.get("summary") or ""
+            date = str(_item_get(it, "published_at", "") or "")[:10]
+            summary = d.get("summary") or _item_get(it, "summary", "") or ""
             texts.append("\n".join([
-                it.get("title") or "",
-                it.get("source_name") or "",
+                _item_get(it, "title", "") or "",
+                _item_get(it, "source_name", "") or "",
                 date,
                 summary,
             ]))
-            urls.append(it["url"])
+            urls.append(url)
         if not urls:
             return
-        try:
-            vectors = client.embed(texts)
-        except Exception as e:
-            print(f"[Crawler] news embedding 失败（跳过本批）: {e}")
-            return
+        with self._embedding_lock:
+            client = self._get_embedding_client()
+            if client is None:
+                return
+            try:
+                vectors = client.embed(texts)
+            except Exception as e:
+                print(f"[Crawler] news embedding 失败（跳过本批）: {e}")
+                return
         self._get_pg_db().upsert_news_embeddings(
             [(u, v) for u, v in zip(urls, vectors)])
 
@@ -2118,6 +2222,10 @@ class Crawler:
             except Exception as e:
                 print(f"[Crawler] stop error (embedding_client): {e}")
             self._embedding_client = None
+        try:
+            self._stop_analyzer_worker()
+        except Exception as e:
+            print(f"[Crawler] stop error (analyzer_worker): {e}")
 
     def close(self) -> None:
         """Close connections, thread pools, and resources."""
@@ -2139,6 +2247,7 @@ class Crawler:
         if self._embedding_client is not None:
             self._embedding_client.close()
             self._embedding_client = None
+        self._stop_analyzer_worker()
         with self._crawl4ai_lock:
             self._close_crawl4ai()
 

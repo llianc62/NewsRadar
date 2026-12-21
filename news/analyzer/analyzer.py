@@ -3,7 +3,7 @@
 
 import math
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Any, Optional
 
 import pytz
 from abc import ABC, abstractmethod
@@ -37,6 +37,21 @@ class Analyzer(ABC):
 
     # ── Heat score (concrete, overridable) ──────────────────────────
 
+    @staticmethod
+    def _get_value(item: Any, key: str, default: Any = None) -> Any:
+        """Get an item field, compatible with dict and NewsItem."""
+        if isinstance(item, dict):
+            return item.get(key, default)
+        return getattr(item, key, default)
+
+    @staticmethod
+    def _set_value(item: Any, key: str, value: Any) -> None:
+        """Set an item field in place, compatible with dict and NewsItem."""
+        if isinstance(item, dict):
+            item[key] = value
+        else:
+            setattr(item, key, value)
+
     def analyze_heat(self, items: list) -> None:
         """计算热度分，原地修改 item['heat_score']。
 
@@ -59,7 +74,7 @@ class Analyzer(ABC):
             )
             age_hours = self._age_hours(published_at, default_tz=self._tz_name)
             decay = self._time_decay(age_hours, self._half_life_hours)
-            item["heat_score"] = round(raw * decay)
+            self._set_value(item, "heat_score", round(raw * decay))
 
     @staticmethod
     def _get_tier(item) -> int:
