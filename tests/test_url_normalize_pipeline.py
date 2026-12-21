@@ -59,7 +59,9 @@ def test_rows_to_newsdata_normalizes_urls():
 # ── 重试路径:旧 context 里的脏 URL ─────────────────────────────────
 
 
-def test_retry_one_content_fetch_normalizes_context_url(monkeypatch):
+def test_retry_content_fetch_normalizes_context_url(monkeypatch):
+    from news.models import NewsItem
+
     config = {
         "crawler": {
             "max_workers": 1, "timeout": 5, "max_retry": 1,
@@ -69,21 +71,20 @@ def test_retry_one_content_fetch_normalizes_context_url(monkeypatch):
         "storage": {"cloud": {}}, "app": {"timezone": "UTC"},
     }
     c = Crawler(config)
-    captured = {}
-    monkeypatch.setattr(
-        c, "_download_and_parse",
-        lambda item: captured.update(url=item["url"]) or True,
-    )
     pg = MagicMock()
-    pg.article_has_content.return_value = False
-
-    result = c._retry_one_content_fetch(pg, {
+    pg.get_pending_failures.return_value = [{
         "id": 1,
         "context": {"url": "https://x.com/a?utm_source=rss", "source_id": "s"},
-    })
+    }]
+    pg.article_has_content.return_value = False
+    monkeypatch.setattr(c, "_get_pg_db", lambda: pg)
 
-    assert result is not None
-    assert captured["url"] == "https://x.com/a"
+    candidates = c._retry_content_fetch_failures()
+
+    assert len(candidates) == 1
+    item, task_id = candidates[0]
+    assert isinstance(item, NewsItem)
+    assert item.url == "https://x.com/a" and task_id == 1
 
 
 # ── 存量迁移规划 ────────────────────────────────────────────────────

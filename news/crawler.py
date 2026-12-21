@@ -70,7 +70,8 @@ class StorageTarget(Enum):
 
 
 class _MainArticle:
-    __slots__ = ("item", "task_id", "state", "error", "persist_error")
+    __slots__ = ("item", "task_id", "state", "error", "persist_error",
+                 "persist_attempted")
 
     def __init__(self, item: Any, task_id: Optional[int] = None):
         self.item = item
@@ -78,6 +79,7 @@ class _MainArticle:
         self.state = "new"  # new -> wait -> parse -> persisted/failed/stopped
         self.error = ""
         self.persist_error = False
+        self.persist_attempted = False
 
 
 class _MainBatch:
@@ -812,6 +814,7 @@ class Crawler:
             with batch.lock:
                 art.state = "stopped"
             return
+        art.persist_attempted = True
         try:
             persist_result = self.persist(
                 art.item, output_style=batch.output_style)
@@ -1600,24 +1603,13 @@ class Crawler:
             except Exception as e:
                 print(f"[Crawler] Failed to record image_download failure: {e}")
 
-    def _retry_content_fetch_failures(
-        self,
-    ) -> List[Tuple[Dict[str, Any], int]]:
-        """Retry previously failed content_fetch tasks.
+    def _retry_content_fetch_failures(self) -> List[Tuple[NewsItem, int]]:
+        """Collect due content_fetch tasks as ``(NewsItem, task_id)`` pairs.
 
-        Queries ``failed_tasks`` for pending content_fetch tasks (newest
-        first, capped at ``retry_batch_size``), calls
-        ``_download_and_parse`` for each, and returns successfully
-        retried items paired with their task id.
-
-        Tasks are NOT marked completed here.  That happens only after the
-        content is persisted (see :meth:`retry_failed_tasks`), so an
-        interrupted or failed persist cannot leave a task ``completed``
-        while the article body is still empty (permanent orphan).
-
-        A single task's exception is isolated - it is logged and the
-        loop moves on, so one bad row cannot abort the whole round
-        (as happened with duplicate-key rows before per-task isolation).
+        Only rebuilds candidates for the shared main content batch; the
+        actual download/parse/persist settlement happens there (analyze=False).
+        Already-populated URLs and empty contexts settle immediately as
+        completed.  Per-task exceptions are isolated.
         """
         pg = self._get_pg_db()
         tasks = pg.get_pending_failures(
@@ -1628,77 +1620,37 @@ class Crawler:
             return []
 
         print(f"[Crawler] Retrying {len(tasks)} content_fetch failures...")
-        retried: List[Tuple[Dict[str, Any], int]] = []
-
+        candidates: List[Tuple[NewsItem, int]] = []
         for task in tasks:
             if self._stopping():
                 break
             try:
-                result = self._retry_one_content_fetch(pg, task)
+                ctx = task.get("context") or {}
+                url = clean_url(ctx.get("url", "") or "")
+                if not url:
+                    pg.mark_failure_completed(task["id"])
+                    continue
+                if pg.article_has_content(url):
+                    pg.mark_failure_completed(task["id"])
+                    print(f"[Crawler] Article already has content, skip retry: {url}")
+                    continue
+                item = NewsItem(
+                    title=ctx.get("title", "") or "",
+                    source_id=ctx.get("source_id", "") or "",
+                    source_name=ctx.get("source_name", "") or "",
+                    source_type=ctx.get("source_type", "hotlist") or "hotlist",
+                    url=url,
+                    mobile_url=ctx.get("mobile_url", "") or "",
+                    rank=ctx.get("rank", 0) or 0,
+                    guid=ctx.get("guid", "") or "",
+                    published_at=ctx.get("published_at", "") or "",
+                )
+                candidates.append((item, task["id"]))
             except Exception as e:
                 print(f"[Crawler] Retry task {task.get('id')} error "
                       f"(skipped, non-fatal): {e}")
                 continue
-            if result is not None:
-                retried.append(result)
-
-        return retried
-
-    def _retry_one_content_fetch(
-        self, pg: Any, task: Dict[str, Any],
-    ) -> Optional[Tuple[Dict[str, Any], int]]:
-        """Retry a single content_fetch task.
-
-        Returns ``(item, task_id)`` on success, ``None`` otherwise.  The
-        caller must persist the item and only then call
-        :meth:`mark_failure_completed`.
-        """
-        ctx = task["context"]
-        # 旧 failed_tasks 的 context 可能存着未归一的 URL;不归一会与
-        # 迁移后的存量行在 (source_id, url) 键上分裂成两行
-        url = clean_url(ctx.get("url", ""))
-        if not url:
-            pg.mark_failure_completed(task["id"])
-            return None
-
-        # Prevent duplicate download: check if article already has content
-        if pg.article_has_content(url):
-            pg.mark_failure_completed(task["id"])
-            print(f"[Crawler] Article already has content, skip retry: {url}")
-            return None
-
-        # Reconstruct item dict from context
-        item: Dict[str, Any] = {
-            "url": url,
-            "source_id": ctx.get("source_id", ""),
-            "source_type": ctx.get("source_type", ""),
-            "source_name": ctx.get("source_name", ""),
-            "title": ctx.get("title", ""),
-            "rank": ctx.get("rank", 0),
-            "guid": ctx.get("guid", ""),
-            "mobile_url": ctx.get("mobile_url", ""),
-            "published_at": ctx.get("published_at", ""),
-            "summary": "",
-            "author": "",
-            "content": "",
-            "category": "",
-            "tags": [],
-            "ranks": [],
-        }
-
-        success = self._download_and_parse(item)
-        if success:
-            # Do not mark completed yet — persist happens later in
-            # retry_failed_tasks; only then is the content durable.
-            print(f"[Crawler] Retry success (content_fetch): {url}")
-            return item, task["id"]
-
-        pg.mark_failure_retried(
-            task["id"],
-            error=item.get("_fetch_error") or "HTTP failed after retries",
-        )
-        print(f"[Crawler] Retry failed (content_fetch): {url}")
-        return None
+        return candidates
 
     def _retry_image_download_failures(self) -> Dict[str, int]:
         """Retry previously failed image_download tasks.
@@ -1769,15 +1721,12 @@ class Crawler:
 
     def _backfill_missing_content_failures(
         self, pg: Any,
-    ) -> List[Tuple[Dict[str, Any], int]]:
-        """补录"无正文 + 无 pending/failed 记录"的近期文章并立即重试。
+    ) -> List[Tuple[NewsItem, int]]:
+        """补录"无正文 + 无 pending/failed 记录"的近期文章为待重试候选。
 
-        覆盖三类漏网孤儿:daemon 关停期间不记表的失败、解析失败(本来
-        就不记表)、以及"任务已标 completed 但正文从未落库"的历史孤儿
-        (旧版先标完成后落库,persist 被中断就会留下永久空正文)。排除
-        pending(已排队)和 failed(重试打满,避免每轮重锤),completed
-        记录不再作为跳过依据。补录后走 ``_retry_one_content_fetch``,
-        失败则进入正常指数退避,成功则由调用方 persist 后再标 completed。
+        先 ``record_failure("content_fetch", context, max_retry)`` 建 pending
+        任务，再返回 ``(NewsItem, task_id)`` 交给主内容批次（与到期重试任务
+        合并，走同一下载/解析/即时持久化流程与结算契约）。
         """
         try:
             rows = list(pg.get_missing_content_articles(
@@ -1790,12 +1739,13 @@ class Crawler:
 
         print(f"[Crawler] Backfill: {len(rows)} content-less article(s) "
               f"without a pending/failed task")
-        retried: List[Tuple[Dict[str, Any], int]] = []
+        candidates: List[Tuple[NewsItem, int]] = []
         for row in rows:
             if self._stopping():
                 break
+            url = clean_url(row.get("url", "") or "")
             context = {
-                "url": row.get("url", ""),
+                "url": url,
                 "source_id": row.get("source_id", ""),
                 "source_type": row.get("source_type", ""),
                 "source_name": row.get("source_name", ""),
@@ -1811,14 +1761,22 @@ class Crawler:
                     "content_fetch", context, self.max_retry)
                 if task_id is None:
                     continue  # 并发下已有记录,交给常规退避
-                item = self._retry_one_content_fetch(
-                    pg, {"id": task_id, "context": context})
             except Exception as e:
                 print(f"[Crawler] Backfill task error (skipped, non-fatal): {e}")
                 continue
-            if item is not None:
-                retried.append(item)
-        return retried
+            item = NewsItem(
+                title=context["title"] or "",
+                source_id=context["source_id"] or "",
+                source_name=context["source_name"] or "",
+                source_type=context["source_type"] or "hotlist",
+                url=url,
+                mobile_url=context["mobile_url"] or "",
+                rank=context["rank"] or 0,
+                guid=context["guid"] or "",
+                published_at=context["published_at"] or "",
+            )
+            candidates.append((item, task_id))
+        return candidates
 
     # ═══════════════════════════════════════════════════════════════════
     # Internal — 新闻提炼派生层（news_distilled / news_embeddings）
@@ -2114,44 +2072,34 @@ class Crawler:
         except Exception as e:
             print(f"[Crawler] Failure cleanup error (non-fatal): {e}")
 
-        # 1. Retry due failures first, then backfill missing-content orphans
+        # 1. Retry due content_fetch failures + backfill orphans in one
+        #    main content batch (analyze=False; per-article settlement).
+        candidates: List[Tuple[NewsItem, int]] = []
         try:
-            retried = self._retry_content_fetch_failures()
-            retried += self._backfill_missing_content_failures(
-                self._get_pg_db())
-            result["content_retried"] = len(retried)
-
-            if retried:
-                items = [item for item, _ in retried]
-                # Enrich + persist retried items
-                self.enrich_content(*items)
-                self.persist(
-                    *items, output_style=OutputStyle.POSTGRESQL
-                )
-                # Content is now durable — only now mark the tasks done.
-                # If persist raised above, tasks stay pending and retry
-                # next round instead of becoming content-less orphans.
-                # A persist that silently wrote nothing (e.g. hotlist
-                # conflict skipped) must not mark the task completed.
-                pg = self._get_pg_db()
-                for item, task_id in retried:
-                    url = clean_url(item.get("url", ""))
-                    if pg.article_has_content(url):
-                        pg.mark_failure_completed(task_id)
-                        result["content_success"] += 1
-                    else:
-                        pg.mark_failure_retried(
-                            task_id, error="persist did not write content")
+            candidates.extend(self._retry_content_fetch_failures())
         except Exception as e:
-            print(f"[Crawler] Content retry error (non-fatal): {e}")
-
-        # 2. Retry image_download failures (must be AFTER persist)
+            print(f"[Crawler] Content retry collect error (non-fatal): {e}")
         try:
-            img_result = self._retry_image_download_failures()
-            result["image_retried"] = img_result["total"]
-            result["image_success"] = img_result["success"]
+            candidates.extend(
+                self._backfill_missing_content_failures(self._get_pg_db()))
         except Exception as e:
-            print(f"[Crawler] Image retry error (non-fatal): {e}")
+            print(f"[Crawler] Backfill collect error (non-fatal): {e}")
+
+        if candidates:
+            try:
+                articles = [_MainArticle(item, task_id=tid)
+                            for item, tid in candidates]
+                batch = self._run_main_batch(
+                    articles, analyze=False,
+                    output_style=OutputStyle.POSTGRESQL, is_retry=True)
+                result["content_retried"] = sum(
+                    1 for a in batch.articles if a.persist_attempted)
+                result["content_success"] = sum(
+                    1 for a in batch.articles if a.state == "persisted")
+            except Exception as e:
+                print(f"[Crawler] Content retry error (non-fatal): {e}")
+
+        # 2. image_download retry now lives in Crawler.update_images().
 
         # 3. Retry distill failures + backfill 无提炼行的孤儿
         #    （依赖正文已在库——必须排在 content 重试之后）
