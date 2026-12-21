@@ -26,8 +26,8 @@ import requests
 from requests.adapters import HTTPAdapter
 
 from enum import Enum
-from urllib.parse import urlparse
-from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import unquote, urlparse
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 
 from news.fetcher import NewsnowFetcher, RssFetcher
@@ -41,7 +41,7 @@ from news.downloader import (
 from storage.files import FileStorage, LocalStorage, S3Storage
 from utils import (
     format_date_today, format_datetime_now, format_time_now, sanitize_filename,
-    http_get_with_retry, clean_url,
+    get_configured_time, http_get_with_retry, clean_url,
 )
 
 
@@ -91,6 +91,33 @@ class _MainBatch:
         self.articles: List[_MainArticle] = []
         self.analyze = analyze
         self.output_style = output_style
+
+
+_IMAGE_EXT_MAP = {
+    "image/jpeg": ".jpg",
+    "image/png": ".png",
+    "image/gif": ".gif",
+    "image/webp": ".webp",
+    "image/svg+xml": ".svg",
+}
+
+
+def _image_filename(url: str, content_type: str) -> str:
+    """Derive a safe filename (and content-type extension) from an image URL."""
+    ext = _IMAGE_EXT_MAP.get(content_type, ".jpg")
+    _urlparse = urlparse(url if not url.startswith("//") else "https:" + url)
+    path = unquote(_urlparse.path or "")
+    name = path.rsplit("/", 1)[-1] if "/" in path else path
+    name = re.sub(r"[^\w.\-]", "_", name)
+    if not name:
+        return hashlib.md5(url.encode()).hexdigest()[:12] + ext
+    if "." not in name:
+        return f"{name}{ext}"
+    root, fext = name.rsplit(".", 1)
+    fext = f".{fext.lower()}"
+    if fext not in _IMAGE_EXT_MAP.values():
+        fext = ext
+    return f"{root}{fext}"
 
 MAX_IMAGE_PROCESSOR_WORKERS = 20  # Limit for concurrent image downloads
 
@@ -1652,72 +1679,366 @@ class Crawler:
                 continue
         return candidates
 
-    def _retry_image_download_failures(self) -> Dict[str, int]:
-        """Retry previously failed image_download tasks.
+    # ═══════════════════════════════════════════════════════════════════
+    # Image update pipeline (lazy, independent of main content pipeline)
+    # ═══════════════════════════════════════════════════════════════════
 
-        Downloads each failed image, updates article content with the
-        new image path, and marks the task completed.
+    @staticmethod
+    def _is_candidate_image_url(url: str) -> bool:
+        """Remote/protocol-relative URLs or invalid placeholders (not local)."""
+        url = (url or "").strip()
+        if not url:
+            return False
+        low = url.lower()
+        if low.startswith(("http://", "https://", "//")):
+            return True
+        if low.startswith(("images/", "/media/", "news/", "data:", "mailto:")):
+            return False
+        return True  # placeholder/relative → submitted → invalid url failure
 
-        Must be called AFTER articles are persisted.
+    def _scan_image_articles(
+        self, pg: Any, article_urls: Optional[List[str]] = None,
+    ) -> List[Any]:
+        sql = """SELECT id, url, content, updated_at
+                 FROM news_articles
+                 WHERE updated_at >= NOW() - make_interval(days => %s)
+                   AND content IS NOT NULL
+                   AND (content ILIKE '%%http%%' OR content ILIKE '%%<img%%'
+                        OR content ILIKE '%%![%%')"""
+        params: List[Any] = [self.failure_retention_days]
+        if article_urls is not None:
+            sql += " AND url = ANY(%s)"
+            params.append(list(article_urls))
+        with pg.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, tuple(params))
+                return cur.fetchall()
 
-        Per-task exceptions are isolated - one bad task cannot abort
-        the whole round.
-        """
-        pg = self._get_pg_db()
-        tasks = pg.get_pending_failures(
-            task_type="image_download", limit=self.retry_batch_size,
-            backoff_base_minutes=self.retry_backoff_base_minutes,
-        )
-        if not tasks:
-            return {"total": 0, "success": 0}
-
-        print(f"[Crawler] Retrying {len(tasks)} image_download failures...")
-        processor = self._get_image_processor()
-        storage = self._resource_storage
-
-        total = len(tasks)
-        success = 0
-
-        for task in tasks:
+    def _save_image_response(
+        self, storage: FileStorage, resp: DownloadResponse,
+        target_dir: str, url: str,
+    ) -> Tuple[str, str]:
+        """Save downloaded image bytes with up to 3 attempts (2s/4s backoff)."""
+        content_type = (resp.content_type or "image/jpeg").split(";")[0].strip()
+        filename = _image_filename(url, content_type)
+        file_path = f"{target_dir}/{filename}"
+        last_error = "save failed"
+        for attempt in range(1, 4):
             if self._stopping():
-                break
+                return "", "stopped"
             try:
-                ctx = task["context"]
-                url = ctx.get("url", "")
-                target_dir = ctx.get("target_dir", "")
-
-                if not url:
-                    pg.mark_failure_completed(task["id"])
-                    continue
-
-                result = processor.download(
-                    {url: {"target_dir": target_dir,
-                           "article_url": ctx.get("article_url", "")}},
-                    storage,
-                )
-                saved_path = result.get(url, "")
-
-                if saved_path:
-                    pg.mark_failure_completed(task["id"])
-                    success += 1
-
-                    # Update article content - replace old URL with new path
-                    article_ids = pg.find_articles_by_image_url(url)
-                    for article_id in article_ids:
-                        pg.update_article_image_url(
-                            article_id, url, saved_path)
-
-                    print(f"[Crawler] Retry success (image_download): {url}")
-                else:
-                    pg.mark_failure_retried(
-                        task["id"], error="Image download failed")
-                    print(f"[Crawler] Retry failed (image_download): {url}")
+                storage.save(resp.content or b"", file_path, content_type)
+                return file_path, ""
             except Exception as e:
-                print(f"[Crawler] Retry task {task.get('id')} error "
-                      f"(skipped, non-fatal): {e}")
-                continue
+                last_error = str(e) or "save failed"
+                if attempt == 3:
+                    print(f"[Crawler] Image save failed [{url}]: {e}")
+                    return "", last_error
+                time.sleep(2 ** attempt)
+        return "", last_error
 
-        return {"total": total, "success": success}
+    def _on_image_download_done(
+        self, state, cond, key_results, key_futures, key, entry,
+        storage, dl_fut,
+    ) -> None:
+        result = {"saved_path": "", "error": "stopped", "stopped": True}
+        try:
+            with cond:
+                cancelled = state["cancelled"]
+            if not cancelled and not self._stopping():
+                try:
+                    resp = dl_fut.result()
+                except Exception as e:
+                    resp = DownloadResponse(
+                        ok=False, error=str(e) or "download failed")
+                if self._stopping():
+                    with cond:
+                        state["cancelled"] = True
+                    result = {"saved_path": "", "error": "stopped",
+                              "stopped": True}
+                elif not resp.ok:
+                    result = {
+                        "saved_path": "",
+                        "error": resp.error or "Image download failed",
+                        "stopped": False,
+                    }
+                else:
+                    saved_path, error = self._save_image_response(
+                        storage, resp, entry["target_dir"], entry["url"])
+                    if saved_path:
+                        result = {"saved_path": saved_path, "error": "",
+                                  "stopped": False}
+                    else:
+                        result = {
+                            "saved_path": "",
+                            "error": error or "Image save failed",
+                            "stopped": False,
+                        }
+        except Exception as e:
+            result = {"saved_path": "", "error": str(e) or "image error",
+                      "stopped": False}
+        finally:
+            with cond:
+                key_results[key] = result
+                fut = key_futures.get(key)
+                if fut is not None and not fut.done():
+                    fut.set_result(result)
+                state["pending"] -= 1
+                cond.notify_all()
+
+    def update_images(
+        self,
+        article_urls: Optional[Sequence[str]] = None,
+        force: bool = False,
+        image_storage: Optional[FileStorage] = None,
+    ) -> dict:
+        """Lazy image update pipeline: scan recent articles' remote image URLs,
+        download each URL once per (storage, target_dir, url), save it under
+        ``news/{D}/images/``, then apply per-article replacements at batch end."""
+        empty = {"scanned": 0, "downloaded": 0, "failed": 0, "applied": 0}
+        if not self.download_images or self._stopping():
+            return empty
+
+        try:
+            pg = self._get_pg_db()
+        except Exception as e:
+            print(f"[Crawler] Image update: PG unavailable: {e}")
+            return empty
+
+        tz = self._config.get("app", {}).get("timezone", "Asia/Shanghai")
+        now = get_configured_time(tz)
+        today_target_dir = f"news/{now.strftime('%Y-%m-%d')}/images"
+        storage = (
+            image_storage if image_storage is not None
+            else self._resource_storage
+        )
+        filter_urls: Optional[List[str]] = None
+        if article_urls is not None:
+            filter_urls = [clean_url(u) for u in article_urls if u]
+
+        jobs_by_url: Dict[str, dict] = {}
+        failure_urls: set = set()
+        if not (filter_urls is not None and force):
+            try:
+                due_tasks = pg.get_pending_failures(
+                    task_type="image_download",
+                    limit=self.retry_batch_size,
+                    backoff_base_minutes=self.retry_backoff_base_minutes,
+                ) or []
+            except Exception as e:
+                print(f"[Crawler] Image update: claim failures error: {e}")
+                due_tasks = []
+            for task in due_tasks:
+                ctx = task.get("context") or {}
+                url = ctx.get("url", "") or ""
+                if not url:
+                    try:
+                        pg.mark_failure_completed(task["id"])
+                    except Exception:
+                        pass
+                    continue
+                jobs_by_url[url] = {
+                    "task_id": task["id"],
+                    "target_dir": ctx.get("target_dir", "") or "",
+                    "article_url": ctx.get("article_url", "") or "",
+                }
+            try:
+                failure_urls = set(pg.list_failure_urls("image_download"))
+            except Exception as e:
+                print(f"[Crawler] Image update: list failures error: {e}")
+        blocked_urls = failure_urls - set(jobs_by_url.keys())
+
+        try:
+            rows = self._scan_image_articles(pg, filter_urls)
+        except Exception as e:
+            print(f"[Crawler] Image update scan error (non-fatal): {e}")
+            return empty
+
+        all_urls_seen: set = set()
+        candidates: Dict[str, dict] = {}
+
+        def _entry(url: str) -> dict:
+            entry = candidates.get(url)
+            if entry is None:
+                job = jobs_by_url.get(url)
+                if job is not None:
+                    target_dir = job["target_dir"] or today_target_dir
+                    task_id = job["task_id"]
+                    referer = job["article_url"]
+                else:
+                    target_dir = today_target_dir
+                    task_id = None
+                    referer = ""
+                entry = {
+                    "url": url,
+                    "target_dir": target_dir,
+                    "task_id": task_id,
+                    "referer": referer,
+                    "article_ids": set(),
+                }
+                candidates[url] = entry
+            return entry
+
+        for row in rows:
+            try:
+                article_id, article_url, content = row[0], row[1], row[2]
+            except Exception:
+                continue
+            for image_url in self._extract_image_urls(content or ""):
+                image_url = (image_url or "").strip()
+                if not self._is_candidate_image_url(image_url):
+                    continue
+                all_urls_seen.add(image_url)
+                if not force and image_url in blocked_urls:
+                    continue
+                entry = _entry(image_url)
+                entry["article_ids"].add(article_id)
+                if not entry["referer"] and article_url:
+                    entry["referer"] = article_url
+
+        if filter_urls is None:
+            for url, job in jobs_by_url.items():
+                all_urls_seen.add(url)
+                entry = _entry(url)
+                if not entry["referer"] and job.get("article_url"):
+                    entry["referer"] = job["article_url"]
+
+        if not candidates or self._stopping():
+            return {"scanned": len(all_urls_seen), "downloaded": 0,
+                    "failed": 0, "applied": 0}
+
+        try:
+            downloader = self._get_image_downloader()
+        except Exception as e:
+            print(f"[Crawler] Image update: downloader unavailable: {e}")
+            return {"scanned": len(all_urls_seen), "downloaded": 0,
+                    "failed": 0, "applied": 0}
+
+        cond = threading.Condition()
+        state = {"pending": 0, "cancelled": False}
+        key_results: Dict[tuple, dict] = {}
+        key_futures: Dict[tuple, Future] = {}
+        key_entries: Dict[tuple, dict] = {}
+        for url, entry in candidates.items():
+            key = (id(storage), entry["target_dir"], url)
+            key_entries.setdefault(key, entry)
+
+        for key, entry in key_entries.items():
+            with cond:
+                if self._stopping():
+                    state["cancelled"] = True
+                if state["cancelled"]:
+                    break
+                state["pending"] += 1
+            key_futures[key] = Future()
+            try:
+                dl_fut = downloader.submit(DownloadRequest(
+                    url=entry["url"], kind="image",
+                    referer=entry["referer"] or "",
+                    priority=PRIORITY_LOW))
+            except Exception as e:
+                dl_fut = Future()
+                dl_fut.set_result(DownloadResponse(
+                    ok=False, error=str(e) or "submit failed"))
+            dl_fut.add_done_callback(
+                lambda f, k=key, e=entry: self._on_image_download_done(
+                    state, cond, key_results, key_futures, k, e, storage, f))
+
+        with cond:
+            while state["pending"] > 0 and not state["cancelled"]:
+                if self._stopping():
+                    state["cancelled"] = True
+                    break
+                cond.wait(timeout=0.5)
+            cancelled = state["cancelled"]
+
+        if cancelled:
+            downloaded = sum(
+                1 for r in key_results.values() if r.get("saved_path"))
+            return {"scanned": len(all_urls_seen), "downloaded": downloaded,
+                    "failed": 0, "applied": 0}
+
+        saved_by_url: Dict[str, str] = {}
+        failed_error_by_url: Dict[str, str] = {}
+        for key, entry in key_entries.items():
+            res = key_results.get(key) or {
+                "saved_path": "", "error": "no result", "stopped": False}
+            if res.get("saved_path"):
+                saved_by_url[entry["url"]] = res["saved_path"]
+            else:
+                failed_error_by_url[entry["url"]] = (
+                    res.get("error") or "Image download failed")
+        downloaded = len(saved_by_url)
+        failed = len(failed_error_by_url)
+
+        article_mappings: Dict[int, Dict[str, str]] = {}
+        for url, saved_path in saved_by_url.items():
+            entry = candidates.get(url)
+            if entry is None:
+                continue
+            for aid in entry["article_ids"]:
+                article_mappings.setdefault(aid, {})[url] = saved_path
+
+        due_success_urls = [u for u in jobs_by_url if u in saved_by_url]
+        if due_success_urls:
+            due_mapping = {u: saved_by_url[u] for u in due_success_urls}
+            try:
+                ref_ids = pg.find_articles_by_image_urls(due_success_urls)
+            except Exception as e:
+                print(f"[Crawler] find_articles_by_image_urls error: {e}")
+                ref_ids = []
+            for aid in ref_ids or []:
+                mapping = article_mappings.setdefault(aid, {})
+                for u, p in due_mapping.items():
+                    mapping.setdefault(u, p)
+
+        applied = 0
+        apply_failed_urls: set = set()
+        for article_id, mapping in article_mappings.items():
+            if not mapping:
+                continue
+            try:
+                changed = pg.apply_image_updates(article_id, mapping, storage)
+                if changed:
+                    applied += 1
+            except Exception as e:
+                print(f"[Crawler] apply_image_updates error "
+                      f"(article={article_id}): {e}")
+                for u in mapping:
+                    if u in jobs_by_url:
+                        apply_failed_urls.add(u)
+
+        for url, entry in candidates.items():
+            task_id = entry.get("task_id")
+            if task_id is not None:
+                if url in saved_by_url:
+                    if url in apply_failed_urls:
+                        continue
+                    try:
+                        pg.mark_failure_completed(task_id)
+                    except Exception as e:
+                        print(f"[Crawler] mark_failure_completed error: {e}")
+                else:
+                    try:
+                        pg.mark_failure_retried(
+                            task_id,
+                            error=failed_error_by_url.get(
+                                url, "Image download failed"))
+                    except Exception as e:
+                        print(f"[Crawler] mark_failure_retried error: {e}")
+            elif url not in saved_by_url:
+                context = {
+                    "url": url,
+                    "target_dir": entry["target_dir"],
+                    "article_url": entry["referer"],
+                }
+                try:
+                    pg.record_failure("image_download", context, self.max_retry)
+                except Exception as e:
+                    print(f"[Crawler] record image failure error: {e}")
+
+        return {"scanned": len(all_urls_seen), "downloaded": downloaded,
+                "failed": failed, "applied": applied}
 
     def _backfill_missing_content_failures(
         self, pg: Any,

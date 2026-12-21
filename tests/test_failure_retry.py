@@ -650,17 +650,19 @@ class TestRetryLoopIsolation:
             task_type="content_fetch", limit=50, backoff_base_minutes=60,
         )
 
-    def test_image_retry_continues_past_bad_task(self, retry_crawler, mock_pg):
-        """Image retry loop also isolates per-task exceptions."""
-        tasks = [_task(1, "https://example.com/img1.jpg")]
-        mock_pg.get_pending_failures.return_value = tasks
-        processor = MagicMock()
-        processor.download.side_effect = RuntimeError("boom")
-        retry_crawler._get_image_processor = MagicMock(return_value=processor)
+    def test_image_retry_moved_to_update_images(self, retry_crawler, mock_pg):
+        """image_download retry is owned by Crawler.update_images(), not retry_failed_tasks."""
+        mock_pg.cleanup_expired_failures.return_value = 0
+        mock_pg.get_pending_failures.return_value = []
+        mock_pg.get_missing_content_articles.return_value = []
 
-        result = retry_crawler._retry_image_download_failures()
+        result = retry_crawler.retry_failed_tasks()
 
-        assert result == {"total": 1, "success": 0}
+        task_types = [c.kwargs.get("task_type")
+                      for c in mock_pg.get_pending_failures.call_args_list]
+        assert task_types == ["content_fetch"]
+        assert result["image_retried"] == 0
+        assert result["image_success"] == 0
 
     def test_retry_failed_tasks_cleans_up_expired_first(self, retry_crawler, mock_pg):
         """retry_failed_tasks invokes cleanup_expired_failures each cycle."""
@@ -1303,13 +1305,15 @@ class TestRetryFailedTasksIntegration:
         finally:
             self._cleanup_test_data(integration_pg_db, [test_url])
 
-    def test_retry_image_download_flow(self, integration_pg_db, integration_crawler):
-        """Pending image_download task -> retry -> success -> content updated."""
+    def test_update_images_flow(self, integration_pg_db, integration_crawler, tmp_path):
+        """update_images(article_urls=..., force=True) downloads, saves and applies."""
+        import tempfile
+        from storage.files import LocalStorage
+
         article_url = "https://example.com/test-image-article"
         image_url = "https://www.python.org/static/img/python-logo.png"
 
         try:
-            # Insert an article that references the image URL in its content
             with integration_pg_db.get_conn() as conn:
                 with conn.cursor() as cur:
                     cur.execute(
@@ -1321,23 +1325,17 @@ class TestRetryFailedTasksIntegration:
                         (
                             "test", "Test Source", "rss", 4,
                             article_url, "Test Image Article",
-                            f"Some content with image: {image_url}",
+                            f"![img]({image_url})",
                             "local",
                         ),
                     )
 
-            # Record image download failure
-            integration_pg_db.record_failure(
-                "image_download",
-                {"url": image_url, "target_dir": "news/test/images"},
-            )
+            with tempfile.TemporaryDirectory() as td:
+                result = integration_crawler.update_images(
+                    article_urls=[article_url], force=True,
+                    image_storage=LocalStorage(td))
+            assert result["downloaded"] >= 1 and result["applied"] >= 1, result
 
-            result = integration_crawler.retry_failed_tasks()
-            assert result["image_retried"] >= 1, (
-                f"Expected image_retried >= 1, got {result}"
-            )
-
-            # Verify the content was updated (image URL replaced with local path)
             with integration_pg_db.get_conn() as conn:
                 with conn.cursor() as cur:
                     cur.execute(
@@ -1348,7 +1346,7 @@ class TestRetryFailedTasksIntegration:
             assert row is not None, "Article should exist"
             updated_content = row[0]
             assert "images/" in updated_content, (
-                "Content should contain local image path after retry"
+                "Content should contain local image path after update"
             )
             assert image_url not in updated_content, (
                 "Original image URL should have been replaced"

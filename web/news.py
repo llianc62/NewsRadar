@@ -49,11 +49,18 @@ _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 # ═══════════════════════════════════════════════════════════════════
 
 
-def _resolve_image_paths(content: str, updated_at) -> str:
-    """Replace ``images/`` with ``/media/news/YYYY-MM-DD/images/``.
+_MD_IMG_TARGET_RE = re.compile(r'(!\[[^\]]*\]\()([^\s)]+)([^)]*\))')
+_HTML_IMG_SRC_RE = re.compile(
+    r'(<img\b[^>]*?\bsrc=)(["\'])([^"\']+)(\2)', re.IGNORECASE)
+_DATED_IMG_PATH_RE = re.compile(r'^news/\d{4}-\d{2}-\d{2}/images/')
 
-    The date is extracted from *updated_at*, matching crawler.py's
-    image save path (current day); falls back to today when empty.
+
+def _resolve_image_paths(content: str, updated_at) -> str:
+    """Resolve local image paths to ``/media/...`` URLs (anchored, single pass).
+
+    - ``news/YYYY-MM-DD/images/...`` → ``/media/news/YYYY-MM-DD/images/...``
+    - legacy bare ``images/...`` → ``/media/news/{updated_at date}/images/...``
+    - remote URLs, ``//...``, ``/media/...`` are left untouched; idempotent.
     """
     if not content or "images/" not in content:
         return content
@@ -64,8 +71,22 @@ def _resolve_image_paths(content: str, updated_at) -> str:
             date_str = str(updated_at)[:10]
     else:
         date_str = date_type.today().isoformat()
-    media_prefix = f"/media/news/{date_str}/images/"
-    return content.replace("images/", media_prefix)
+
+    def _rewrite(target: str) -> str:
+        if _DATED_IMG_PATH_RE.match(target):
+            return "/media/" + target
+        if target.startswith("images/"):
+            return f"/media/news/{date_str}/{target}"
+        return target
+
+    def _md_sub(m):
+        return m.group(1) + _rewrite(m.group(2)) + m.group(3)
+
+    def _html_sub(m):
+        return m.group(1) + m.group(2) + _rewrite(m.group(3)) + m.group(4)
+
+    content = _MD_IMG_TARGET_RE.sub(_md_sub, content)
+    return _HTML_IMG_SRC_RE.sub(_html_sub, content)
 
 
 def _remove_filter(request: Request, key: str, value: Optional[str] = None) -> str:
