@@ -3125,6 +3125,26 @@ class PostgreSQL:
                     params,
                 )
 
+    def list_failure_records(
+        self,
+        days: int,
+        task_types: Tuple[str, ...] = ("content_fetch", "image_download"),
+    ) -> List[dict]:
+        """Read-only failure-task rows within the recent *days* window."""
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """SELECT task_type, status, context FROM failed_tasks
+                       WHERE task_type = ANY(%s)
+                         AND created_at >= NOW() - make_interval(days => %s)""",
+                    (list(task_types), days),
+                )
+                rows = cur.fetchall() or []
+        return [
+            {"task_type": r[0], "status": r[1], "context": r[2]}
+            for r in rows
+        ]
+
     def list_failure_urls(
         self,
         task_type: str,
