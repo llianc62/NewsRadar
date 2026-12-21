@@ -529,3 +529,71 @@ def test_fetch_without_content_persists_metadata_only(monkeypatch):
     assert saved[0].title == "Parsed Title"
     assert spy.heat_calls and spy.sentiment_calls == []
     crawler.stop()
+
+
+def test_persist_settled_ignores_processed_shortcut_and_reads_back(monkeypatch):
+    """processed>0 must not short-circuit; DB readback false -> not settled."""
+    pg = _mock_pg(processed=1, skipped=0, has_content=False)
+    crawler = Crawler(CFG, pg_db=pg)
+    fake = FakeDownloader({
+        "https://e/a": DownloadResponse(ok=True, html="<html>x</html>")})
+    _setup(crawler, monkeypatch,
+           [NewsItem(title="A", source_id="a", source_type="rss",
+                     url="https://e/a")],
+           downloader=fake, parser=FakeParser())
+    res = crawler.fetch_all(OutputStyle.POSTGRESQL, with_content=True)
+    assert res["persisted"] == 0 and res["failed"] == 1
+    pg.article_has_content.assert_called_once_with("https://e/a")
+    crawler.stop()
+
+
+def test_persist_settled_cleans_url_for_readback(monkeypatch):
+    pg = _mock_pg(has_content=True)
+    crawler = Crawler(CFG, pg_db=pg)
+    settled = crawler._persist_settled(
+        NewsItem(title="A", source_id="a", url="https://e/a?utm_source=x"),
+        {"processed": 0, "skipped": 0}, OutputStyle.POSTGRESQL)
+    assert settled is True
+    pg.article_has_content.assert_called_once_with("https://e/a")
+    crawler.stop()
+
+
+def test_persist_settled_db_error_returns_false(monkeypatch):
+    pg = _mock_pg()
+    pg.article_has_content.side_effect = RuntimeError("db down")
+    crawler = Crawler(CFG, pg_db=pg)
+    assert crawler._persist_settled(
+        NewsItem(title="A", source_id="a", url="https://e/a"),
+        {"processed": 1, "skipped": 0}, OutputStyle.POSTGRESQL) is False
+    crawler.stop()
+
+
+def test_persist_settled_no_url_guid_readback(monkeypatch):
+    pg = _mock_pg(processed=1)
+    crawler = Crawler(CFG, pg_db=pg)
+    item = NewsItem(title="Inline", source_id="rss-a", source_type="rss",
+                    guid="g1", content="md")
+    pg.article_has_content_by_guid.return_value = False
+    assert crawler._persist_settled(
+        item, {"processed": 1, "skipped": 0},
+        OutputStyle.POSTGRESQL) is False
+    pg.article_has_content_by_guid.assert_called_once_with("rss-a", "g1")
+    pg.article_has_content_by_guid.return_value = True
+    assert crawler._persist_settled(
+        item, {"processed": 0, "skipped": 1},
+        OutputStyle.POSTGRESQL) is True
+    crawler.stop()
+
+
+def test_inline_rss_item_persisted_via_guid_readback(monkeypatch):
+    pg = _mock_pg(processed=1)
+    pg.article_has_content_by_guid.return_value = True
+    crawler = Crawler(CFG, pg_db=pg)
+    item = NewsItem(title="Inline", source_id="rss-a", source_type="rss",
+                    guid="g1", content="**inline md**")
+    _setup(crawler, monkeypatch, [item])
+    res = crawler.fetch_all(OutputStyle.POSTGRESQL, with_content=True)
+    assert res["total"] == 1 and res["persisted"] == 1 and res["failed"] == 0
+    pg.article_has_content_by_guid.assert_called_once_with("rss-a", "g1")
+    assert pg.article_has_content.call_count == 0
+    crawler.stop()

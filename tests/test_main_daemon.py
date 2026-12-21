@@ -519,3 +519,34 @@ def test_grab_one_keeps_with_image_flag_and_immediate_call(monkeypatch):
         "https://e.com/a?utm_source=x", OutputStyle.POSTGRESQL, True)
     assert calls["update"] == (["https://e.com/a"], True, "LocalStorage")
     assert calls["close"] is True
+
+
+@pytest.mark.asyncio
+async def test_daemon_rounds_do_not_poison_shared_stop_event(monkeypatch):
+    """Crawler.stop() in one round must not set scheduler.stop_event."""
+    from news.crawler import Crawler
+
+    class _RoundCrawler(Crawler):
+        def crawl_cycle(self):
+            self._get_main_downloader()
+            return {"success": True, "summary": "ok", "count": 0}
+
+        def update_images(self):
+            self._get_image_downloader()
+            return {"scanned": 0, "downloaded": 0, "failed": 0, "applied": 0}
+
+    monkeypatch.setattr("main.Crawler", _RoundCrawler)
+    daemon = _job_daemon()
+    daemon.config = {
+        "app": {"timezone": "Asia/Shanghai"},
+        "crawler": {"max_workers": 1, "image_max_workers": 1},
+        "storage": {"local": {"data_path": "output"}},
+    }
+    await daemon._crawl_job()
+    await daemon._image_update_job()
+    await daemon._crawl_job()
+    await daemon._image_update_job()
+    assert daemon._scheduler.stop_event.is_set() is False
+    assert len(daemon._scheduler.seen) == 4
+    assert all(c._main_downloader is None and c._image_downloader is None
+               for c in daemon._scheduler.seen)

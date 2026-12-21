@@ -861,21 +861,20 @@ class Crawler:
     ) -> bool:
         if output_style != OutputStyle.POSTGRESQL:
             return True
-        processed = 0
-        if isinstance(persist_result, dict):
-            try:
-                processed = int(persist_result.get("processed", 0) or 0)
-            except (TypeError, ValueError):
-                processed = 0
-        if processed > 0:
-            return True
+        # processed>0 counts batch successes (hotlist conflict skips still
+        # report processed) — always read back the DB to confirm content.
         url = _item_get(item, "url", "") or ""
-        if not url:
-            return False
         try:
-            return bool(self._get_pg_db().article_has_content(url))
+            pg = self._get_pg_db()
+            if url:
+                return bool(pg.article_has_content(clean_url(url)))
+            guid = _item_get(item, "guid", "") or ""
+            if guid:
+                return bool(pg.article_has_content_by_guid(
+                    _item_get(item, "source_id", "") or "", guid))
         except Exception:
             return False
+        return False
 
     def enrich_content(self, *items) -> None:
         """Fill missing article bodies (no analyze, no persist, no images)."""
@@ -1290,7 +1289,7 @@ class Crawler:
         return "", last_error
 
     def _on_image_download_done(
-        self, state, cond, key_results, key_futures, key, entry,
+        self, state, cond, key_results, key, entry,
         storage, dl_fut,
     ) -> None:
         result = {"saved_path": "", "error": "stopped", "stopped": True}
@@ -1332,9 +1331,6 @@ class Crawler:
         finally:
             with cond:
                 key_results[key] = result
-                fut = key_futures.get(key)
-                if fut is not None and not fut.done():
-                    fut.set_result(result)
                 state["pending"] -= 1
                 cond.notify_all()
 
@@ -1469,7 +1465,6 @@ class Crawler:
         cond = threading.Condition()
         state = {"pending": 0, "cancelled": False}
         key_results: Dict[tuple, dict] = {}
-        key_futures: Dict[tuple, Future] = {}
         key_entries: Dict[tuple, dict] = {}
         for url, entry in candidates.items():
             key = (id(storage), entry["target_dir"], url)
@@ -1482,7 +1477,6 @@ class Crawler:
                 if state["cancelled"]:
                     break
                 state["pending"] += 1
-            key_futures[key] = Future()
             try:
                 dl_fut = downloader.submit(DownloadRequest(
                     url=entry["url"], kind="image",
@@ -1494,7 +1488,7 @@ class Crawler:
                     ok=False, error=str(e) or "submit failed"))
             dl_fut.add_done_callback(
                 lambda f, k=key, e=entry: self._on_image_download_done(
-                    state, cond, key_results, key_futures, k, e, storage, f))
+                    state, cond, key_results, k, e, storage, f))
 
         with cond:
             while state["pending"] > 0 and not state["cancelled"]:

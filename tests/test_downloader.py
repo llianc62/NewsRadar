@@ -123,3 +123,48 @@ def test_import_downloader_does_not_import_crawl4ai():
         cwd=str(root),
     )
     assert out.strip() == b"False"
+
+
+def test_stop_does_not_set_shared_event_and_shared_event_still_stops():
+    shared = threading.Event()
+    d = Downloader({}, max_workers=1, stop_event=shared)
+    try:
+        d.stop()
+        assert not shared.is_set()
+        r = d.submit(DownloadRequest(url="https://e.com/a", kind="image")).result(timeout=1)
+        assert not r.ok and r.error == "stopped"
+    finally:
+        d.close()
+
+    shared2 = threading.Event()
+    d2 = Downloader({}, max_workers=1, stop_event=shared2)
+    try:
+        shared2.set()
+        r2 = d2.submit(DownloadRequest(url="https://e.com/a", kind="image")).result(timeout=1)
+        assert not r2.ok and r2.error == "stopped"
+    finally:
+        d2.close()
+
+
+def test_shared_stop_event_interrupts_http_retry_backoff(monkeypatch):
+    shared = threading.Event()
+    calls = {"n": 0}
+
+    def fake_get(self, url, **kw):
+        calls["n"] += 1
+        raise __import__("requests").RequestException("boom")
+
+    monkeypatch.setattr("news.downloader.requests.Session.get", fake_get)
+    d = Downloader({"crawler": {"timeout": 5}}, max_workers=1,
+                   stop_event=shared)
+    try:
+        fut = d.submit(DownloadRequest(url="https://e.com/a", kind="html"))
+        time.sleep(0.1)
+        t0 = time.monotonic()
+        shared.set()
+        r = fut.result(timeout=2)
+        assert not r.ok and r.error == "stopped"
+        assert time.monotonic() - t0 < 1.0
+        assert calls["n"] == 1
+    finally:
+        d.close()

@@ -3059,6 +3059,24 @@ class PostgreSQL:
                 )
                 return cur.fetchone() is not None
 
+    def article_has_content_by_guid(self, source_id: str, guid: str) -> bool:
+        """Check whether an article with ``(source_id, guid)`` has content.
+
+        Used for no-URL RSS inline items, whose identity is (source_id, guid).
+        """
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """SELECT 1 FROM news_articles
+                       WHERE source_id = %s
+                         AND guid = %s
+                         AND content IS NOT NULL
+                         AND content != ''
+                       LIMIT 1""",
+                    (source_id, guid),
+                )
+                return cur.fetchone() is not None
+
     def mark_failure_completed(self, task_id: int) -> None:
         """Mark a failed task as successfully retried."""
         with self.get_conn() as conn:

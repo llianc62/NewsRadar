@@ -8,7 +8,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from news.crawler import Crawler, OutputStyle
-from news.downloader import DownloadResponse
+from news.downloader import DownloadRequest, DownloadResponse
 from news.models import NewsItem
 
 
@@ -353,3 +353,36 @@ def test_getter_racing_stop_shuts_down_created_downloader(monkeypatch):
     assert not t.is_alive()
     assert stops == ["stop"]
     assert c._main_downloader is None
+
+
+def test_crawler_stop_does_not_set_shared_stop_event():
+    shared = threading.Event()
+    c = _make_crawler(stop_event=shared)
+    main_dl = c._get_main_downloader()
+    image_dl = c._get_image_downloader()
+
+    c.stop()
+
+    assert shared.is_set() is False
+    assert c._main_downloader is None and c._image_downloader is None
+    for dl in (main_dl, image_dl):
+        r = dl.submit(DownloadRequest(
+            url="https://e/a", kind="html")).result(timeout=1)
+        assert not r.ok and r.error == "stopped"
+
+
+def test_shared_stop_event_survives_multiple_daemon_rounds():
+    shared = threading.Event()
+    for _ in range(2):
+        c = _make_crawler(stop_event=shared)
+        c._get_main_downloader()
+        c.stop()
+        assert shared.is_set() is False
+    # a later round sharing the same event still gets a live Downloader
+    c = _make_crawler(stop_event=shared)
+    dl = c._get_main_downloader()
+    r = dl.submit(DownloadRequest(
+        url="not-a-url", kind="html")).result(timeout=1)
+    assert not r.ok and r.error.startswith("invalid url")
+    c.stop()
+    assert shared.is_set() is False

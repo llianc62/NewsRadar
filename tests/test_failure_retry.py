@@ -351,6 +351,20 @@ class TestArticleHasContent:
         assert call_args[1][0] == "https://example.com/test"
 
 
+    def test_article_has_content_by_guid_checks_sql(self, pg_db, mock_conn_cursor):
+        mock_conn_cursor.fetchone.return_value = [1]
+        assert pg_db.article_has_content_by_guid("rss-a", "g1") is True
+        call_args = mock_conn_cursor.execute.call_args[0]
+        sql, params = call_args[0], call_args[1]
+        assert "source_id = %s" in sql and "guid = %s" in sql
+        assert "content IS NOT NULL" in sql and "content != ''" in sql
+        assert params == ("rss-a", "g1")
+
+    def test_article_has_content_by_guid_false(self, pg_db, mock_conn_cursor):
+        mock_conn_cursor.fetchone.return_value = None
+        assert pg_db.article_has_content_by_guid("rss-a", "missing") is False
+
+
 class TestMarkFailureCompleted:
     """Tests for PostgreSQL.mark_failure_completed."""
 

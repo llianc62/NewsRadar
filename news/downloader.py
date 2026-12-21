@@ -132,12 +132,12 @@ class _WafLane:
         self._worker_thread.start()
 
     def _stopping(self) -> bool:
-        return self._stopped or self._downloader._stop_event.is_set()
+        return self._stopped or self._downloader._stopping()
 
     def submit(self, request: DownloadRequest, fut: Future) -> None:
         error = ""
         with self._lock:
-            if self._stopped or self._downloader._stop_event.is_set():
+            if self._stopped or self._downloader._stopping():
                 error = "stopped"
             elif self.status == "failed":
                 error = f"browser lane start failed: {self.start_error}"
@@ -329,7 +329,7 @@ class _WafLane:
         if self._last_request_ts:
             wait = interval - (now - self._last_request_ts) + random.uniform(0, 1)
             if wait > 0:
-                _sleep_interruptible(wait, self._downloader._stop_event)
+                self._downloader._wait(wait)
         self._last_request_ts = time.monotonic()
 
     def _recycle_browser(self) -> None:
@@ -398,9 +398,11 @@ class Downloader:
         self._kind = kind
         self._max_workers = max(1, int(max_workers))
         self._timeout = float(crawler_cfg.get("timeout", 30))
-        self._stop_event = (
-            stop_event if stop_event is not None else threading.Event()
-        )
+        # stop() only sets the private event; an injected/shared event
+        # (e.g. daemon scheduler.stop_event) is read-only so stopping one
+        # Crawler round never poisons subsequent rounds.
+        self._own_stop_event = threading.Event()
+        self._shared_stop_event = stop_event
         self._waf_domains = (
             set(waf_domains) if waf_domains is not None
             else set(_WAF_DOMAINS)
@@ -412,6 +414,27 @@ class Downloader:
         self._lanes: Dict[str, _WafLane] = {}
         self._session: Optional[requests.Session] = None
         self._stopped = False
+
+    # ── Stop state ──────────────────────────────────────────────────
+
+    def _stopping(self) -> bool:
+        return (
+            self._own_stop_event.is_set()
+            or (self._shared_stop_event is not None
+                and self._shared_stop_event.is_set())
+        )
+
+    def _wait(self, seconds: float) -> None:
+        """Sleep up to *seconds*, waking on private or shared stop."""
+        if self._shared_stop_event is None:
+            _sleep_interruptible(seconds, self._own_stop_event)
+            return
+        deadline = time.monotonic() + max(0.0, seconds)
+        while not self._stopping():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            self._own_stop_event.wait(min(remaining, 0.05))
 
     # ── Routing seam ────────────────────────────────────────────────
 
@@ -436,7 +459,7 @@ class Downloader:
         fut: Future = Future()
         url = (request.url or "").strip()
         with self._lock:
-            if self._stopped or self._stop_event.is_set():
+            if self._stopped or self._stopping():
                 fut.set_result(DownloadResponse(ok=False, error="stopped"))
                 return fut
             if url.startswith("//"):
@@ -468,7 +491,7 @@ class Downloader:
             if self._stopped:
                 return
             self._stopped = True
-            self._stop_event.set()
+            self._own_stop_event.set()
             lanes = list(self._lanes.values())
             for _ in range(len(self._workers)):
                 self._seq += 1
@@ -556,7 +579,7 @@ class Downloader:
                 return
             if fut.done():
                 continue
-            if self._stop_event.is_set():
+            if self._stopping():
                 fut.set_result(DownloadResponse(ok=False, error="stopped"))
                 continue
             try:
@@ -582,7 +605,7 @@ class Downloader:
         headers = {"Referer": request.referer} if request.referer else None
         last_error = "HTTP request failed"
         for attempt in range(1, MAX_IMMEDIATE_RETRIES + 1):
-            if self._stop_event.is_set():
+            if self._stopping():
                 return DownloadResponse(ok=False, error="stopped")
             try:
                 resp = session.get(url, timeout=self._timeout, headers=headers)
@@ -591,10 +614,10 @@ class Downloader:
                 last_error = str(e)
                 if attempt == MAX_IMMEDIATE_RETRIES:
                     break
-                # 2s, 4s backoff — interruptible by stop
-                _sleep_interruptible(2 ** attempt, self._stop_event)
+                # 2s, 4s backoff — interruptible by private or shared stop
+                self._wait(2 ** attempt)
                 continue
-            if self._stop_event.is_set():
+            if self._stopping():
                 return DownloadResponse(ok=False, error="stopped")
             if request.kind == "image":
                 resp_headers = getattr(resp, "headers", None) or {}
@@ -604,6 +627,6 @@ class Downloader:
                     content_type=resp_headers.get("Content-Type", ""),
                 )
             return DownloadResponse(ok=True, html=resp.text)
-        if self._stop_event.is_set():
+        if self._stopping():
             return DownloadResponse(ok=False, error="stopped")
         return DownloadResponse(ok=False, error=last_error)
