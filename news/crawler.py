@@ -29,7 +29,7 @@ from news.parser import registry as parser
 from news.models import NewsData, NewsItem
 from news.downloader import (
     DownloadRequest, DownloadResponse, Downloader,
-    PRIORITY_HIGH, PRIORITY_LOW,
+    HostChannelPolicy, PRIORITY_HIGH, PRIORITY_LOW, _WAF_DOMAINS,
 )
 from storage.files import FileStorage, LocalStorage, S3Storage
 from utils import (
@@ -53,14 +53,16 @@ class OutputStyle(Enum):
 
 
 class _MainArticle:
-    __slots__ = ("item", "task_id", "state", "error", "persist_error",
-                 "persist_attempted")
+    __slots__ = ("item", "task_id", "state", "error", "error_kind", "type",
+                 "persist_error", "persist_attempted")
 
     def __init__(self, item: Any, task_id: Optional[int] = None):
         self.item = item
         self.task_id = task_id
         self.state = "new"  # new -> wait -> parse -> persisted/failed/stopped
         self.error = ""
+        self.error_kind = ""
+        self.type = "http"
         self.persist_error = False
         self.persist_attempted = False
 
@@ -103,8 +105,6 @@ def _image_filename(url: str, content_type: str) -> str:
     return f"{root}{fext}"
 
 
-_WAF_DOMAINS: frozenset[str] = frozenset({"xueqiu.com", "huxiu.com", "juejin.cn", "36kr.com"})
-
 _DB_KEY_DATE_RE = re.compile(r"(\d{4}-\d{2}-\d{2})")
 
 
@@ -135,8 +135,13 @@ class Crawler:
         config: dict,
         pg_db: Any = None,
         stop_event: Optional[threading.Event] = None,
+        host_policy: Optional[HostChannelPolicy] = None,
     ):
         self._config = config
+        self._host_policy = (
+            host_policy if host_policy is not None
+            else HostChannelPolicy(seed_domains=_WAF_DOMAINS)
+        )
 
         # 关闭信号（daemon 注入）：worker 线程在各检查点协作退出。
         # None = 独立脚本，无关闭语义。
@@ -335,7 +340,8 @@ class Crawler:
             if self._main_downloader is None:
                 self._main_downloader = Downloader(
                     self._config, max_workers=self.max_workers, kind="html",
-                    waf_domains=_WAF_DOMAINS, stop_event=self._stop_event,
+                    stop_event=self._stop_event,
+                    host_policy=self._host_policy,
                 )
             return self._main_downloader
 
@@ -355,6 +361,34 @@ class Crawler:
     # Public API
     # ═══════════════════════════════════════════════════════════════════
 
+    # ── Escalation helpers (shared by fetch / enrich / main batch) ──
+
+    def _initial_type(self, url: str) -> str:
+        return "browser" if self._host_policy.is_browser_first(url) else "http"
+
+    def _parse_with_quality(
+        self, source_id: str, html: str, url: str,
+    ) -> Tuple[Optional[dict], str]:
+        result = self.parser.parse(source_id, html, url)
+        if result is None or not ((result.get("markdown") or "").strip()):
+            return None, "parse_empty"
+        return result, ""
+
+    def _should_escalate(self, current_type: str, error_kind: str) -> bool:
+        return (
+            current_type == "http"
+            and error_kind in ("waf_challenge", "parse_empty")
+        )
+
+    def _note_type_failure(
+        self, url: str, current_type: str, error_kind: str,
+    ) -> None:
+        if error_kind == "waf_challenge":
+            self._host_policy.mark_browser_first(url)
+        elif (error_kind == "browser_start_failed"
+              and current_type == "browser"):
+            self._host_policy.clear_browser_first(url)
+
     def _fetch_parse_item(self, url: str) -> NewsItem:
         """Download + parse a single URL with the main Downloader."""
         if self._stopping():
@@ -368,19 +402,32 @@ class Crawler:
             url=url,
         )
         downloader = self._get_main_downloader()
-        try:
-            resp = downloader.submit(
-                DownloadRequest(url=url, kind="html", priority=PRIORITY_HIGH)
-            ).result()
-        except Exception as e:
-            raise RuntimeError(f"页面下载失败: {e}") from e
-        if not resp.ok:
-            raise RuntimeError(f"页面下载失败: {resp.error or 'unknown error'}")
-        result = self.parser.parse(item.source_id, resp.html, url)
-        if not result:
-            raise Exception(f"无法提取页面正文内容: {url}")
-        self._apply_parse_result(item, result)
-        return item
+        current_type = self._initial_type(url)
+        while True:
+            try:
+                resp = downloader.submit(DownloadRequest(
+                    url=url, kind="html", priority=PRIORITY_HIGH,
+                    type=current_type,
+                )).result()
+            except Exception as e:
+                raise RuntimeError(f"页面下载失败: {e}") from e
+            if not resp.ok:
+                kind = resp.error_kind or "unknown"
+                self._note_type_failure(url, current_type, kind)
+                if self._should_escalate(current_type, kind):
+                    current_type = "browser"
+                    continue
+                raise RuntimeError(
+                    f"页面下载失败: {resp.error or 'unknown error'}")
+            result, _ = self._parse_with_quality(
+                item.source_id, resp.html, url)
+            if result is None:
+                if self._should_escalate(current_type, "parse_empty"):
+                    current_type = "browser"
+                    continue
+                raise Exception(f"无法提取页面正文内容: {url}")
+            self._apply_parse_result(item, result)
+            return item
 
     def fetch(
         self,
@@ -524,7 +571,19 @@ class Crawler:
             f"=== Fetch complete: {result['total']} items "
             f"(persisted={result['persisted']}, failed={result['failed']}) ==="
         )
+        self._print_failure_kinds(batch.articles)
         return result
+
+    def _print_failure_kinds(self, articles: List[_MainArticle]) -> None:
+        counts: Dict[str, int] = {}
+        for art in articles:
+            if art.state == "failed":
+                kind = art.error_kind or "unknown"
+                counts[kind] = counts.get(kind, 0) + 1
+        if counts:
+            summary = ", ".join(
+                f"{k}={counts[k]}" for k in sorted(counts, key=counts.get, reverse=True))
+            print(f"[Crawler] Failure kinds: {summary}")
 
     # ═══════════════════════════════════════════════════════════════════
     # Internal — dict <-> NewsItem boundary helpers
@@ -645,6 +704,7 @@ class Crawler:
                     if batch.cancelled:
                         art.state = "stopped"
                         continue
+                    art.type = self._initial_type(url)
                     batch.pending += 1
                     art.state = "wait"
                 if downloader is None:
@@ -660,11 +720,13 @@ class Crawler:
                         continue
                 try:
                     fut = downloader.submit(DownloadRequest(
-                        url=url, kind="html", priority=PRIORITY_HIGH))
+                        url=url, kind="html", priority=PRIORITY_HIGH,
+                        type=art.type))
                 except Exception as e:
                     fut = Future()
                     fut.set_result(DownloadResponse(
-                        ok=False, error=str(e) or "submit failed"))
+                        ok=False, error=str(e) or "submit failed",
+                        error_kind="unknown"))
                 fut.add_done_callback(
                     lambda f, a=art: self._on_main_download_done(
                         batch, a, f, is_retry))
@@ -719,19 +781,29 @@ class Crawler:
                         art.state = "stopped"
                     return
                 art.state = "parse"
-            if not resp.ok:
-                self._handle_main_failure(
-                    batch, art, resp.error or "HTML download failed", is_retry)
-                return
             item = art.item
-            result = self.parser.parse(
-                _item_get(item, "source_id", "") or "", resp.html,
-                _item_get(item, "url", "") or "",
-            )
-            if not result:
-                print(f"[Crawler] No content extracted: {_item_get(item, 'url', '')}")
+            url = _item_get(item, "url", "") or ""
+            if not resp.ok:
+                kind = resp.error_kind or "unknown"
+                if self._should_escalate(art.type, kind):
+                    self._resubmit_main_browser(batch, art, is_retry, kind)
+                    return
+                self._note_type_failure(url, art.type, kind)
                 self._handle_main_failure(
-                    batch, art, "No content extracted", is_retry)
+                    batch, art, resp.error or "HTML download failed",
+                    kind, is_retry)
+                return
+            result, _ = self._parse_with_quality(
+                _item_get(item, "source_id", "") or "", resp.html, url)
+            if result is None:
+                if self._should_escalate(art.type, "parse_empty"):
+                    self._resubmit_main_browser(
+                        batch, art, is_retry, "parse_empty")
+                    return
+                print(f"[Crawler] No content extracted: {url}")
+                self._note_type_failure(url, art.type, "parse_empty")
+                self._handle_main_failure(
+                    batch, art, "No content extracted", "parse_empty", is_retry)
                 return
             self._apply_parse_result(item, result)
             self._finish_parsed_article(batch, art, is_retry)
@@ -747,8 +819,39 @@ class Crawler:
                 batch.pending -= 1
                 batch.cond.notify_all()
 
-    def _handle_main_failure(self, batch, art, error: str, is_retry: bool) -> None:
+    def _resubmit_main_browser(
+        self, batch, art, is_retry: bool, error_kind: str,
+    ) -> None:
+        """Five-step browser resubmit: state/pending under cond, submit unlocked."""
+        url = _item_get(art.item, "url", "") or ""
+        with batch.cond:
+            if batch.cancelled or self._stopping():
+                if art.state in ("wait", "parse"):
+                    art.state = "stopped"
+                return
+            self._note_type_failure(url, art.type, error_kind)
+            art.type = "browser"
+            art.state = "wait"
+            batch.pending += 1
+        try:
+            downloader = self._get_main_downloader()
+            fut = downloader.submit(DownloadRequest(
+                url=url, kind="html", priority=PRIORITY_HIGH,
+                type="browser"))
+        except Exception as e:
+            fut = Future()
+            fut.set_result(DownloadResponse(
+                ok=False, error=str(e) or "submit failed",
+                error_kind="unknown"))
+        fut.add_done_callback(
+            lambda f, a=art: self._on_main_download_done(
+                batch, a, f, is_retry))
+
+    def _handle_main_failure(
+        self, batch, art, error: str, error_kind: str, is_retry: bool,
+    ) -> None:
         art.error = error
+        art.error_kind = error_kind
         if self._stopping():
             with batch.lock:
                 if art.state != "persisted":
@@ -758,14 +861,14 @@ class Crawler:
             if art.task_id is not None:
                 try:
                     self._get_pg_db().mark_failure_retried(
-                        art.task_id, error=error)
+                        art.task_id, error=error, error_kind=error_kind)
                 except Exception as e:
                     print(f"[Crawler] mark_failure_retried error: {e}")
             with batch.lock:
                 if art.state != "persisted":
                     art.state = "failed"
             return
-        self._record_content_fetch_failure(art.item, error)
+        self._record_content_fetch_failure(art.item, error, error_kind)
         if batch.analyze:
             try:
                 self._analyze_items([art.item])
@@ -824,6 +927,9 @@ class Crawler:
             art.persist_error = True
             art.error = str(e) or "persist failed"
             print(f"[Crawler] persist error: {e}")
+            if art.task_id is None:
+                self._record_content_fetch_failure(
+                    art.item, art.error, "persist_failed")
             with batch.lock:
                 if not batch.cancelled:
                     art.state = "failed"
@@ -846,15 +952,20 @@ class Crawler:
                     print(f"[Crawler] mark_failure_completed error: {e}")
         else:
             art.error = "persist did not write content"
+            art.error_kind = "persist_failed"
             with batch.lock:
                 if not batch.cancelled:
                     art.state = "failed"
             if art.task_id is not None:
                 try:
                     self._get_pg_db().mark_failure_retried(
-                        art.task_id, error="persist did not write content")
+                        art.task_id, error="persist did not write content",
+                        error_kind="persist_failed")
                 except Exception as e:
                     print(f"[Crawler] mark_failure_retried error: {e}")
+            else:
+                self._record_content_fetch_failure(
+                    art.item, "persist did not write content", "persist_failed")
 
     def _persist_settled(
         self, item: Any, persist_result: Any, output_style: OutputStyle,
@@ -898,7 +1009,37 @@ class Crawler:
         cond = threading.Condition()
         state = {"pending": 0, "cancelled": False}
 
-        def on_done(item, raw, fut):
+        def _deliver_failure(item, raw, error, kind, current_type):
+            with cond:
+                if state["cancelled"] or self._stopping():
+                    return
+                self._note_type_failure(item.url, current_type, kind)
+                can_escalate = self._should_escalate(current_type, kind)
+                if can_escalate:
+                    state["pending"] += 1
+            if can_escalate:
+                _submit(item, raw, "browser")
+                return
+            self._record_content_fetch_failure(item, error, kind)
+
+        def _submit(item, raw, req_type):
+            with cond:
+                if state["cancelled"] or self._stopping():
+                    state["pending"] -= 1
+                    cond.notify_all()
+                    return
+            try:
+                fut = downloader.submit(DownloadRequest(
+                    url=item.url, kind="html", priority=PRIORITY_HIGH,
+                    type=req_type))
+            except Exception as e:
+                fut = Future()
+                fut.set_result(DownloadResponse(
+                    ok=False, error=str(e) or "submit failed"))
+            fut.add_done_callback(
+                lambda f, it=item, r=raw, t=req_type: on_done(it, r, f, t))
+
+        def on_done(item, raw, fut, current_type):
             try:
                 with cond:
                     if state["cancelled"]:
@@ -907,19 +1048,25 @@ class Crawler:
                     resp = fut.result()
                 except Exception as e:
                     resp = DownloadResponse(ok=False, error=str(e))
-                if self._stopping() or resp.error == "stopped":
+                with cond:
+                    if state["cancelled"] or self._stopping():
+                        return
+                if resp.error == "stopped":
                     return
                 if not resp.ok:
-                    self._record_content_fetch_failure(
-                        item, resp.error or "HTML download failed")
+                    _deliver_failure(
+                        item, raw, resp.error or "HTML download failed",
+                        resp.error_kind or "unknown", current_type)
                     return
-                result = self.parser.parse(
+                result, _ = self._parse_with_quality(
                     _item_get(item, "source_id", "") or "", resp.html,
                     _item_get(item, "url", "") or "",
                 )
-                if not result:
+                if result is None:
                     print(f"[Crawler] No content extracted: {_item_get(item, 'url', '')}")
-                    self._record_content_fetch_failure(item, "No content extracted")
+                    _deliver_failure(
+                        item, raw, "No content extracted", "parse_empty",
+                        current_type)
                     return
                 self._apply_parse_result(item, result)
                 if isinstance(raw, dict):
@@ -937,15 +1084,7 @@ class Crawler:
                     state["cancelled"] = True
                     break
                 state["pending"] += 1
-            try:
-                fut = downloader.submit(DownloadRequest(
-                    url=item.url, kind="html", priority=PRIORITY_HIGH))
-            except Exception as e:
-                fut = Future()
-                fut.set_result(DownloadResponse(
-                    ok=False, error=str(e) or "submit failed"))
-            fut.add_done_callback(
-                lambda f, it=item, r=raw: on_done(it, r, f))
+            _submit(item, raw, self._initial_type(item.url))
 
         with cond:
             while state["pending"] > 0 and not state["cancelled"]:
@@ -1157,7 +1296,7 @@ class Crawler:
     # Failure Task Recorder
     # ═══════════════════════════════════════════════════════════════════
     def _record_content_fetch_failure(
-        self, item: Any, error: str,
+        self, item: Any, error: str, error_kind: str = "unknown",
     ) -> None:
         """Record a failed content fetch to the ``failed_tasks`` table."""
         url = _item_get(item, "url", "") or ""
@@ -1172,6 +1311,7 @@ class Crawler:
             "mobile_url": _item_get(item, "mobile_url", "") or "",
             "published_at": _item_get(item, "published_at", "") or "",
             "error": error,
+            "error_kind": error_kind,
         }
         try:
             pg = self._get_pg_db()
@@ -1292,7 +1432,8 @@ class Crawler:
         self, state, cond, key_results, key, entry,
         storage, dl_fut,
     ) -> None:
-        result = {"saved_path": "", "error": "stopped", "stopped": True}
+        result = {"saved_path": "", "error": "stopped", "stopped": True,
+                  "error_kind": "stopped"}
         try:
             with cond:
                 cancelled = state["cancelled"]
@@ -1306,28 +1447,32 @@ class Crawler:
                     with cond:
                         state["cancelled"] = True
                     result = {"saved_path": "", "error": "stopped",
-                              "stopped": True}
+                              "stopped": True, "error_kind": "stopped"}
                 elif not resp.ok:
                     result = {
                         "saved_path": "",
                         "error": resp.error or "Image download failed",
                         "stopped": False,
+                        "error_kind": resp.error_kind or "unknown",
                     }
                 else:
                     saved_path, error = self._save_image_response(
                         storage, resp, entry["target_dir"], entry["url"])
                     if saved_path:
                         result = {"saved_path": saved_path, "error": "",
-                                  "stopped": False}
+                                  "stopped": False, "error_kind": ""}
                     else:
                         result = {
                             "saved_path": "",
                             "error": error or "Image save failed",
                             "stopped": False,
+                            "error_kind": (
+                                "stopped" if error == "stopped"
+                                else "image_save_failed"),
                         }
         except Exception as e:
             result = {"saved_path": "", "error": str(e) or "image error",
-                      "stopped": False}
+                      "stopped": False, "error_kind": "unknown"}
         finally:
             with cond:
                 key_results[key] = result
@@ -1506,14 +1651,18 @@ class Crawler:
 
         saved_by_url: Dict[str, str] = {}
         failed_error_by_url: Dict[str, str] = {}
+        failed_kind_by_url: Dict[str, str] = {}
         for key, entry in key_entries.items():
             res = key_results.get(key) or {
-                "saved_path": "", "error": "no result", "stopped": False}
+                "saved_path": "", "error": "no result", "stopped": False,
+                "error_kind": "unknown"}
             if res.get("saved_path"):
                 saved_by_url[entry["url"]] = res["saved_path"]
             else:
                 failed_error_by_url[entry["url"]] = (
                     res.get("error") or "Image download failed")
+                failed_kind_by_url[entry["url"]] = (
+                    res.get("error_kind") or "unknown")
         downloaded = len(saved_by_url)
         failed = len(failed_error_by_url)
 
@@ -1569,7 +1718,8 @@ class Crawler:
                         pg.mark_failure_retried(
                             task_id,
                             error=failed_error_by_url.get(
-                                url, "Image download failed"))
+                                url, "Image download failed"),
+                            error_kind=failed_kind_by_url.get(url, "unknown"))
                     except Exception as e:
                         print(f"[Crawler] mark_failure_retried error: {e}")
             elif url not in saved_by_url:
@@ -1577,6 +1727,9 @@ class Crawler:
                     "url": url,
                     "target_dir": entry["target_dir"],
                     "article_url": entry["referer"],
+                    "error": failed_error_by_url.get(
+                        url, "Image download failed"),
+                    "error_kind": failed_kind_by_url.get(url, "unknown"),
                 }
                 try:
                     pg.record_failure("image_download", context, self.max_retry)
@@ -1622,6 +1775,7 @@ class Crawler:
                 "mobile_url": row.get("mobile_url", ""),
                 "published_at": row.get("published_at", ""),
                 "error": "backfill: content missing",
+                "error_kind": "backfill_missing",
             }
             try:
                 task_id = pg.record_failure(
@@ -1963,6 +2117,7 @@ class Crawler:
                     1 for a in batch.articles if a.persist_attempted)
                 result["content_success"] = sum(
                     1 for a in batch.articles if a.state == "persisted")
+                self._print_failure_kinds(batch.articles)
             except Exception as e:
                 print(f"[Crawler] Content retry error (non-fatal): {e}")
 

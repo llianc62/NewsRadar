@@ -106,8 +106,8 @@ class FakePg:
         self.recorded.append((task_type, context, max_retry))
         return len(self.recorded)
 
-    def mark_failure_retried(self, task_id, error=""):
-        self.retried.append((task_id, error))
+    def mark_failure_retried(self, task_id, error="", error_kind=""):
+        self.retried.append((task_id, error, error_kind))
 
     def mark_failure_completed(self, task_id):
         self.completed.append(task_id)
@@ -292,15 +292,35 @@ def test_update_images_due_task_failure_marks_retried_real_error(monkeypatch):
     c = _crawler(pg)
     storage = FakeStorage()
     fake = FakeImageDownloader({
-        url: DownloadResponse(ok=False, error="HTTP 500"),
+        url: DownloadResponse(ok=False, error="HTTP 500", error_kind="http_5xx"),
     })
     monkeypatch.setattr(c, "_get_image_downloader", lambda: fake)
     res = c.update_images(image_storage=storage)
 
     assert res == {"scanned": 1, "downloaded": 0, "failed": 1, "applied": 0}
-    assert pg.retried == [(30, "HTTP 500")]
+    assert pg.retried == [(30, "HTTP 500", "http_5xx")]
     assert pg.completed == [] and pg.recorded == []
     assert pg.applications == []
+    c.stop()
+
+
+def test_update_images_due_task_proxy_error_propagates_kind(monkeypatch):
+    url = "https://cdn/proxy-fail.jpg"
+    pg = FakePg(
+        scan_rows=[],
+        due=[{"id": 60, "context": {
+            "url": url, "target_dir": "news/2026-12-12/images",
+            "article_url": "https://e/a"}}],
+    )
+    c = _crawler(pg)
+    fake = FakeImageDownloader({
+        url: DownloadResponse(ok=False, error="proxy down",
+                              error_kind="proxy_error"),
+    })
+    monkeypatch.setattr(c, "_get_image_downloader", lambda: fake)
+    res = c.update_images(image_storage=FakeStorage())
+    assert res["failed"] == 1
+    assert pg.retried == [(60, "proxy down", "proxy_error")]
     c.stop()
 
 
@@ -356,13 +376,14 @@ def test_update_images_due_task_invalid_url_marks_retried_with_error(monkeypatch
     c = _crawler(pg)
     fake = FakeImageDownloader({
         "article.coverUrl": DownloadResponse(
-            ok=False, error="invalid url: article.coverUrl"),
+            ok=False, error="invalid url: article.coverUrl",
+            error_kind="invalid_url"),
     })
     monkeypatch.setattr(c, "_get_image_downloader", lambda: fake)
     res = c.update_images(image_storage=FakeStorage())
     assert res["failed"] == 1 and res["applied"] == 0
     assert fake.requests[0].url == "article.coverUrl"
-    assert pg.retried == [(50, "invalid url: article.coverUrl")]
+    assert pg.retried == [(50, "invalid url: article.coverUrl", "invalid_url")]
     c.stop()
 
 
@@ -384,7 +405,34 @@ def test_update_images_save_failure_records_failure(monkeypatch):
     assert pg.recorded and pg.recorded[0][0] == "image_download"
     ctx = pg.recorded[0][1]
     assert ctx["url"] == url and ctx["article_url"] == "https://e/a"
+    assert ctx["error_kind"] == "image_save_failed" and ctx["error"]
     assert pg.completed == [] and pg.applications == []
+    c.stop()
+
+
+def test_update_images_due_task_save_failure_marks_image_save_failed(monkeypatch):
+    url = "https://cdn/due-save-fail.jpg"
+    pg = FakePg(
+        scan_rows=[],
+        due=[{"id": 70, "context": {
+            "url": url, "target_dir": "news/2026-12-12/images",
+            "article_url": "https://e/a"}}],
+    )
+    c = _crawler(pg)
+    storage = FakeStorage(fail_save=True)
+    fake = FakeImageDownloader({
+        url: DownloadResponse(ok=True, content=b"img",
+                              content_type="image/jpeg"),
+    })
+    monkeypatch.setattr(c, "_get_image_downloader", lambda: fake)
+    monkeypatch.setattr("news.crawler.time.sleep", lambda s: None)
+    res = c.update_images(image_storage=storage)
+
+    assert res["failed"] == 1
+    assert pg.retried and pg.retried[0][0] == 70
+    assert pg.retried[0][2] == "image_save_failed"
+    assert pg.retried[0][1]
+    assert pg.completed == []
     c.stop()
 
 

@@ -19,6 +19,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
 
 import yaml
 
@@ -101,6 +102,30 @@ def _clamp_workers(value: Any, default: int) -> int:
         return default
 
 
+def _normalize_proxy_bypass_hosts(value: Any) -> List[str]:
+    """Normalize ``proxy_bypass_hosts``: lowercase hostnames, no scheme/port/www."""
+    default = ["csrc.gov.cn"]
+    if not isinstance(value, list):
+        return default
+    hosts: List[str] = []
+    for item in value:
+        if not isinstance(item, str):
+            continue
+        raw = item.strip()
+        if not raw:
+            continue
+        if "://" in raw:
+            host = urlparse(raw).hostname or ""
+        else:
+            host = raw.split("/", 1)[0].split(":", 1)[0]
+        host = host.strip().lower()
+        if host.startswith("www."):
+            host = host[4:]
+        if host and host not in hosts:
+            hosts.append(host)
+    return hosts
+
+
 def _load_crawler_config(raw: Dict) -> Dict:
     crawler = raw.get("crawler", {})
     return {
@@ -118,6 +143,8 @@ def _load_crawler_config(raw: Dict) -> Dict:
         "timeout": crawler.get("timeout", 30),
         "waf_request_interval": crawler.get("waf_request_interval", 3),
         "retry_backoff_base_minutes": crawler.get("retry_backoff_base_minutes", 60),
+        "proxy_bypass_hosts": _normalize_proxy_bypass_hosts(
+            crawler.get("proxy_bypass_hosts", ["csrc.gov.cn"])),
         "newsnow": _load_newsnow_config(raw),
         "rss": _load_rss_config(raw),
     }

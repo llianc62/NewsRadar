@@ -3090,21 +3090,31 @@ class PostgreSQL:
                     (task_id,),
                 )
 
-    def mark_failure_retried(self, task_id: int, error: str = "") -> None:
+    def mark_failure_retried(
+        self, task_id: int, error: str = "", error_kind: str = "",
+    ) -> None:
         """Increment retry_times and set last_retry.
 
         If retry_times reaches max_retry after increment, set status to
-        ``'failed'`` (permanent).
+        ``'failed'`` (permanent). ``error_kind`` is merged only when
+        non-empty, so legacy callers don't clear an existing kind.
         """
+        context_merge = (
+            "COALESCE(context, '{}'::jsonb) "
+            "|| jsonb_build_object('error', %s)")
+        params: Tuple[Any, ...] = (error,)
+        if error_kind:
+            context_merge += " || jsonb_build_object('error_kind', %s)"
+            params = (error, error_kind)
+        params = params + (task_id,)
         with self.get_conn() as conn:
             with conn.cursor() as cur:
                 cur.execute(
-                    """UPDATE failed_tasks
+                    f"""UPDATE failed_tasks
                        SET retry_times = retry_times + 1,
                            last_retry = NOW(),
                            updated_at = NOW(),
-                           context = COALESCE(context, '{}'::jsonb)
-                               || jsonb_build_object('error', %s),
+                           context = {context_merge},
                            status = CASE
                                WHEN retry_times + 1 >= max_retry
                                THEN 'failed'
@@ -3112,8 +3122,28 @@ class PostgreSQL:
                            END
                        WHERE id = %s
                          AND status = 'pending'""",
-                    (error, task_id),
+                    params,
                 )
+
+    def list_failure_records(
+        self,
+        days: int,
+        task_types: Tuple[str, ...] = ("content_fetch", "image_download"),
+    ) -> List[dict]:
+        """Read-only failure-task rows within the recent *days* window."""
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """SELECT task_type, status, context FROM failed_tasks
+                       WHERE task_type = ANY(%s)
+                         AND created_at >= NOW() - make_interval(days => %s)""",
+                    (list(task_types), days),
+                )
+                rows = cur.fetchall() or []
+        return [
+            {"task_type": r[0], "status": r[1], "context": r[2]}
+            for r in rows
+        ]
 
     def list_failure_urls(
         self,
