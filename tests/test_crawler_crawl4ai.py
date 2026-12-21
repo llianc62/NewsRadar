@@ -124,7 +124,7 @@ def test_waf_domains_route_html_to_browser_and_image_to_http():
             "https://www.juejin.cn/post/1",
             "https://36kr.com/p/123",
         ):
-            assert d.resolve_channel(url, kind="html") == "waf_browser"
+            assert d.resolve_channel(url, kind="html") == "browser"
             assert d.resolve_channel(url, kind="image") == "http"
         assert d.resolve_channel(
             "https://example.com/news/1", kind="html") == "http"

@@ -9,7 +9,7 @@ import types
 
 import pytest
 
-from news.downloader import Downloader, DownloadRequest
+from news.downloader import Downloader, DownloadRequest, HostChannelPolicy
 
 
 class FakeResult:
@@ -96,10 +96,70 @@ def test_lane_start_failure_returns_real_error_not_stopped(monkeypatch):
 def test_channel_seam_bare_domains_and_image_never_browser():
     d = Downloader({}, max_workers=1, waf_domains={"huxiu.com"})
     try:
-        assert d.resolve_channel("https://www.huxiu.com/a.html") == "waf_browser"
-        assert d.resolve_channel("https://www.huxiu.com/a.jpg", kind="html") == "waf_browser"
+        assert d.resolve_channel("https://www.huxiu.com/a.html") == "browser"
+        assert d.resolve_channel("https://www.huxiu.com/a.jpg", kind="html") == "browser"
         assert d.resolve_channel("https://www.huxiu.com/a.jpg", kind="image") == "http"
         assert d.resolve_channel("https://example.com/a", kind="html") == "http"
+    finally:
+        d.close()
+
+
+def test_host_channel_policy_exact_seed_and_learning():
+    p = HostChannelPolicy(seed_domains={"huxiu.com"})
+    assert p.is_browser_first("https://www.huxiu.com/a") is True
+    assert p.is_browser_first("https://huxiu.com/a") is True
+    assert p.is_browser_first("https://m.huxiu.com/a") is False
+    assert p.is_browser_first("https://huxiu.com.evil.com/a") is False
+    p.mark_browser_first("https://m.huxiu.com/a")
+    assert p.is_browser_first("https://m.huxiu.com/b") is True
+    assert p.lane_key("https://www.m.huxiu.com/a") == "m.huxiu.com"
+    p.clear_browser_first("https://m.huxiu.com/a")
+    assert p.is_browser_first("https://m.huxiu.com/b") is False
+    p.clear_browser_first("https://www.huxiu.com/a")
+    assert p.is_browser_first("https://huxiu.com/a") is True
+
+
+def test_host_channel_policy_concurrent_read_write():
+    p = HostChannelPolicy(seed_domains={"huxiu.com"})
+    errors = []
+    def worker(i):
+        try:
+            for n in range(100):
+                p.mark_browser_first(f"https://t{i}.example/{n}")
+                p.is_browser_first(f"https://t{(i + 1) % 8}.example/{n}")
+                p.clear_browser_first(f"https://t{i}.example/{n}")
+        except Exception as e:
+            errors.append(e)
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+    for t in threads: t.start()
+    for t in threads: t.join(5)
+    assert not errors and p.is_browser_first("https://www.huxiu.com/a") is True
+
+
+def test_resolve_channel_requested_type_and_invalid():
+    p = HostChannelPolicy(seed_domains={"huxiu.com"})
+    d = Downloader({}, max_workers=1, host_policy=p)
+    try:
+        assert d.resolve_channel("https://www.huxiu.com/a", requested="http") == "http"
+        assert d.resolve_channel("https://e.com/a", requested="browser") == "browser"
+        assert d.resolve_channel("https://e.com/a", requested="auto") == "http"
+        assert d.resolve_channel("https://www.huxiu.com/a.jpg", kind="image", requested="browser") == "http"
+        with pytest.raises(ValueError):
+            d.resolve_channel("https://e.com/a", requested="bogus")
+    finally:
+        d.close()
+
+
+def test_explicit_browser_type_routes_unknown_host(monkeypatch):
+    _install_fake_crawl4ai(monkeypatch)
+    FakeCrawler.results = [FakeResult()]
+    d = Downloader({}, max_workers=1)
+    try:
+        r = d.submit(DownloadRequest(
+            url="https://new-waf.example/a", kind="html",
+            type="browser")).result(timeout=2)
+        assert r.ok
+        assert FakeCrawler.starts >= 1
     finally:
         d.close()
 

@@ -122,14 +122,62 @@ def looks_like_waf_response(
     return any(sign in header_text for sign in _WAF_STRONG_COOKIE_SIGNS)
 
 
-def _waf_domain_name(url: str) -> str:
-    """Hostname of *url* with a leading ``www.`` stripped."""
-    if url.startswith("//"):
-        url = "https:" + url
-    host = urlparse(url).hostname or ""
+def _bare_host(url_or_host: str) -> str:
+    """Normalize a URL or bare hostname: lowercase, strip one leading ``www.``.
+
+    Accepts a full URL (scheme or protocol-relative) or a bare hostname
+    (with optional port); path-bearing scheme-less strings are not parsed.
+    """
+    raw = (url_or_host or "").strip()
+    if not raw:
+        return ""
+    if raw.startswith("//"):
+        host = urlparse("https:" + raw).hostname or ""
+    elif "://" in raw:
+        host = urlparse(raw).hostname or ""
+    else:
+        host = raw.split(":", 1)[0]
+    host = host.lower()
     if host.startswith("www."):
         host = host[4:]
     return host
+
+
+class HostChannelPolicy:
+    """Per-process sticky HTTP/browser routing policy.
+
+    Static ``seed_domains`` are always browser-first; hosts learned from
+    WAF hard signals are browser-first for the lifetime of the process.
+    """
+
+    def __init__(self, seed_domains: Any = _WAF_DOMAINS):
+        self._lock = threading.Lock()
+        self._seed = {_bare_host(d) for d in seed_domains if _bare_host(d)}
+        self._learned: Set[str] = set()
+
+    def is_browser_first(self, url_or_host: str) -> bool:
+        host = _bare_host(url_or_host)
+        if not host:
+            return False
+        with self._lock:
+            return host in self._seed or host in self._learned
+
+    def mark_browser_first(self, url_or_host: str) -> None:
+        host = _bare_host(url_or_host)
+        if not host:
+            return
+        with self._lock:
+            self._learned.add(host)
+
+    def clear_browser_first(self, url_or_host: str) -> None:
+        host = _bare_host(url_or_host)
+        if not host:
+            return
+        with self._lock:
+            self._learned.discard(host)
+
+    def lane_key(self, url_or_host: str) -> str:
+        return _bare_host(url_or_host)
 
 
 def _browser_kwargs() -> Dict[str, Any]:
@@ -152,6 +200,7 @@ class DownloadRequest:
     kind: str
     referer: str = ""
     priority: int = 0
+    type: str = "auto"
 
 
 @dataclass
@@ -488,6 +537,7 @@ class Downloader:
         kind: str = "html",
         waf_domains: Optional[Set[str]] = None,
         stop_event: Optional[threading.Event] = None,
+        host_policy: Optional[HostChannelPolicy] = None,
     ):
         self._config = config or {}
         crawler_cfg = (
@@ -503,9 +553,10 @@ class Downloader:
         # Crawler round never poisons subsequent rounds.
         self._own_stop_event = threading.Event()
         self._shared_stop_event = stop_event
-        self._waf_domains = (
-            set(waf_domains) if waf_domains is not None
-            else set(_WAF_DOMAINS)
+        self._host_policy = (
+            host_policy if host_policy is not None else HostChannelPolicy(
+                seed_domains=waf_domains if waf_domains is not None
+                else _WAF_DOMAINS)
         )
         self._lock = threading.RLock()
         self._seq = 0
@@ -538,19 +589,22 @@ class Downloader:
 
     # ── Routing seam ────────────────────────────────────────────────
 
-    def resolve_channel(self, url: str, kind: str = "html") -> str:
-        """Single routing point: ``"waf_browser"`` | ``"http"``.
-
-        Only HTML requests on WAF domains use the browser channel; images
-        and everything else go over HTTP.
-        """
+    def resolve_channel(
+        self,
+        url: str,
+        kind: str = "html",
+        requested: str = "auto",
+    ) -> str:
+        """Single routing point: ``"browser"`` | ``"http"``."""
         if kind != "html":
             return "http"
-        return (
-            "waf_browser"
-            if _waf_domain_name(url) in self._waf_domains
-            else "http"
-        )
+        if requested == "http":
+            return "http"
+        if requested == "browser":
+            return "browser"
+        if requested != "auto":
+            raise ValueError(f"invalid request type: {requested}")
+        return "browser" if self._host_policy.is_browser_first(url) else "http"
 
     # ── Public API ──────────────────────────────────────────────────
 
@@ -571,8 +625,9 @@ class Downloader:
                     ok=False, error=f"invalid url: {request.url}",
                     error_kind="invalid_url"))
                 return fut
-            if self.resolve_channel(url, request.kind) == "waf_browser":
-                domain = _waf_domain_name(url)
+            channel = self.resolve_channel(url, request.kind, request.type)
+            if channel == "browser":
+                domain = self._host_policy.lane_key(url)
                 lane = self._lanes.get(domain)
                 if lane is None:
                     lane = _WafLane(self, domain)

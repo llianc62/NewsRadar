@@ -29,7 +29,7 @@ from news.parser import registry as parser
 from news.models import NewsData, NewsItem
 from news.downloader import (
     DownloadRequest, DownloadResponse, Downloader,
-    PRIORITY_HIGH, PRIORITY_LOW,
+    HostChannelPolicy, PRIORITY_HIGH, PRIORITY_LOW, _WAF_DOMAINS,
 )
 from storage.files import FileStorage, LocalStorage, S3Storage
 from utils import (
@@ -103,8 +103,6 @@ def _image_filename(url: str, content_type: str) -> str:
     return f"{root}{fext}"
 
 
-_WAF_DOMAINS: frozenset[str] = frozenset({"xueqiu.com", "huxiu.com", "juejin.cn", "36kr.com"})
-
 _DB_KEY_DATE_RE = re.compile(r"(\d{4}-\d{2}-\d{2})")
 
 
@@ -135,8 +133,13 @@ class Crawler:
         config: dict,
         pg_db: Any = None,
         stop_event: Optional[threading.Event] = None,
+        host_policy: Optional[HostChannelPolicy] = None,
     ):
         self._config = config
+        self._host_policy = (
+            host_policy if host_policy is not None
+            else HostChannelPolicy(seed_domains=_WAF_DOMAINS)
+        )
 
         # 关闭信号（daemon 注入）：worker 线程在各检查点协作退出。
         # None = 独立脚本，无关闭语义。
@@ -335,7 +338,8 @@ class Crawler:
             if self._main_downloader is None:
                 self._main_downloader = Downloader(
                     self._config, max_workers=self.max_workers, kind="html",
-                    waf_domains=_WAF_DOMAINS, stop_event=self._stop_event,
+                    stop_event=self._stop_event,
+                    host_policy=self._host_policy,
                 )
             return self._main_downloader
 
