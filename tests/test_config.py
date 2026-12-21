@@ -17,6 +17,10 @@ def test_crawler_config_exposes_consumed_keys():
     assert "sync_interval_minutes" not in cfg
 
 
+def test_waf_request_interval_stays_three():
+    assert load_config("config/config.yaml")["crawler"]["waf_request_interval"] == 3
+
+
 def test_agent_compression_config_defaults():
     """回归: agent 段须暴露压缩参数,否则 yaml 中该项被静默忽略。"""
     cfg = load_config("config/config.yaml")["agent"]

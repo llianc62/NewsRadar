@@ -84,6 +84,7 @@ def test_lane_start_failure_returns_real_error_not_stopped(monkeypatch):
         r = d.submit(DownloadRequest(url="https://www.huxiu.com/a.html", kind="html")).result(timeout=2)
         assert not r.ok and r.error.startswith("browser lane start failed:")
         assert r.error != "stopped" and "no browser" in r.error
+        assert r.error_kind == "browser_start_failed"
         # subsequent submits return the same real error, no restart
         r2 = d.submit(DownloadRequest(url="https://www.huxiu.com/b.html", kind="html")).result(timeout=1)
         assert not r2.ok and r2.error == r.error
@@ -116,6 +117,7 @@ def test_stop_closes_lanes_and_never_recreates(monkeypatch):
         assert FakeCrawler.closes >= 1
         r2 = d.submit(DownloadRequest(url="https://www.huxiu.com/b.html", kind="html")).result(timeout=1)
         assert not r2.ok and r2.error == "stopped"
+        assert r2.error_kind == "stopped"
         assert FakeCrawler.starts == starts_before
     finally:
         d.close()
@@ -220,5 +222,52 @@ def test_waf_challenge_recycles_browser(monkeypatch):
         assert r.ok and "real article" in r.html
         assert FakeCrawler.starts == 2  # initial browser + recycled browser
         assert FakeCrawler.closes >= 1
+    finally:
+        d.close()
+
+
+def test_waf_challenge_exhausted_returns_waf_kind(monkeypatch):
+    _install_fake_crawl4ai(monkeypatch)
+    FakeCrawler.results = [
+        FakeResult(html="<html><head><title>滑动验证</title></head></html>"),
+        FakeResult(html="<html><head><title>滑动验证</title></head></html>"),
+    ]
+    d = Downloader({"crawler": {"waf_request_interval": 0, "max_retry": 2}},
+                   max_workers=1, waf_domains={"huxiu.com"})
+    try:
+        r = d.submit(DownloadRequest(url="https://www.huxiu.com/a.html", kind="html")).result(timeout=3)
+        assert not r.ok and r.error == "WAF challenge detected"
+        assert r.error_kind == "waf_challenge"
+    finally:
+        d.close()
+
+
+def test_browser_arun_exception_returns_browser_error(monkeypatch):
+    _install_fake_crawl4ai(monkeypatch)
+
+    class RaisingCrawler(FakeCrawler):
+        async def arun(self, **kw):
+            raise RuntimeError("navigation failed")
+
+    sys.modules["crawl4ai"].AsyncWebCrawler = RaisingCrawler
+    d = Downloader({"crawler": {"waf_request_interval": 0, "max_retry": 1}},
+                   max_workers=1, waf_domains={"huxiu.com"})
+    try:
+        r = d.submit(DownloadRequest(url="https://www.huxiu.com/a.html", kind="html")).result(timeout=3)
+        assert not r.ok and r.error_kind == "browser_error"
+    finally:
+        d.close()
+        sys.modules.pop("crawl4ai", None)
+
+
+def test_browser_success_false_returns_browser_error(monkeypatch):
+    _install_fake_crawl4ai(monkeypatch)
+    FakeCrawler.results = [FakeResult(success=False, error_message="net::ERR_TIMED_OUT")]
+    d = Downloader({"crawler": {"waf_request_interval": 0, "max_retry": 1}},
+                   max_workers=1, waf_domains={"huxiu.com"})
+    try:
+        r = d.submit(DownloadRequest(url="https://www.huxiu.com/a.html", kind="html")).result(timeout=3)
+        assert not r.ok and r.error_kind == "browser_error"
+        assert "ERR_TIMED_OUT" in r.error
     finally:
         d.close()
