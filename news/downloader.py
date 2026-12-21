@@ -14,7 +14,10 @@ WAF browser lane only, so importing this module never loads it.
 
 from __future__ import annotations
 
+import asyncio
+import os
 import queue
+import random
 import threading
 import time
 from concurrent.futures import Future
@@ -27,7 +30,36 @@ from requests.adapters import HTTPAdapter
 
 _WAF_DOMAINS: frozenset[str] = frozenset(
     {"xueqiu.com", "huxiu.com", "juejin.cn", "36kr.com"})
+_WAF_CHALLENGE_SIGNS = (
+    "aliyun_waf_aa", "aliyunCaptcha", "滑动验证",
+    "Access Verification", "slide to complete",
+    "__waf_verification_challenge", "正在进行安全检测",
+)
 MAX_IMMEDIATE_RETRIES = 3
+
+
+def _waf_domain_name(url: str) -> str:
+    """Hostname of *url* with a leading ``www.`` stripped."""
+    if url.startswith("//"):
+        url = "https:" + url
+    host = urlparse(url).hostname or ""
+    if host.startswith("www."):
+        host = host[4:]
+    return host
+
+
+def _browser_kwargs() -> Dict[str, Any]:
+    return dict(
+        browser_type="undetected",
+        headless=True,
+        extra_args=[
+            "--disable-blink-features=AutomationControlled",
+            "--no-sandbox",
+            "--disable-setuid-sandbox",
+            "--disable-dev-shm-usage",
+            "--disable-gpu",
+        ],
+    )
 
 
 @dataclass
@@ -65,6 +97,284 @@ def _hook_response_encoding(response, *args, **kwargs):
     return response
 
 
+class _WafLane:
+    """Per-domain browser lane: own queue, worker, event loop, browser.
+
+    One lane handles one WAF domain serially (concurrency 1) with its own
+    minimum request interval and retry budget; different domains run in
+    parallel.  Lane state is ``starting | ready | failed`` with
+    ``start_error`` capturing the real startup failure.
+    """
+
+    def __init__(self, downloader: "Downloader", domain: str):
+        self._downloader = downloader
+        self.domain = domain
+        self.status = "starting"
+        self.start_error = ""
+        self._lock = threading.Lock()
+        self._accepting = True
+        self._stopped = False
+        self._queue: queue.Queue = queue.Queue()
+        self._start_done = threading.Event()
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._crawler: Any = None
+        self._last_request_ts = 0.0
+        self._loop_thread = threading.Thread(
+            target=self._run_loop, name=f"waf-lane-loop-{domain}", daemon=True)
+        self._worker_thread = threading.Thread(
+            target=self._run_worker, name=f"waf-lane-{domain}", daemon=True)
+
+    def start(self) -> None:
+        self._loop_thread.start()
+        self._worker_thread.start()
+
+    def _stopping(self) -> bool:
+        return self._stopped or self._downloader._stop_event.is_set()
+
+    def submit(self, request: DownloadRequest, fut: Future) -> None:
+        error = ""
+        with self._lock:
+            if self._stopped or self._downloader._stop_event.is_set():
+                error = "stopped"
+            elif self.status == "failed":
+                error = f"browser lane start failed: {self.start_error}"
+            elif not self._accepting:
+                error = "stopped"
+            else:
+                self._queue.put((request, fut))
+                return
+        if not fut.done():
+            fut.set_result(DownloadResponse(ok=False, error=error))
+
+    def stop(self) -> None:
+        with self._lock:
+            if self._stopped:
+                return
+            self._stopped = True
+            self._accepting = False
+            pending = self._drain_locked()
+            self._queue.put((None, None))
+        for _, fut in pending:
+            if not fut.done():
+                fut.set_result(DownloadResponse(ok=False, error="stopped"))
+        self._start_done.set()
+        self._close_browser()
+        self._stop_loop()
+
+    def join(self, timeout: float = 5.0) -> None:
+        for t in (self._worker_thread, self._loop_thread):
+            if t is not None and t is not threading.current_thread():
+                t.join(timeout=timeout)
+
+    def _drain_locked(self) -> list:
+        pending = []
+        while True:
+            try:
+                item = self._queue.get_nowait()
+            except queue.Empty:
+                break
+            if item[0] is not None:
+                pending.append(item)
+        return pending
+
+    # ── event loop / browser thread ─────────────────────────────────
+
+    def _run_loop(self) -> None:
+        if self._stopping():
+            self._start_done.set()
+            return
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        self._loop = loop
+        crawler = None
+        try:
+            os.environ.setdefault("CRAWL4AI_NO_CLOUD_NOTICE", "1")
+            from crawl4ai import AsyncWebCrawler, BrowserConfig
+            crawler = AsyncWebCrawler(config=BrowserConfig(**_browser_kwargs()))
+            loop.run_until_complete(crawler.start())
+        except Exception as e:
+            if not self._stopping():
+                with self._lock:
+                    self.status = "failed"
+                    self.start_error = str(e) or e.__class__.__name__
+                    self._accepting = False
+            self._start_done.set()
+            try:
+                loop.close()
+            except Exception:
+                pass
+            return
+        self._crawler = crawler
+        if self._stopping():
+            try:
+                loop.run_until_complete(crawler.close())
+            except Exception:
+                self._downloader._force_stop_crawl4ai_driver(crawler, loop)
+            self._crawler = None
+            self._start_done.set()
+            try:
+                loop.close()
+            except Exception:
+                pass
+            return
+        with self._lock:
+            if self.status == "starting":
+                self.status = "ready"
+        self._start_done.set()
+        loop.run_forever()
+        try:
+            loop.close()
+        except Exception:
+            pass
+
+    # ── worker thread ───────────────────────────────────────────────
+
+    def _run_worker(self) -> None:
+        self._start_done.wait()
+        if self._stopping():
+            self._finish_pending("stopped")
+            return
+        if self.status == "failed":
+            self._finish_pending(
+                f"browser lane start failed: {self.start_error}")
+            return
+        while True:
+            request, fut = self._queue.get()
+            if request is None:
+                return
+            if fut.done():
+                continue
+            if self._stopping():
+                if not fut.done():
+                    fut.set_result(DownloadResponse(ok=False, error="stopped"))
+                continue
+            try:
+                resp = self._download_browser(request)
+            except Exception as e:
+                resp = DownloadResponse(
+                    ok=False, error=str(e) or e.__class__.__name__)
+            if not fut.done():
+                fut.set_result(resp)
+
+    def _finish_pending(self, error: str) -> None:
+        with self._lock:
+            pending = self._drain_locked()
+        for _, fut in pending:
+            if not fut.done():
+                fut.set_result(DownloadResponse(ok=False, error=error))
+
+    def _download_browser(self, request: DownloadRequest) -> DownloadResponse:
+        downloader = self._downloader
+        max_retry = max(1, int(downloader._crawler_cfg.get("max_retry", 3)))
+        last_error = "crawl4ai fetch failed"
+        for attempt in range(1, max_retry + 1):
+            if self._stopping():
+                return DownloadResponse(ok=False, error="stopped")
+            if self.status == "failed":
+                return DownloadResponse(
+                    ok=False,
+                    error=f"browser lane start failed: {self.start_error}")
+            if self._crawler is None:
+                return DownloadResponse(ok=False, error="crawl4ai fetch failed")
+            from crawl4ai import CrawlerRunConfig
+            run_config = CrawlerRunConfig(
+                magic=True,
+                simulate_user=True,
+                override_navigator=True,
+                page_timeout=int(downloader._timeout * 1000),
+            )
+            self._throttle()
+            try:
+                fut = asyncio.run_coroutine_threadsafe(
+                    self._crawler.arun(url=request.url, config=run_config),
+                    self._loop,
+                )
+                result = fut.result(timeout=downloader._timeout + 30)
+            except Exception as e:
+                last_error = str(e) or e.__class__.__name__
+                if attempt < max_retry:
+                    self._recycle_browser()
+                continue
+            if self._stopping():
+                return DownloadResponse(ok=False, error="stopped")
+            if not getattr(result, "success", False):
+                last_error = (
+                    getattr(result, "error_message", "")
+                    or "crawl4ai fetch failed")
+                if attempt < max_retry:
+                    self._recycle_browser()
+                continue
+            html = getattr(result, "html", "") or ""
+            if html and not self._looks_like_waf_challenge(html):
+                return DownloadResponse(ok=True, html=html)
+            last_error = "WAF challenge detected"
+            if attempt < max_retry:
+                self._recycle_browser()
+        return DownloadResponse(ok=False, error=last_error)
+
+    @staticmethod
+    def _looks_like_waf_challenge(html: str) -> bool:
+        head = html[:5000]
+        return any(sign in head for sign in _WAF_CHALLENGE_SIGNS)
+
+    def _throttle(self) -> None:
+        interval = float(
+            self._downloader._crawler_cfg.get("waf_request_interval", 3) or 0)
+        if interval <= 0:
+            return
+        now = time.monotonic()
+        if self._last_request_ts:
+            wait = interval - (now - self._last_request_ts) + random.uniform(0, 1)
+            if wait > 0:
+                _sleep_interruptible(wait, self._downloader._stop_event)
+        self._last_request_ts = time.monotonic()
+
+    def _recycle_browser(self) -> None:
+        if self._stopping():
+            return
+        self._close_browser()
+        if self._stopping():
+            return
+        crawler = None
+        try:
+            os.environ.setdefault("CRAWL4AI_NO_CLOUD_NOTICE", "1")
+            from crawl4ai import AsyncWebCrawler, BrowserConfig
+            crawler = AsyncWebCrawler(config=BrowserConfig(**_browser_kwargs()))
+            fut = asyncio.run_coroutine_threadsafe(crawler.start(), self._loop)
+            fut.result(timeout=120)
+        except Exception as e:
+            with self._lock:
+                self.status = "failed"
+                self.start_error = str(e) or e.__class__.__name__
+                self._accepting = False
+            return
+        self._crawler = crawler
+
+    def _close_browser(self) -> None:
+        crawler = self._crawler
+        loop = self._loop
+        self._crawler = None
+        if crawler is None or loop is None or loop.is_closed():
+            return
+        try:
+            fut = asyncio.run_coroutine_threadsafe(crawler.close(), loop)
+            fut.result(timeout=30)
+        except Exception:
+            # close() 卡在坏浏览器上时兜底回收 playwright driver
+            self._downloader._force_stop_crawl4ai_driver(crawler, loop)
+
+    def _stop_loop(self) -> None:
+        loop = self._loop
+        if loop is not None and not loop.is_closed():
+            try:
+                loop.call_soon_threadsafe(loop.stop)
+            except Exception:
+                pass
+        t = self._loop_thread
+        if t is not None and t is not threading.current_thread():
+            t.join(timeout=10)
+
+
 class Downloader:
     """Priority-queued worker pool for network downloads."""
 
@@ -81,6 +391,7 @@ class Downloader:
             self._config.get("crawler", {})
             if isinstance(self._config, dict) else {}
         )
+        self._crawler_cfg = crawler_cfg
         self._kind = kind
         self._max_workers = max(1, int(max_workers))
         self._timeout = float(crawler_cfg.get("timeout", 30))
@@ -95,6 +406,7 @@ class Downloader:
         self._seq = 0
         self._queue: queue.PriorityQueue = queue.PriorityQueue()
         self._workers: List[threading.Thread] = []
+        self._lanes: Dict[str, _WafLane] = {}
         self._session: Optional[requests.Session] = None
         self._stopped = False
 
@@ -108,12 +420,11 @@ class Downloader:
         """
         if kind != "html":
             return "http"
-        if url.startswith("//"):
-            url = "https:" + url
-        host = urlparse(url).hostname or ""
-        if host.startswith("www."):
-            host = host[4:]
-        return "waf_browser" if host in self._waf_domains else "http"
+        return (
+            "waf_browser"
+            if _waf_domain_name(url) in self._waf_domains
+            else "http"
+        )
 
     # ── Public API ──────────────────────────────────────────────────
 
@@ -132,9 +443,20 @@ class Downloader:
                 fut.set_result(DownloadResponse(
                     ok=False, error=f"invalid url: {request.url}"))
                 return fut
-            self._ensure_started_locked()
-            self._seq += 1
-            self._queue.put((-request.priority, self._seq, request, fut))
+            if self.resolve_channel(url, request.kind) == "waf_browser":
+                domain = _waf_domain_name(url)
+                lane = self._lanes.get(domain)
+                if lane is None:
+                    lane = _WafLane(self, domain)
+                    lane.start()
+                    self._lanes[domain] = lane
+            else:
+                lane = None
+                self._ensure_started_locked()
+                self._seq += 1
+                self._queue.put((-request.priority, self._seq, request, fut))
+        if lane is not None:
+            lane.submit(request, fut)
         return fut
 
     def stop(self) -> None:
@@ -144,19 +466,28 @@ class Downloader:
                 return
             self._stopped = True
             self._stop_event.set()
+            lanes = list(self._lanes.values())
             for _ in range(len(self._workers)):
                 self._seq += 1
                 self._queue.put((10**9, self._seq, None, None))
+        for lane in lanes:
+            try:
+                lane.stop()
+            except Exception:
+                pass
 
     def close(self) -> None:
         """Stop and wait for worker threads, then release the session."""
         self.stop()
         with self._lock:
             workers = list(self._workers)
+            lanes = list(self._lanes.values())
             session = self._session
         for t in workers:
             if t is not threading.current_thread():
                 t.join(timeout=5)
+        for lane in lanes:
+            lane.join()
         if session is not None:
             try:
                 session.close()
@@ -165,6 +496,21 @@ class Downloader:
         with self._lock:
             self._workers = []
             self._session = None
+
+    def _force_stop_crawl4ai_driver(self, crawler: Any, loop: Any) -> None:
+        """Best-effort: stop the crawl4ai playwright driver after close() hung."""
+        pw = None
+        try:
+            pw = crawler.crawler_strategy.browser_manager.playwright
+        except Exception:
+            pw = None
+        if pw is None or not hasattr(pw, "stop"):
+            return
+        try:
+            fut = asyncio.run_coroutine_threadsafe(pw.stop(), loop)
+            fut.result(timeout=10)
+        except Exception:
+            pass
 
     # ── Internals ───────────────────────────────────────────────────
 
