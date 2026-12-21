@@ -360,6 +360,34 @@ class Crawler:
     # Public API
     # ═══════════════════════════════════════════════════════════════════
 
+    # ── Escalation helpers (shared by fetch / enrich / main batch) ──
+
+    def _initial_type(self, url: str) -> str:
+        return "browser" if self._host_policy.is_browser_first(url) else "http"
+
+    def _parse_with_quality(
+        self, source_id: str, html: str, url: str,
+    ) -> Tuple[Optional[dict], str]:
+        result = self.parser.parse(source_id, html, url)
+        if result is None or not ((result.get("markdown") or "").strip()):
+            return None, "parse_empty"
+        return result, ""
+
+    def _should_escalate(self, current_type: str, error_kind: str) -> bool:
+        return (
+            current_type == "http"
+            and error_kind in ("waf_challenge", "parse_empty")
+        )
+
+    def _note_type_failure(
+        self, url: str, current_type: str, error_kind: str,
+    ) -> None:
+        if error_kind == "waf_challenge":
+            self._host_policy.mark_browser_first(url)
+        elif (error_kind == "browser_start_failed"
+              and current_type == "browser"):
+            self._host_policy.clear_browser_first(url)
+
     def _fetch_parse_item(self, url: str) -> NewsItem:
         """Download + parse a single URL with the main Downloader."""
         if self._stopping():
@@ -373,19 +401,32 @@ class Crawler:
             url=url,
         )
         downloader = self._get_main_downloader()
-        try:
-            resp = downloader.submit(
-                DownloadRequest(url=url, kind="html", priority=PRIORITY_HIGH)
-            ).result()
-        except Exception as e:
-            raise RuntimeError(f"页面下载失败: {e}") from e
-        if not resp.ok:
-            raise RuntimeError(f"页面下载失败: {resp.error or 'unknown error'}")
-        result = self.parser.parse(item.source_id, resp.html, url)
-        if not result:
-            raise Exception(f"无法提取页面正文内容: {url}")
-        self._apply_parse_result(item, result)
-        return item
+        current_type = self._initial_type(url)
+        while True:
+            try:
+                resp = downloader.submit(DownloadRequest(
+                    url=url, kind="html", priority=PRIORITY_HIGH,
+                    type=current_type,
+                )).result()
+            except Exception as e:
+                raise RuntimeError(f"页面下载失败: {e}") from e
+            if not resp.ok:
+                kind = resp.error_kind or "unknown"
+                self._note_type_failure(url, current_type, kind)
+                if self._should_escalate(current_type, kind):
+                    current_type = "browser"
+                    continue
+                raise RuntimeError(
+                    f"页面下载失败: {resp.error or 'unknown error'}")
+            result, _ = self._parse_with_quality(
+                item.source_id, resp.html, url)
+            if result is None:
+                if self._should_escalate(current_type, "parse_empty"):
+                    current_type = "browser"
+                    continue
+                raise Exception(f"无法提取页面正文内容: {url}")
+            self._apply_parse_result(item, result)
+            return item
 
     def fetch(
         self,
@@ -927,7 +968,37 @@ class Crawler:
         cond = threading.Condition()
         state = {"pending": 0, "cancelled": False}
 
-        def on_done(item, raw, fut):
+        def _deliver_failure(item, raw, error, kind, current_type):
+            with cond:
+                if state["cancelled"] or self._stopping():
+                    return
+                self._note_type_failure(item.url, current_type, kind)
+                can_escalate = self._should_escalate(current_type, kind)
+                if can_escalate:
+                    state["pending"] += 1
+            if can_escalate:
+                _submit(item, raw, "browser")
+                return
+            self._record_content_fetch_failure(item, error, kind)
+
+        def _submit(item, raw, req_type):
+            with cond:
+                if state["cancelled"] or self._stopping():
+                    state["pending"] -= 1
+                    cond.notify_all()
+                    return
+            try:
+                fut = downloader.submit(DownloadRequest(
+                    url=item.url, kind="html", priority=PRIORITY_HIGH,
+                    type=req_type))
+            except Exception as e:
+                fut = Future()
+                fut.set_result(DownloadResponse(
+                    ok=False, error=str(e) or "submit failed"))
+            fut.add_done_callback(
+                lambda f, it=item, r=raw, t=req_type: on_done(it, r, f, t))
+
+        def on_done(item, raw, fut, current_type):
             try:
                 with cond:
                     if state["cancelled"]:
@@ -936,19 +1007,25 @@ class Crawler:
                     resp = fut.result()
                 except Exception as e:
                     resp = DownloadResponse(ok=False, error=str(e))
-                if self._stopping() or resp.error == "stopped":
+                with cond:
+                    if state["cancelled"] or self._stopping():
+                        return
+                if resp.error == "stopped":
                     return
                 if not resp.ok:
-                    self._record_content_fetch_failure(
-                        item, resp.error or "HTML download failed")
+                    _deliver_failure(
+                        item, raw, resp.error or "HTML download failed",
+                        resp.error_kind or "unknown", current_type)
                     return
-                result = self.parser.parse(
+                result, _ = self._parse_with_quality(
                     _item_get(item, "source_id", "") or "", resp.html,
                     _item_get(item, "url", "") or "",
                 )
-                if not result:
+                if result is None:
                     print(f"[Crawler] No content extracted: {_item_get(item, 'url', '')}")
-                    self._record_content_fetch_failure(item, "No content extracted")
+                    _deliver_failure(
+                        item, raw, "No content extracted", "parse_empty",
+                        current_type)
                     return
                 self._apply_parse_result(item, result)
                 if isinstance(raw, dict):
@@ -966,15 +1043,7 @@ class Crawler:
                     state["cancelled"] = True
                     break
                 state["pending"] += 1
-            try:
-                fut = downloader.submit(DownloadRequest(
-                    url=item.url, kind="html", priority=PRIORITY_HIGH))
-            except Exception as e:
-                fut = Future()
-                fut.set_result(DownloadResponse(
-                    ok=False, error=str(e) or "submit failed"))
-            fut.add_done_callback(
-                lambda f, it=item, r=raw: on_done(it, r, f))
+            _submit(item, raw, self._initial_type(item.url))
 
         with cond:
             while state["pending"] > 0 and not state["cancelled"]:

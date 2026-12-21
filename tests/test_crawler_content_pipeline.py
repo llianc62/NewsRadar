@@ -470,6 +470,7 @@ def test_enrich_content_records_failure_on_parse_none(monkeypatch):
     assert raw.get("content", "") == ""
     pg.record_failure.assert_called_once()
     assert pg.record_failure.call_args[0][1]["error"] == "No content extracted"
+    assert pg.record_failure.call_args[0][1]["error_kind"] == "parse_empty"
     crawler.stop()
 
 
