@@ -11,7 +11,9 @@ import typer
 
 from cli import app
 from config import load_config
-from news.crawler import Crawler, OutputStyle, StorageTarget
+from news.crawler import Crawler, OutputStyle
+from storage.files import LocalStorage
+from utils import clean_url
 
 
 @app.command()
@@ -35,11 +37,23 @@ def grab_one(
     ``--no-content``: fetch metadata only, skip body download.
     """
     config = load_config("config/config.yaml")
+    data_path = (
+        config.get("storage", {}).get("local", {}).get("data_path", "output")
+    )
+    storage = LocalStorage(data_path)
     crawler = Crawler(config=config)
     try:
-        crawler.fetch(url, output_style,
-                      with_content=with_content, with_image=with_image,
-                      target_storage=StorageTarget.LOCAL)
+        if with_image and output_style in (OutputStyle.MARKDOWN,
+                                           OutputStyle.HTML):
+            crawler.fetch_with_local_images(
+                url, output_style, with_content=with_content,
+                image_storage=storage)
+        else:
+            crawler.fetch(url, output_style, with_content=with_content)
+            if with_image:
+                crawler.update_images(
+                    article_urls=[clean_url(url)], force=True,
+                    image_storage=storage)
     except Exception as e:
         print(f"抓取失败: {e}", file=sys.stderr)
         crawler.close()

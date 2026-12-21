@@ -304,3 +304,58 @@ class TestDedupItemsByUrl:
 
         assert len(result) == 1
         assert result[0]["source_id"] == "high"
+
+
+class TestDedupNewsItem:
+    """NewsItem objects (unified pipeline structure) dedup like dicts."""
+
+    def test_newsitem_url_priority_and_no_url_guid(self, mock_s3):
+        from news.models import NewsItem
+        config = _make_config(sources=_make_sources(("hot", 85)))
+        crawler = Crawler(config)
+        items = [
+            NewsItem(title="RSS", source_id="rss-x", source_type="rss",
+                     url="https://e/a"),
+            NewsItem(title="Hot", source_id="hot", source_type="hotlist",
+                     url="https://e/a"),
+            NewsItem(title="Inline1", source_id="rss-x", source_type="rss",
+                     guid="g1", content="md"),
+            NewsItem(title="Inline2", source_id="rss-x", source_type="rss",
+                     guid="g1", content="md2"),
+            NewsItem(title="Inline3", source_id="rss-x", source_type="rss",
+                     guid="g2", content="md"),
+        ]
+        result = crawler._dedup_items_by_url(items)
+        assert [x.title for x in result] == ["Hot", "Inline1", "Inline3"]
+
+
+def test_filter_existing_content_urls_newsitem(monkeypatch, mock_s3):
+    from news.models import NewsItem
+    config = _make_config(sources=_make_sources(("s", 80)))
+    crawler = Crawler(config)
+    pg = MagicMock()
+    pg.get_urls_with_content.return_value = {"https://e/a"}
+    monkeypatch.setattr(crawler, "_get_pg_db", lambda: pg)
+    items = [
+        NewsItem(title="has", source_id="s", url="https://e/a"),
+        NewsItem(title="keep", source_id="s", url="https://e/b"),
+    ]
+    result = crawler._filter_existing_content_urls(items)
+    assert [x.title for x in result] == ["keep"]
+
+
+def test_filter_existing_content_urls_no_pg_passthrough(monkeypatch, mock_s3):
+    from news.models import NewsItem
+    config = _make_config(sources=_make_sources(("s", 80)))
+    crawler = Crawler(config)
+    calls = {"n": 0}
+
+    def fail():
+        calls["n"] += 1
+        raise RuntimeError("no pg")
+
+    monkeypatch.setattr(crawler, "_get_pg_db", fail)
+    items = [NewsItem(title=f"i{i}", source_id="s", url=f"https://e/{i}")
+             for i in range(3)]
+    result = crawler._filter_existing_content_urls(items)
+    assert len(result) == 3 and calls["n"] == 1  # single probe, no per-item retry

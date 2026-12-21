@@ -54,6 +54,11 @@ class FileStorage(ABC):
         """
         ...
 
+    @abstractmethod
+    def exists(self, path: str) -> bool:
+        """Return True when an object exists at *path*."""
+        ...
+
 
 # ═══════════════════════════════════════════════════════════════════
 # Local filesystem
@@ -84,6 +89,9 @@ class LocalStorage(FileStorage):
 
     def get(self, path: str, expires_in: int = 604800) -> str:
         return str(self._data_dir / path)
+
+    def exists(self, path: str) -> bool:
+        return (self._data_dir / path).is_file()
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -124,3 +132,6 @@ class S3Storage(FileStorage):
     def get(self, path: str, expires_in: int = 604800) -> str:
         url = self._s3.presigned_get_url(path, expires_in=expires_in)
         return url or path
+
+    def exists(self, path: str) -> bool:
+        return self._s3.object_exists(path)

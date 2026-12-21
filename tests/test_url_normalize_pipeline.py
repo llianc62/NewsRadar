@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import MagicMock
 
-from news.crawler import Crawler, normalize_item_urls
+from news.crawler import Crawler
 
 
 def _load_migration_module():
@@ -17,21 +17,25 @@ def _load_migration_module():
     return mod
 
 
-# ── normalize_item_urls ────────────────────────────────────────────
+# ── Fetcher 产出前清洗 URL（normalize_item_urls 已删除） ──────────
 
 
-def test_normalize_item_urls_strips_tracking_params():
-    items = [{"url": "https://x.com/a?utm_source=rss&utm_medium=feed&id=1"}]
-    normalize_item_urls(items)
-    assert items[0]["url"] == "https://x.com/a?id=1"
+def test_fetcher_output_is_cleaned(monkeypatch):
+    import json
+    from news.fetcher.newsnow import NewsFetcher, NewsnowFetcher
 
-
-def test_normalize_item_urls_clean_url_unchanged_and_missing_safe():
-    items = [{"url": "https://x.com/a"}, {"url": ""}, {}]
-    normalize_item_urls(items)
-    assert items[0]["url"] == "https://x.com/a"
-    assert items[1]["url"] == ""
-    assert "url" not in items[2]
+    payload = {"status": "success", "updatedTime": 1766376000000,
+               "items": [{"title": "A",
+                          "url": "https://x.com/a?utm_source=rss&utm_medium=feed&id=1"}]}
+    monkeypatch.setattr(
+        NewsFetcher, "fetch_data",
+        lambda self, id_info, **kw: (json.dumps(payload), "s", "S"),
+    )
+    cfg = {"crawler": {"newsnow": {
+        "enabled": True, "sources": [{"id": "s", "name": "S"}],
+    }}}
+    items = NewsnowFetcher(cfg, cfg["crawler"]["newsnow"]["sources"][0]).fetch_items()
+    assert items[0].url == "https://x.com/a?id=1"
 
 
 # ── 同步分片行 → NewsData ──────────────────────────────────────────
@@ -55,7 +59,9 @@ def test_rows_to_newsdata_normalizes_urls():
 # ── 重试路径:旧 context 里的脏 URL ─────────────────────────────────
 
 
-def test_retry_one_content_fetch_normalizes_context_url(monkeypatch):
+def test_retry_content_fetch_normalizes_context_url(monkeypatch):
+    from news.models import NewsItem
+
     config = {
         "crawler": {
             "max_workers": 1, "timeout": 5, "max_retry": 1,
@@ -65,21 +71,20 @@ def test_retry_one_content_fetch_normalizes_context_url(monkeypatch):
         "storage": {"cloud": {}}, "app": {"timezone": "UTC"},
     }
     c = Crawler(config)
-    captured = {}
-    monkeypatch.setattr(
-        c, "_download_and_parse",
-        lambda item: captured.update(url=item["url"]) or True,
-    )
     pg = MagicMock()
-    pg.article_has_content.return_value = False
-
-    result = c._retry_one_content_fetch(pg, {
+    pg.get_pending_failures.return_value = [{
         "id": 1,
         "context": {"url": "https://x.com/a?utm_source=rss", "source_id": "s"},
-    })
+    }]
+    pg.article_has_content.return_value = False
+    monkeypatch.setattr(c, "_get_pg_db", lambda: pg)
 
-    assert result is not None
-    assert captured["url"] == "https://x.com/a"
+    candidates = c._retry_content_fetch_failures()
+
+    assert len(candidates) == 1
+    item, task_id = candidates[0]
+    assert isinstance(item, NewsItem)
+    assert item.url == "https://x.com/a" and task_id == 1
 
 
 # ── 存量迁移规划 ────────────────────────────────────────────────────

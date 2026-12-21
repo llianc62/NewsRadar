@@ -5,7 +5,9 @@ Wraps ``psycopg2`` ``ThreadedConnectionPool`` inside a ``PostgreSQL``
 class (no more module-level global ``_pool``).
 """
 
+import hashlib
 import json
+import logging
 import os
 import re
 import time
@@ -20,6 +22,8 @@ import psycopg2.extras
 from psycopg2.pool import ThreadedConnectionPool
 
 from agent.data import AgentDefinition, AgentKnowledge
+
+logger = logging.getLogger(__name__)
 
 # Detect CJK characters for search routing:
 #   CJK search  → ILIKE + pg_trgm GIN index
@@ -53,6 +57,69 @@ psycopg2.extras.register_default_jsonb(loads=json.loads)
 
 # Module-level timezone default (used for HH:MM date parsing)
 _timezone_offset: str = "+08:00"
+
+# 锚定图片目标：只匹配 Markdown 图片目标与 HTML img src 内的本地路径，
+# 远程 URL 里含 `/images/` 的片段不命中。
+_MD_IMAGE_TARGET_RE = re.compile(r'(!\[[^\]]*\]\()([^\s)]+)([^)]*\))')
+_HTML_IMAGE_SRC_RE = re.compile(
+    r'(<img\b[^>]*?\bsrc=)(["\'])([^"\']+)(\2)', re.IGNORECASE)
+_DATE_IN_PATH_RE = re.compile(r"(\d{4}-\d{2}-\d{2})")
+
+
+def rewrite_article_image_content(
+    content: str,
+    mapping: Dict[str, str],
+    image_storage: Any,
+    candidate_dates: List[str],
+) -> Tuple[str, bool, bool]:
+    """Rewrite image targets in *content* in a single anchored pass.
+
+    Returns ``(new_content, changed, has_unresolved_legacy)``:
+
+    - ``mapping`` (old remote URL → ``news/{D}/images/xxx``) is applied
+      longest-URL-first so a short URL never matches inside a longer one.
+    - Legacy bare ``images/...`` targets are normalized to
+      ``news/{date}/images/...`` only when the object exists in
+      *image_storage* for one of *candidate_dates*; otherwise the bare
+      path is kept and ``has_unresolved_legacy`` is set.
+    - Remote URLs, protocol-relative ``//``, ``/media/...`` and already
+      dated ``news/YYYY-MM-DD/images/...`` targets are not matched.
+    """
+    original = content
+    if not content:
+        return content, False, False
+
+    new_content = content
+    if mapping:
+        for old_url in sorted(mapping, key=len, reverse=True):
+            if old_url:
+                new_content = new_content.replace(old_url, mapping[old_url])
+
+    unresolved = False
+    dates = [d for d in candidate_dates if d]
+
+    def _rewrite_target(target: str) -> str:
+        nonlocal unresolved
+        if not target.startswith("images/"):
+            return target
+        for date in dates:
+            key = f"news/{date}/{target}"
+            if image_storage.exists(key):
+                return key
+        unresolved = True
+        logger.warning("legacy image path not found in storage: %s", target)
+        return target
+
+    def _md_sub(m: "re.Match[str]") -> str:
+        return m.group(1) + _rewrite_target(m.group(2)) + m.group(3)
+
+    def _html_sub(m: "re.Match[str]") -> str:
+        return (m.group(1) + m.group(2) + _rewrite_target(m.group(3))
+                + m.group(4))
+
+    out = _MD_IMAGE_TARGET_RE.sub(_md_sub, new_content)
+    out = _HTML_IMAGE_SRC_RE.sub(_html_sub, out)
+    return out, out != original, unresolved
 
 # ═══════════════════════════════════════════════════════════════════
 # Batch UPSERT SQL templates (used by save_news_data)
@@ -2992,6 +3059,24 @@ class PostgreSQL:
                 )
                 return cur.fetchone() is not None
 
+    def article_has_content_by_guid(self, source_id: str, guid: str) -> bool:
+        """Check whether an article with ``(source_id, guid)`` has content.
+
+        Used for no-URL RSS inline items, whose identity is (source_id, guid).
+        """
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """SELECT 1 FROM news_articles
+                       WHERE source_id = %s
+                         AND guid = %s
+                         AND content IS NOT NULL
+                         AND content != ''
+                       LIMIT 1""",
+                    (source_id, guid),
+                )
+                return cur.fetchone() is not None
+
     def mark_failure_completed(self, task_id: int) -> None:
         """Mark a failed task as successfully retried."""
         with self.get_conn() as conn:
@@ -3018,6 +3103,8 @@ class PostgreSQL:
                        SET retry_times = retry_times + 1,
                            last_retry = NOW(),
                            updated_at = NOW(),
+                           context = COALESCE(context, '{}'::jsonb)
+                               || jsonb_build_object('error', %s),
                            status = CASE
                                WHEN retry_times + 1 >= max_retry
                                THEN 'failed'
@@ -3025,8 +3112,127 @@ class PostgreSQL:
                            END
                        WHERE id = %s
                          AND status = 'pending'""",
-                    (task_id,),
+                    (error, task_id),
                 )
+
+    def list_failure_urls(
+        self,
+        task_type: str,
+        statuses: Tuple[str, ...] = ("pending", "failed"),
+    ) -> set[str]:
+        """Return the set of ``context->>'url'`` for matching failed tasks."""
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """SELECT DISTINCT context->>'url'
+                       FROM failed_tasks
+                       WHERE task_type = %s
+                         AND status = ANY(%s)
+                         AND COALESCE(context->>'url', '') != ''""",
+                    (task_type, list(statuses)),
+                )
+                return {r[0] for r in cur.fetchall() if r[0]}
+
+    def find_articles_by_image_urls(self, urls: List[str]) -> List[int]:
+        """Batch variant of :meth:`find_articles_by_image_url`.
+
+        Returns distinct article ids whose content contains any of *urls*,
+        using a single query instead of one full-table scan per URL.
+        """
+        if not urls:
+            return []
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """SELECT DISTINCT a.id
+                       FROM news_articles a,
+                            unnest(%s::text[]) AS u(url)
+                       WHERE position(u.url in a.content) > 0
+                       ORDER BY a.id""",
+                    (list(urls),),
+                )
+                return [r[0] for r in cur.fetchall()]
+
+    def apply_image_updates(
+        self,
+        article_id: int,
+        mapping: Dict[str, str],
+        image_storage: Any,
+    ) -> bool:
+        """Apply downloaded image paths to one article in a single transaction.
+
+        Locks the article row (``SELECT ... FOR UPDATE``), normalizes legacy
+        bare ``images/...`` targets via storage existence checks, replaces
+        the given remote URLs, and refreshes ``news_distilled.content_hash``
+        in the same transaction. Returns True when content actually changed.
+        """
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """SELECT content, updated_at, created_at, url
+                       FROM news_articles
+                       WHERE id = %s
+                       FOR UPDATE""",
+                    (article_id,),
+                )
+                row = cur.fetchone()
+                if not row:
+                    return False
+                content, updated_at, created_at, url = row
+                if not content:
+                    return False
+
+                candidate_dates: List[str] = []
+                for dt in (updated_at, created_at):
+                    if dt is not None:
+                        d = dt.strftime("%Y-%m-%d")
+                        if d not in candidate_dates:
+                            candidate_dates.append(d)
+                cur.execute(
+                    """SELECT DISTINCT context->>'target_dir'
+                       FROM failed_tasks
+                       WHERE task_type = 'image_download'
+                         AND (context->>'article_url' = %s
+                              OR context->>'url' = ANY(%s))""",
+                    (url or "", list(mapping.keys())),
+                )
+                for (target_dir,) in cur.fetchall():
+                    m = _DATE_IN_PATH_RE.search(target_dir or "")
+                    if m and m.group(1) not in candidate_dates:
+                        candidate_dates.append(m.group(1))
+
+                new_content, changed, unresolved = rewrite_article_image_content(
+                    content, mapping, image_storage, candidate_dates,
+                )
+                if not changed:
+                    return False
+
+                if unresolved:
+                    # Keep original updated_at so legacy path resolution date
+                    # is not shifted while an unresolved bare path remains.
+                    cur.execute(
+                        """UPDATE news_articles
+                           SET content = %s
+                           WHERE id = %s""",
+                        (new_content, article_id),
+                    )
+                else:
+                    cur.execute(
+                        """UPDATE news_articles
+                           SET content = %s,
+                               updated_at = NOW()
+                           WHERE id = %s""",
+                        (new_content, article_id),
+                    )
+                content_hash = hashlib.sha256(
+                    new_content[:4000].encode("utf-8")).hexdigest()
+                cur.execute(
+                    """UPDATE news_distilled
+                       SET content_hash = %s
+                       WHERE url = %s""",
+                    (content_hash, url),
+                )
+                return True
 
     def cleanup_expired_failures(self, retention_days: int = 7) -> int:
         """Delete failed tasks older than *retention_days* (any status).
