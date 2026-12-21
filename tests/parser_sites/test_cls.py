@@ -8,6 +8,19 @@ from news.parser.sites.cls import ClsParser
 FIXTURES = Path(__file__).parent / "fixtures"
 
 
+def _cls_page(article: dict) -> str:
+    next_data = {
+        "props": {"pageProps": {"articleDetail": article}},
+    }
+    return (
+        "<html><head></head><body>"
+        '<script id="__NEXT_DATA__" type="application/json">'
+        + json.dumps(next_data, ensure_ascii=False)
+        + "</script>"
+        "</body></html>"
+    )
+
+
 class TestClsParser:
     """Test suite for ClsParser."""
 
@@ -34,29 +47,44 @@ class TestClsParser:
         assert content_html == html
         assert meta == {}
 
-    def test_returns_none_short_content(self):
-        """__NEXT_DATA__ present but content < 100 chars — returns original HTML."""
-        next_data = {
-            "props": {
-                "pageProps": {
-                    "articleDetail": {
-                        "title": "短标题",
-                        "content": "<p>短</p>",
-                    }
-                }
-            }
-        }
-        html = (
-            '<html><head></head><body>'
-            '<script id="__NEXT_DATA__" type="application/json">'
-            + json.dumps(next_data, ensure_ascii=False)
-            + '</script>'
-            '</body></html>'
-        )
+    def test_accepts_short_image_content(self):
+        """Short image-only content (<100 chars) is accepted and keeps image URL."""
+        content = "<p><img src='https://img.cls.cn/x.jpg'/></p>"
+        html = _cls_page({"title": "图稿", "content": content})
         parser = ClsParser()
         content_html, meta = parser._extract(html)
-        assert content_html == html
-        assert meta == {}
+        assert content_html == content
+        assert meta["title"] == "图稿"
+
+        result = parser.parse(html, url="https://www.cls.cn/detail/1")
+        assert result is not None
+        assert "x.jpg" in result["markdown"]
+
+    def test_accepts_short_text_content(self):
+        """Short plain-text content (<100 chars) is accepted, no whole-page fallback."""
+        content = (
+            "<p>这是一段短正文，用于验证少于一百字符的正文不再被判定为不可用而回退整页。"
+            "同时确认这段短文本能够正常生成 Markdown 输出。</p>"
+        )
+        assert 70 < len(content) < 100
+        html = _cls_page({"title": "短讯", "content": content})
+        parser = ClsParser()
+        content_html, meta = parser._extract(html)
+        assert content_html == content
+        assert meta["title"] == "短讯"
+
+        result = parser.parse(html, url="https://www.cls.cn/detail/2")
+        assert result is not None
+        assert "短正文" in result["markdown"]
+
+    def test_empty_or_non_string_content_falls_back(self):
+        """Empty / non-string content still falls back to original HTML."""
+        parser = ClsParser()
+        for bad in ("", "   ", None, [], {"a": 1}):
+            html = _cls_page({"title": "坏正文", "content": bad})
+            content_html, meta = parser._extract(html)
+            assert content_html == html
+            assert meta == {}
 
     def test_find_next_data_extracts_json(self):
         """_find_next_data — extracts JSON from __NEXT_DATA__ script tag."""

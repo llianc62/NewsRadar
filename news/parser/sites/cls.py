@@ -36,7 +36,7 @@ class ClsParser(HtmlParser):
             return html, {}
 
         content_html = article.get("content", "")
-        if not isinstance(content_html, str) or len(content_html.strip()) < 100:
+        if not isinstance(content_html, str) or not content_html.strip():
             return html, {}
 
         # Build metadata
