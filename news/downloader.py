@@ -180,6 +180,30 @@ class HostChannelPolicy:
         return _bare_host(url_or_host)
 
 
+def _normalize_bypass_hosts(value: Any) -> List[str]:
+    if not isinstance(value, (list, tuple, set, frozenset)):
+        return ["csrc.gov.cn"]
+    hosts: List[str] = []
+    for item in value:
+        if not isinstance(item, str):
+            continue
+        raw = item.strip()
+        if not raw:
+            continue
+        if raw.startswith("//"):
+            host = urlparse("https:" + raw).hostname or ""
+        elif "://" in raw:
+            host = urlparse(raw).hostname or ""
+        else:
+            host = raw.split("/", 1)[0].split(":", 1)[0]
+        host = host.strip().lower()
+        if host.startswith("www."):
+            host = host[4:]
+        if host and host not in hosts:
+            hosts.append(host)
+    return hosts
+
+
 def _browser_kwargs() -> Dict[str, Any]:
     return dict(
         browser_type="undetected",
@@ -558,12 +582,15 @@ class Downloader:
                 seed_domains=waf_domains if waf_domains is not None
                 else _WAF_DOMAINS)
         )
+        self._proxy_bypass_hosts = _normalize_bypass_hosts(
+            crawler_cfg.get("proxy_bypass_hosts", ["csrc.gov.cn"]))
         self._lock = threading.RLock()
         self._seq = 0
         self._queue: queue.PriorityQueue = queue.PriorityQueue()
         self._workers: List[threading.Thread] = []
         self._lanes: Dict[str, _WafLane] = {}
         self._session: Optional[requests.Session] = None
+        self._direct_session: Optional[requests.Session] = None
         self._stopped = False
 
     # ── Stop state ──────────────────────────────────────────────────
@@ -665,13 +692,14 @@ class Downloader:
         with self._lock:
             workers = list(self._workers)
             lanes = list(self._lanes.values())
-            session = self._session
+            sessions = [s for s in (self._session, self._direct_session)
+                        if s is not None]
         for t in workers:
             if t is not threading.current_thread():
                 t.join(timeout=5)
         for lane in lanes:
             lane.join()
-        if session is not None:
+        for session in sessions:
             try:
                 session.close()
             except Exception:
@@ -679,6 +707,7 @@ class Downloader:
         with self._lock:
             self._workers = []
             self._session = None
+            self._direct_session = None
 
     def _force_stop_crawl4ai_driver(self, crawler: Any, loop: Any) -> None:
         """Best-effort: stop the crawl4ai playwright driver after close() hung."""
@@ -710,8 +739,9 @@ class Downloader:
             t.start()
             self._workers.append(t)
 
-    def _make_session(self) -> requests.Session:
+    def _make_session(self, trust_env: bool = True) -> requests.Session:
         session = requests.Session()
+        session.trust_env = trust_env
         adapter = HTTPAdapter(
             pool_maxsize=self._max_workers,
             pool_connections=self._max_workers,
@@ -728,6 +758,27 @@ class Downloader:
         })
         session.hooks["response"].append(_hook_response_encoding)
         return session
+
+    def _bypass_proxy(self, url: str) -> bool:
+        host = (urlparse(url).hostname or "").lower()
+        if not host:
+            return False
+        for d in self._proxy_bypass_hosts:
+            if host == d or host.endswith("." + d):
+                return True
+        return False
+
+    def _session_for_url(
+        self,
+        url: str,
+        normal_session: requests.Session,
+    ) -> requests.Session:
+        if not self._bypass_proxy(url):
+            return normal_session
+        with self._lock:
+            if self._direct_session is None:
+                self._direct_session = self._make_session(trust_env=False)
+            return self._direct_session
 
     def _worker_loop(self, session: requests.Session) -> None:
         while True:
@@ -765,12 +816,23 @@ class Downloader:
         headers = {"Referer": request.referer} if request.referer else None
         last_error = "HTTP request failed"
         last_kind = "unknown"
+        use_fresh = False
         for attempt in range(1, MAX_IMMEDIATE_RETRIES + 1):
             if self._stopping():
                 return DownloadResponse(
                     ok=False, error="stopped", error_kind="stopped")
+            temp_session = None
+            status = None
+            if use_fresh:
+                temp_session = self._make_session(
+                    trust_env=not self._bypass_proxy(url))
+                req_session = temp_session
+                use_fresh = False
+            else:
+                req_session = self._session_for_url(url, session)
             try:
-                resp = session.get(url, timeout=self._timeout, headers=headers)
+                resp = req_session.get(
+                    url, timeout=self._timeout, headers=headers)
                 status = getattr(resp, "status_code", None)
                 if request.kind != "image":
                     text = getattr(resp, "text", "") or ""
@@ -778,41 +840,52 @@ class Downloader:
                     cookies = getattr(resp, "cookies", None)
                     if cookies:
                         merged = dict(waf_headers) if hasattr(waf_headers, "items") else {}
-                        merged.update(
-                            {f"cookie_{k}": v for k, v in cookies.items()})
+                        try:
+                            merged.update(
+                                {f"cookie_{k}": v for k, v in cookies.items()})
+                        except Exception:
+                            pass
                         waf_headers = merged
                     if looks_like_waf_response(status, waf_headers, text):
                         return DownloadResponse(
                             ok=False, error="WAF challenge detected",
                             error_kind="waf_challenge")
-                try:
-                    resp.raise_for_status()
-                except requests.exceptions.HTTPError as e:
-                    last_error = str(e)
-                    last_kind = classify_http_status(status)
-                    if last_kind == "unknown":
-                        last_kind = classify_request_error(e)
-                    raise
-            except requests.RequestException as e:
-                if not last_error or str(e) != last_error:
-                    last_error = str(e)
+                resp.raise_for_status()
+            except requests.exceptions.HTTPError as e:
+                last_error = str(e)
+                last_kind = classify_http_status(status)
+                if last_kind == "unknown":
                     last_kind = classify_request_error(e)
-                if attempt == MAX_IMMEDIATE_RETRIES:
-                    break
-                # 2s, 4s backoff — interruptible by private or shared stop
-                self._wait(2 ** attempt)
-                continue
-            if self._stopping():
-                return DownloadResponse(
-                    ok=False, error="stopped", error_kind="stopped")
-            if request.kind == "image":
-                resp_headers = getattr(resp, "headers", None) or {}
-                return DownloadResponse(
-                    ok=True,
-                    content=getattr(resp, "content", b"") or b"",
-                    content_type=resp_headers.get("Content-Type", ""),
-                )
-            return DownloadResponse(ok=True, html=text)
+            except requests.RequestException as e:
+                last_error = str(e)
+                last_kind = classify_request_error(e)
+            else:
+                if self._stopping():
+                    return DownloadResponse(
+                        ok=False, error="stopped", error_kind="stopped")
+                if request.kind == "image":
+                    resp_headers = getattr(resp, "headers", None) or {}
+                    return DownloadResponse(
+                        ok=True,
+                        content=getattr(resp, "content", b"") or b"",
+                        content_type=resp_headers.get("Content-Type", ""),
+                    )
+                return DownloadResponse(ok=True, html=text)
+            finally:
+                if temp_session is not None:
+                    try:
+                        temp_session.close()
+                    except Exception:
+                        pass
+            if attempt == MAX_IMMEDIATE_RETRIES:
+                break
+            if last_kind == "ssl_eof":
+                use_fresh = True
+                delay = 2 ** attempt + random.uniform(0, 1)
+            else:
+                delay = 2 ** attempt
+            # 2s, 4s backoff — interruptible by private or shared stop
+            self._wait(delay)
         if self._stopping():
             return DownloadResponse(
                 ok=False, error="stopped", error_kind="stopped")

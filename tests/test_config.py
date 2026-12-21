@@ -11,7 +11,8 @@ def test_crawler_config_exposes_consumed_keys():
     """
     cfg = load_config("config/config.yaml")["crawler"]
     for key in ("crawl_circle", "sync_circle",
-                "waf_request_interval", "retry_backoff_base_minutes"):
+                "waf_request_interval", "retry_backoff_base_minutes",
+                "proxy_bypass_hosts"):
         assert key in cfg, f"crawler 配置缺 {key},yaml 中该项将失效"
     assert "daemon_interval_minutes" not in cfg
     assert "sync_interval_minutes" not in cfg
@@ -19,6 +20,17 @@ def test_crawler_config_exposes_consumed_keys():
 
 def test_waf_request_interval_stays_three():
     assert load_config("config/config.yaml")["crawler"]["waf_request_interval"] == 3
+
+
+def test_proxy_bypass_hosts_normalized_and_default(tmp_path):
+    from config import load_config
+    base = "agent:\n  models:\n    distill:\n      protocol: openai\n      model: m\n      api_key: k\n"
+    p = tmp_path / "a.yaml"
+    p.write_text(base + "crawler:\n  proxy_bypass_hosts:\n    - ' HTTPS://WWW.CSRC.GOV.CN/path '\n    - 'foo.com:443'\n    - ''\n", encoding="utf-8")
+    assert load_config(str(p))["crawler"]["proxy_bypass_hosts"] == ["csrc.gov.cn", "foo.com"]
+    p2 = tmp_path / "b.yaml"
+    p2.write_text(base, encoding="utf-8")
+    assert load_config(str(p2))["crawler"]["proxy_bypass_hosts"] == ["csrc.gov.cn"]
 
 
 def test_agent_compression_config_defaults():

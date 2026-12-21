@@ -150,3 +150,135 @@ def test_http_response_missing_headers_ok(monkeypatch):
         assert r.ok and "ok" in r.html
     finally:
         d.close()
+
+
+def test_ssl_eof_retries_with_fresh_session(monkeypatch):
+    calls = []
+
+    class Resp:
+        status_code = 200
+        headers = {"Content-Type": "text/html"}
+        text = "<html>ok</html>"
+
+        def raise_for_status(self):
+            pass
+
+    def fake_get(self, url, **kw):
+        calls.append(id(self))
+        if len(calls) == 1:
+            raise requests.exceptions.SSLError(
+                "SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred')")
+        return Resp()
+
+    monkeypatch.setattr("news.downloader.requests.Session.get", fake_get)
+    monkeypatch.setattr("news.downloader._sleep_interruptible", lambda *a, **k: None)
+    d = Downloader({"crawler": {"timeout": 5}}, max_workers=1)
+    try:
+        r = d.submit(DownloadRequest(url="https://e.com/a", kind="html")).result(timeout=2)
+        assert r.ok and len(calls) == 2 and calls[0] != calls[1]
+    finally:
+        d.close()
+
+
+def test_ssl_cert_error_does_not_rebuild_session(monkeypatch):
+    calls = []
+
+    class Resp:
+        status_code = 200
+        headers = {"Content-Type": "text/html"}
+        text = "<html>ok</html>"
+
+        def raise_for_status(self):
+            pass
+
+    def fake_get(self, url, **kw):
+        calls.append(id(self))
+        if len(calls) == 1:
+            raise requests.exceptions.SSLError("certificate verify failed")
+        return Resp()
+
+    monkeypatch.setattr("news.downloader.requests.Session.get", fake_get)
+    monkeypatch.setattr("news.downloader._sleep_interruptible", lambda *a, **k: None)
+    d = Downloader({"crawler": {"timeout": 5}}, max_workers=1)
+    try:
+        r = d.submit(DownloadRequest(url="https://e.com/a", kind="html")).result(timeout=2)
+        assert r.ok and calls[0] == calls[1]
+    finally:
+        d.close()
+
+
+def test_proxy_bypass_uses_direct_session(monkeypatch):
+    seen = []
+    closed = []
+
+    class Resp:
+        status_code = 200
+        headers = {"Content-Type": "text/html"}
+        text = "<html>ok</html>"
+
+        def raise_for_status(self):
+            pass
+
+    def fake_get(self, url, **kw):
+        seen.append((url, self.trust_env))
+        return Resp()
+
+    def fake_close(self):
+        closed.append(id(self))
+
+    monkeypatch.setattr("news.downloader.requests.Session.get", fake_get)
+    monkeypatch.setattr("news.downloader.requests.Session.close", fake_close)
+    d = Downloader({"crawler": {"proxy_bypass_hosts": ["www.csrc.gov.cn"]}}, max_workers=1)
+    try:
+        assert d.submit(DownloadRequest(url="http://www.csrc.gov.cn/a", kind="html")).result(timeout=2).ok
+        assert d.submit(DownloadRequest(url="https://content.csrc.gov.cn/b", kind="html")).result(timeout=2).ok
+        assert d.submit(DownloadRequest(url="https://example.com/a", kind="html")).result(timeout=2).ok
+        assert seen[0] == ("http://www.csrc.gov.cn/a", False)
+        assert seen[1] == ("https://content.csrc.gov.cn/b", False)
+        assert seen[2] == ("https://example.com/a", True)
+    finally:
+        d.close()
+    assert len(set(closed)) >= 2  # 普通与直连 session 都关闭
+
+
+def test_ssl_eof_twice_uses_fresh_session_each_retry_and_final_kind(monkeypatch):
+    calls = []
+
+    class Resp:
+        status_code = 200
+        headers = {"Content-Type": "text/html"}
+        text = "<html>ok</html>"
+
+        def raise_for_status(self):
+            pass
+
+    def fake_get(self, url, **kw):
+        calls.append(id(self))
+        if len(calls) <= 2:
+            raise requests.exceptions.SSLError(
+                "SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred')")
+        return Resp()
+
+    monkeypatch.setattr("news.downloader.requests.Session.get", fake_get)
+    monkeypatch.setattr("news.downloader._sleep_interruptible", lambda *a, **k: None)
+    d = Downloader({"crawler": {"timeout": 5}}, max_workers=1)
+    try:
+        r = d.submit(DownloadRequest(url="https://e.com/a", kind="html")).result(timeout=2)
+        assert r.ok and len(calls) == 3
+        assert calls[1] != calls[0] and calls[2] != calls[1]
+    finally:
+        d.close()
+    calls2 = []
+
+    def fake_fail(self, url, **kw):
+        calls2.append(id(self))
+        raise requests.exceptions.SSLError(
+            "SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred')")
+
+    monkeypatch.setattr("news.downloader.requests.Session.get", fake_fail)
+    d2 = Downloader({"crawler": {"timeout": 5}}, max_workers=1)
+    try:
+        r2 = d2.submit(DownloadRequest(url="https://e.com/a", kind="html")).result(timeout=2)
+        assert not r2.ok and r2.error_kind == "ssl_eof" and len(calls2) == 3
+    finally:
+        d2.close()
