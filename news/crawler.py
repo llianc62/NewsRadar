@@ -53,14 +53,15 @@ class OutputStyle(Enum):
 
 
 class _MainArticle:
-    __slots__ = ("item", "task_id", "state", "error", "persist_error",
-                 "persist_attempted")
+    __slots__ = ("item", "task_id", "state", "error", "error_kind",
+                 "persist_error", "persist_attempted")
 
     def __init__(self, item: Any, task_id: Optional[int] = None):
         self.item = item
         self.task_id = task_id
         self.state = "new"  # new -> wait -> parse -> persisted/failed/stopped
         self.error = ""
+        self.error_kind = ""
         self.persist_error = False
         self.persist_attempted = False
 
@@ -528,7 +529,19 @@ class Crawler:
             f"=== Fetch complete: {result['total']} items "
             f"(persisted={result['persisted']}, failed={result['failed']}) ==="
         )
+        self._print_failure_kinds(batch.articles)
         return result
+
+    def _print_failure_kinds(self, articles: List[_MainArticle]) -> None:
+        counts: Dict[str, int] = {}
+        for art in articles:
+            if art.state == "failed":
+                kind = art.error_kind or "unknown"
+                counts[kind] = counts.get(kind, 0) + 1
+        if counts:
+            summary = ", ".join(
+                f"{k}={counts[k]}" for k in sorted(counts, key=counts.get, reverse=True))
+            print(f"[Crawler] Failure kinds: {summary}")
 
     # ═══════════════════════════════════════════════════════════════════
     # Internal — dict <-> NewsItem boundary helpers
@@ -725,7 +738,8 @@ class Crawler:
                 art.state = "parse"
             if not resp.ok:
                 self._handle_main_failure(
-                    batch, art, resp.error or "HTML download failed", is_retry)
+                    batch, art, resp.error or "HTML download failed",
+                    resp.error_kind or "unknown", is_retry)
                 return
             item = art.item
             result = self.parser.parse(
@@ -735,7 +749,7 @@ class Crawler:
             if not result:
                 print(f"[Crawler] No content extracted: {_item_get(item, 'url', '')}")
                 self._handle_main_failure(
-                    batch, art, "No content extracted", is_retry)
+                    batch, art, "No content extracted", "parse_empty", is_retry)
                 return
             self._apply_parse_result(item, result)
             self._finish_parsed_article(batch, art, is_retry)
@@ -751,8 +765,11 @@ class Crawler:
                 batch.pending -= 1
                 batch.cond.notify_all()
 
-    def _handle_main_failure(self, batch, art, error: str, is_retry: bool) -> None:
+    def _handle_main_failure(
+        self, batch, art, error: str, error_kind: str, is_retry: bool,
+    ) -> None:
         art.error = error
+        art.error_kind = error_kind
         if self._stopping():
             with batch.lock:
                 if art.state != "persisted":
@@ -762,14 +779,14 @@ class Crawler:
             if art.task_id is not None:
                 try:
                     self._get_pg_db().mark_failure_retried(
-                        art.task_id, error=error)
+                        art.task_id, error=error, error_kind=error_kind)
                 except Exception as e:
                     print(f"[Crawler] mark_failure_retried error: {e}")
             with batch.lock:
                 if art.state != "persisted":
                     art.state = "failed"
             return
-        self._record_content_fetch_failure(art.item, error)
+        self._record_content_fetch_failure(art.item, error, error_kind)
         if batch.analyze:
             try:
                 self._analyze_items([art.item])
@@ -828,6 +845,9 @@ class Crawler:
             art.persist_error = True
             art.error = str(e) or "persist failed"
             print(f"[Crawler] persist error: {e}")
+            if art.task_id is None:
+                self._record_content_fetch_failure(
+                    art.item, art.error, "persist_failed")
             with batch.lock:
                 if not batch.cancelled:
                     art.state = "failed"
@@ -850,15 +870,20 @@ class Crawler:
                     print(f"[Crawler] mark_failure_completed error: {e}")
         else:
             art.error = "persist did not write content"
+            art.error_kind = "persist_failed"
             with batch.lock:
                 if not batch.cancelled:
                     art.state = "failed"
             if art.task_id is not None:
                 try:
                     self._get_pg_db().mark_failure_retried(
-                        art.task_id, error="persist did not write content")
+                        art.task_id, error="persist did not write content",
+                        error_kind="persist_failed")
                 except Exception as e:
                     print(f"[Crawler] mark_failure_retried error: {e}")
+            else:
+                self._record_content_fetch_failure(
+                    art.item, "persist did not write content", "persist_failed")
 
     def _persist_settled(
         self, item: Any, persist_result: Any, output_style: OutputStyle,
@@ -1161,7 +1186,7 @@ class Crawler:
     # Failure Task Recorder
     # ═══════════════════════════════════════════════════════════════════
     def _record_content_fetch_failure(
-        self, item: Any, error: str,
+        self, item: Any, error: str, error_kind: str = "unknown",
     ) -> None:
         """Record a failed content fetch to the ``failed_tasks`` table."""
         url = _item_get(item, "url", "") or ""
@@ -1176,6 +1201,7 @@ class Crawler:
             "mobile_url": _item_get(item, "mobile_url", "") or "",
             "published_at": _item_get(item, "published_at", "") or "",
             "error": error,
+            "error_kind": error_kind,
         }
         try:
             pg = self._get_pg_db()
@@ -1296,7 +1322,8 @@ class Crawler:
         self, state, cond, key_results, key, entry,
         storage, dl_fut,
     ) -> None:
-        result = {"saved_path": "", "error": "stopped", "stopped": True}
+        result = {"saved_path": "", "error": "stopped", "stopped": True,
+                  "error_kind": "stopped"}
         try:
             with cond:
                 cancelled = state["cancelled"]
@@ -1310,28 +1337,32 @@ class Crawler:
                     with cond:
                         state["cancelled"] = True
                     result = {"saved_path": "", "error": "stopped",
-                              "stopped": True}
+                              "stopped": True, "error_kind": "stopped"}
                 elif not resp.ok:
                     result = {
                         "saved_path": "",
                         "error": resp.error or "Image download failed",
                         "stopped": False,
+                        "error_kind": resp.error_kind or "unknown",
                     }
                 else:
                     saved_path, error = self._save_image_response(
                         storage, resp, entry["target_dir"], entry["url"])
                     if saved_path:
                         result = {"saved_path": saved_path, "error": "",
-                                  "stopped": False}
+                                  "stopped": False, "error_kind": ""}
                     else:
                         result = {
                             "saved_path": "",
                             "error": error or "Image save failed",
                             "stopped": False,
+                            "error_kind": (
+                                "stopped" if error == "stopped"
+                                else "image_save_failed"),
                         }
         except Exception as e:
             result = {"saved_path": "", "error": str(e) or "image error",
-                      "stopped": False}
+                      "stopped": False, "error_kind": "unknown"}
         finally:
             with cond:
                 key_results[key] = result
@@ -1510,14 +1541,18 @@ class Crawler:
 
         saved_by_url: Dict[str, str] = {}
         failed_error_by_url: Dict[str, str] = {}
+        failed_kind_by_url: Dict[str, str] = {}
         for key, entry in key_entries.items():
             res = key_results.get(key) or {
-                "saved_path": "", "error": "no result", "stopped": False}
+                "saved_path": "", "error": "no result", "stopped": False,
+                "error_kind": "unknown"}
             if res.get("saved_path"):
                 saved_by_url[entry["url"]] = res["saved_path"]
             else:
                 failed_error_by_url[entry["url"]] = (
                     res.get("error") or "Image download failed")
+                failed_kind_by_url[entry["url"]] = (
+                    res.get("error_kind") or "unknown")
         downloaded = len(saved_by_url)
         failed = len(failed_error_by_url)
 
@@ -1573,7 +1608,8 @@ class Crawler:
                         pg.mark_failure_retried(
                             task_id,
                             error=failed_error_by_url.get(
-                                url, "Image download failed"))
+                                url, "Image download failed"),
+                            error_kind=failed_kind_by_url.get(url, "unknown"))
                     except Exception as e:
                         print(f"[Crawler] mark_failure_retried error: {e}")
             elif url not in saved_by_url:
@@ -1581,6 +1617,9 @@ class Crawler:
                     "url": url,
                     "target_dir": entry["target_dir"],
                     "article_url": entry["referer"],
+                    "error": failed_error_by_url.get(
+                        url, "Image download failed"),
+                    "error_kind": failed_kind_by_url.get(url, "unknown"),
                 }
                 try:
                     pg.record_failure("image_download", context, self.max_retry)
@@ -1626,6 +1665,7 @@ class Crawler:
                 "mobile_url": row.get("mobile_url", ""),
                 "published_at": row.get("published_at", ""),
                 "error": "backfill: content missing",
+                "error_kind": "backfill_missing",
             }
             try:
                 task_id = pg.record_failure(
@@ -1967,6 +2007,7 @@ class Crawler:
                     1 for a in batch.articles if a.persist_attempted)
                 result["content_success"] = sum(
                     1 for a in batch.articles if a.state == "persisted")
+                self._print_failure_kinds(batch.articles)
             except Exception as e:
                 print(f"[Crawler] Content retry error (non-fatal): {e}")
 
