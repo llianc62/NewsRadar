@@ -36,7 +36,7 @@ from news.models import NewsData, NewsItem
 from storage.files import FileStorage, LocalStorage, S3Storage
 from utils import (
     format_date_today, format_datetime_now, format_time_now, sanitize_filename,
-    http_get_with_retry, normalize_url,
+    http_get_with_retry, clean_url,
 )
 
 
@@ -50,7 +50,7 @@ def normalize_item_urls(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     for item in items:
         url = item.get("url")
         if url:
-            item["url"] = normalize_url(url)
+            item["url"] = clean_url(url)
     return items
 
 class OutputStyle(Enum):
@@ -1146,7 +1146,7 @@ class Crawler:
         ctx = task["context"]
         # 旧 failed_tasks 的 context 可能存着未归一的 URL;不归一会与
         # 迁移后的存量行在 (source_id, url) 键上分裂成两行
-        url = normalize_url(ctx.get("url", ""))
+        url = clean_url(ctx.get("url", ""))
         if not url:
             pg.mark_failure_completed(task["id"])
             return None
@@ -2004,7 +2004,7 @@ class Crawler:
                 source_type=row.get("source_type", "hotlist"),
                 tier=row.get("tier", 4),
                 priority=row.get("priority", 0),
-                url=normalize_url(row.get("url", "")),
+                url=clean_url(row.get("url", "")),
                 mobile_url=row.get("mobile_url", ""),
                 rank=row.get("rank") or 0,
                 heat_score=row.get("heat_score") or 0,

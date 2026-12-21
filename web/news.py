@@ -36,7 +36,7 @@ from news.constants import (
     TIER_LABELS,
 )
 from storage.files import FileStorage, LocalStorage, S3Storage
-from utils import format_date_today, normalize_url
+from utils import format_date_today, clean_url
 
 router = APIRouter()
 
@@ -542,7 +542,7 @@ async def fetch_news_by_url(request: Request):
             status_code=400,
         )
     # 与抓取管线同一归一口径:查重与落库都用去跟踪参数后的 URL
-    url = normalize_url(url)
+    url = clean_url(url)
 
     db = request.app.state.db
     crawler = request.app.state.crawler

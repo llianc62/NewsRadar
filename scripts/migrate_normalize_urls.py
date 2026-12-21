@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""迁移脚本：将 news_articles.url 统一为 normalize_url 归一后的形式。
+"""迁移脚本：将 news_articles.url 统一为 clean_url 归一后的形式。
 
 背景：抓取管线已改为入库前剥掉 utm 等跟踪参数（news/crawler.py
 normalize_item_urls）。存量行里仍躺着带参数的原始 URL——不迁移的话，
@@ -13,8 +13,8 @@ normalize_item_urls）。存量行里仍躺着带参数的原始 URL——不迁
   3. URL 本就干净的单行不动（幂等，可重复跑）。
 
 用法（务必先备份，见下方提示）：
-    python scripts/migrate_normalize_urls.py --dry-run
-    python scripts/migrate_normalize_urls.py --execute
+    python scripts/migrate_clean_urls.py --dry-run
+    python scripts/migrate_clean_urls.py --execute
 """
 
 import argparse
@@ -29,7 +29,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import psycopg2
 import psycopg2.extras
 
-from utils import normalize_url
+from utils import clean_url
 
 
 def plan_url_merge(rows: List[Dict]) -> Tuple[List[Tuple[Dict, str]], List[Dict]]:
@@ -42,7 +42,7 @@ def plan_url_merge(rows: List[Dict]) -> Tuple[List[Tuple[Dict, str]], List[Dict]
     """
     groups: Dict[Tuple[str, str], List[Dict]] = defaultdict(list)
     for row in rows:
-        norm = normalize_url(row["url"] or "")
+        norm = clean_url(row["url"] or "")
         row["_norm"] = norm
         groups[(row["source_id"], norm)].append(row)
 

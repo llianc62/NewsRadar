@@ -82,6 +82,25 @@ def _load_app_config(raw: Dict) -> Dict:
     }
 
 
+def _parse_bool(value: Any, default: bool = True) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in ("true", "1", "yes"):
+            return True
+        if low in ("false", "0", "no"):
+            return False
+    return default if value is None else bool(value)
+
+
+def _clamp_workers(value: Any, default: int) -> int:
+    try:
+        return max(1, int(value))
+    except (TypeError, ValueError):
+        return default
+
+
 def _load_crawler_config(raw: Dict) -> Dict:
     crawler = raw.get("crawler", {})
     return {
@@ -92,6 +111,10 @@ def _load_crawler_config(raw: Dict) -> Dict:
         "failure_retention_days": crawler.get("failure_retention_days", 7),
         "retry_batch_size": crawler.get("retry_batch_size", 200),
         "max_workers": crawler.get("max_workers", 8),
+        "source_workers": _clamp_workers(crawler.get("source_workers", 8), 8),
+        "image_max_workers": _clamp_workers(crawler.get("image_max_workers", 16), 16),
+        "download_images": _parse_bool(crawler.get("download_images", True)),
+        "image_update_circle": crawler.get("image_update_circle", 60),
         "timeout": crawler.get("timeout", 30),
         "waf_request_interval": crawler.get("waf_request_interval", 3),
         "retry_backoff_base_minutes": crawler.get("retry_backoff_base_minutes", 60),
@@ -193,7 +216,7 @@ def _load_postgresql_config(raw: Dict) -> Dict:
         "user": _get_env_str("PG_USER") or pg.get("user", "newsradar"),
         "password": _get_env_str("PG_PASSWORD") or pg.get("password", ""),
         "min_connections": pg.get("min_connections", 2),
-        "max_connections": pg.get("max_connections", 10),
+        "max_connections": pg.get("max_connections", 48),
     }
 
 
