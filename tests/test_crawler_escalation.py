@@ -169,3 +169,206 @@ def test_should_escalate_negative_kinds(kind):
     assert c._should_escalate("http", "waf_challenge") is True
     assert c._should_escalate("http", "parse_empty") is True
     c.stop()
+
+# ── Main batch escalation ────────────────────────────────────────────
+
+
+class _SyncDL:
+    """submit 内同步 set_result，触发内联回调。"""
+    def __init__(self, responses):
+        self.responses = responses
+        self.requests = []
+
+    def submit(self, req):
+        self.requests.append(req)
+        fut = Future()
+        fut.set_result(self.responses[(req.url, req.type)])
+        return fut
+
+
+def test_main_batch_sync_future_escalation_no_deadlock(monkeypatch):
+    import threading
+    import news.crawler as crawler_mod
+    policy = HostChannelPolicy(seed_domains=set())
+    pg = _pg()
+    batches = []
+
+    class _RecordingBatch(crawler_mod._MainBatch):
+        def __init__(self, *a, **kw):
+            object.__setattr__(self, "pending_history", [0])
+            super().__init__(*a, **kw)
+            batches.append(self)
+
+        def __setattr__(self, k, v):
+            object.__setattr__(self, k, v)
+            if k == "pending":
+                hist = object.__getattribute__(self, "pending_history")
+                if hist[-1] != v:
+                    hist.append(v)
+
+    monkeypatch.setattr(crawler_mod, "_MainBatch", _RecordingBatch)
+    c = Crawler({"app": {"timezone": "Asia/Shanghai"},
+                 "crawler": {"max_workers": 2}, "storage": {}},
+                pg_db=pg, host_policy=policy)
+    dl = _SyncDL({
+        ("https://e.com/a", "http"): DownloadResponse(ok=False, error="WAF challenge detected", error_kind="waf_challenge"),
+        ("https://e.com/a", "browser"): DownloadResponse(ok=True, html="<html>real</html>"),
+    })
+
+    class SR:
+        def fetch_all(self):
+            return [NewsItem(title="A", source_id="s", source_type="rss", url="https://e.com/a")]
+
+    monkeypatch.setattr(c, "_get_source_runner", lambda: SR())
+    monkeypatch.setattr(c, "_get_main_downloader", lambda: dl)
+    monkeypatch.setattr(c, "parser", _HtmlParser({"<html>real</html>": _OK}))
+    monkeypatch.setattr(c, "_get_analyzer", lambda: None)
+    box = {}
+    t = threading.Thread(target=lambda: box.setdefault("res", c.fetch_all(OutputStyle.POSTGRESQL, with_content=True)), daemon=True)
+    t.start(); t.join(2)
+    assert not t.is_alive(), "升级同步回调死锁"
+    assert box["res"]["persisted"] == 1 and box["res"]["failed"] == 0
+    assert [r.type for r in dl.requests] == ["http", "browser"]
+    assert policy.is_browser_first("https://e.com/a") is True
+    assert batches and batches[0].pending_history == [0, 1, 2, 1, 0]
+    assert min(batches[0].pending_history) >= 0
+    pg.record_failure.assert_not_called()
+    c.stop()
+
+
+def test_main_batch_parse_empty_failure_records_once(monkeypatch):
+    policy = HostChannelPolicy(seed_domains=set())
+    pg = _pg()
+    c = Crawler({"app": {"timezone": "Asia/Shanghai"}, "crawler": {"max_workers": 2}, "storage": {}},
+                pg_db=pg, host_policy=policy)
+    dl = _SyncDL({
+        ("https://e.com/a", "http"): DownloadResponse(ok=True, html="<html>noise1</html>"),
+        ("https://e.com/a", "browser"): DownloadResponse(ok=True, html="<html>noise2</html>"),
+    })
+
+    class SR:
+        def fetch_all(self):
+            return [NewsItem(title="A", source_id="s", source_type="rss", url="https://e.com/a")]
+
+    monkeypatch.setattr(c, "_get_source_runner", lambda: SR())
+    monkeypatch.setattr(c, "_get_main_downloader", lambda: dl)
+    monkeypatch.setattr(c, "parser", _HtmlParser({}))
+    monkeypatch.setattr(c, "_get_analyzer", lambda: None)
+    res = c.fetch_all(OutputStyle.POSTGRESQL, with_content=True)
+    assert res["persisted"] == 0 and res["failed"] == 1
+    assert [r.type for r in dl.requests] == ["http", "browser"]
+    pg.record_failure.assert_called_once()
+    assert pg.record_failure.call_args[0][1]["error_kind"] == "parse_empty"
+    pg.mark_failure_retried.assert_not_called()
+    assert pg.save_news_data.call_count == 1  # 仅最终失败元数据一次，升级前不 persist
+    assert policy.is_browser_first("https://e.com/a") is False
+    c.stop()
+
+
+def _retry_task(task_id=9, url="https://e.com/a"):
+    return {"id": task_id, "task_type": "content_fetch",
+            "context": {"url": url, "source_id": "s", "title": "A"},
+            "retry_times": 0, "max_retry": 3, "last_retry": None,
+            "status": "pending", "created_at": "2026-12-22 00:00:00",
+            "updated_at": "2026-12-22 00:00:00"}
+
+
+def test_retry_batch_escalation_success_marks_completed(monkeypatch):
+    policy = HostChannelPolicy(seed_domains=set())
+    pg = _pg()
+    pg.cleanup_expired_failures.return_value = 0
+    pg.get_pending_failures.return_value = [_retry_task()]
+    pg.get_missing_content_articles.return_value = []
+    pg.article_has_content.side_effect = [False, True]
+    c = Crawler({"app": {"timezone": "Asia/Shanghai"}, "crawler": {"max_workers": 2}, "storage": {}},
+                pg_db=pg, host_policy=policy)
+    dl = _SyncDL({
+        ("https://e.com/a", "http"): DownloadResponse(ok=False, error="WAF challenge detected", error_kind="waf_challenge"),
+        ("https://e.com/a", "browser"): DownloadResponse(ok=True, html="<html>real</html>"),
+    })
+    monkeypatch.setattr(c, "_get_main_downloader", lambda: dl)
+    monkeypatch.setattr(c, "parser", _HtmlParser({"<html>real</html>": _OK}))
+    monkeypatch.setattr(c, "_get_analyzer", lambda: None)
+    res = c.retry_failed_tasks()
+    assert res["content_success"] == 1
+    assert [r.type for r in dl.requests] == ["http", "browser"]
+    pg.mark_failure_completed.assert_called_once_with(9)
+    pg.mark_failure_retried.assert_not_called()
+    pg.record_failure.assert_not_called()
+    c.stop()
+
+
+def test_retry_batch_escalation_failure_marks_retried_with_kind(monkeypatch):
+    policy = HostChannelPolicy(seed_domains=set())
+    pg = _pg()
+    pg.cleanup_expired_failures.return_value = 0
+    pg.get_pending_failures.return_value = [_retry_task()]
+    pg.get_missing_content_articles.return_value = []
+    pg.article_has_content.return_value = False
+    c = Crawler({"app": {"timezone": "Asia/Shanghai"}, "crawler": {"max_workers": 2}, "storage": {}},
+                pg_db=pg, host_policy=policy)
+    dl = _SyncDL({
+        ("https://e.com/a", "http"): DownloadResponse(ok=False, error="WAF challenge detected", error_kind="waf_challenge"),
+        ("https://e.com/a", "browser"): DownloadResponse(ok=True, html="<html>noise</html>"),
+    })
+    monkeypatch.setattr(c, "_get_main_downloader", lambda: dl)
+    monkeypatch.setattr(c, "parser", _HtmlParser({}))
+    monkeypatch.setattr(c, "_get_analyzer", lambda: None)
+    res = c.retry_failed_tasks()
+    assert res["content_success"] == 0
+    assert [r.type for r in dl.requests] == ["http", "browser"]
+    pg.mark_failure_retried.assert_called_once_with(
+        9, error="No content extracted", error_kind="parse_empty")
+    pg.mark_failure_completed.assert_not_called()
+    pg.record_failure.assert_not_called()
+    c.stop()
+
+
+def test_main_batch_browser_start_failed_clears_learned_and_no_escalation(monkeypatch):
+    policy = HostChannelPolicy(seed_domains=set())
+    policy.mark_browser_first("https://e.com/a")
+    pg = _pg()
+    c = Crawler({"app": {"timezone": "Asia/Shanghai"}, "crawler": {"max_workers": 1}, "storage": {}},
+                pg_db=pg, host_policy=policy)
+    dl = _SyncDL({
+        ("https://e.com/a", "browser"): DownloadResponse(ok=False, error="browser lane start failed: x", error_kind="browser_start_failed"),
+    })
+
+    class SR:
+        def fetch_all(self):
+            return [NewsItem(title="A", source_id="s", source_type="rss", url="https://e.com/a")]
+
+    monkeypatch.setattr(c, "_get_source_runner", lambda: SR())
+    monkeypatch.setattr(c, "_get_main_downloader", lambda: dl)
+    monkeypatch.setattr(c, "_get_analyzer", lambda: None)
+    res = c.fetch_all(OutputStyle.POSTGRESQL, with_content=True)
+    assert res["failed"] == 1
+    assert [r.type for r in dl.requests] == ["browser"]
+    assert policy.is_browser_first("https://e.com/a") is False
+    pg.record_failure.assert_called_once()
+    c.stop()
+
+
+def test_main_batch_browser_waf_challenge_marks_and_does_not_escalate(monkeypatch):
+    policy = HostChannelPolicy(seed_domains=set())
+    policy.mark_browser_first("https://e.com/a")
+    pg = _pg()
+    c = Crawler({"app": {"timezone": "Asia/Shanghai"}, "crawler": {"max_workers": 1}, "storage": {}},
+                pg_db=pg, host_policy=policy)
+    dl = _SyncDL({
+        ("https://e.com/a", "browser"): DownloadResponse(ok=False, error="WAF challenge detected", error_kind="waf_challenge"),
+    })
+
+    class SR:
+        def fetch_all(self):
+            return [NewsItem(title="A", source_id="s", source_type="rss", url="https://e.com/a")]
+
+    monkeypatch.setattr(c, "_get_source_runner", lambda: SR())
+    monkeypatch.setattr(c, "_get_main_downloader", lambda: dl)
+    monkeypatch.setattr(c, "_get_analyzer", lambda: None)
+    res = c.fetch_all(OutputStyle.POSTGRESQL, with_content=True)
+    assert res["failed"] == 1
+    assert [r.type for r in dl.requests] == ["browser"]
+    assert policy.is_browser_first("https://e.com/a") is True
+    assert pg.record_failure.call_args[0][1]["error_kind"] == "waf_challenge"
+    c.stop()

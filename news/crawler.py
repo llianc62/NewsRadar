@@ -53,7 +53,7 @@ class OutputStyle(Enum):
 
 
 class _MainArticle:
-    __slots__ = ("item", "task_id", "state", "error", "error_kind",
+    __slots__ = ("item", "task_id", "state", "error", "error_kind", "type",
                  "persist_error", "persist_attempted")
 
     def __init__(self, item: Any, task_id: Optional[int] = None):
@@ -62,6 +62,7 @@ class _MainArticle:
         self.state = "new"  # new -> wait -> parse -> persisted/failed/stopped
         self.error = ""
         self.error_kind = ""
+        self.type = "http"
         self.persist_error = False
         self.persist_attempted = False
 
@@ -703,6 +704,7 @@ class Crawler:
                     if batch.cancelled:
                         art.state = "stopped"
                         continue
+                    art.type = self._initial_type(url)
                     batch.pending += 1
                     art.state = "wait"
                 if downloader is None:
@@ -718,11 +720,13 @@ class Crawler:
                         continue
                 try:
                     fut = downloader.submit(DownloadRequest(
-                        url=url, kind="html", priority=PRIORITY_HIGH))
+                        url=url, kind="html", priority=PRIORITY_HIGH,
+                        type=art.type))
                 except Exception as e:
                     fut = Future()
                     fut.set_result(DownloadResponse(
-                        ok=False, error=str(e) or "submit failed"))
+                        ok=False, error=str(e) or "submit failed",
+                        error_kind="unknown"))
                 fut.add_done_callback(
                     lambda f, a=art: self._on_main_download_done(
                         batch, a, f, is_retry))
@@ -777,18 +781,27 @@ class Crawler:
                         art.state = "stopped"
                     return
                 art.state = "parse"
+            item = art.item
+            url = _item_get(item, "url", "") or ""
             if not resp.ok:
+                kind = resp.error_kind or "unknown"
+                if self._should_escalate(art.type, kind):
+                    self._resubmit_main_browser(batch, art, is_retry, kind)
+                    return
+                self._note_type_failure(url, art.type, kind)
                 self._handle_main_failure(
                     batch, art, resp.error or "HTML download failed",
-                    resp.error_kind or "unknown", is_retry)
+                    kind, is_retry)
                 return
-            item = art.item
-            result = self.parser.parse(
-                _item_get(item, "source_id", "") or "", resp.html,
-                _item_get(item, "url", "") or "",
-            )
-            if not result:
-                print(f"[Crawler] No content extracted: {_item_get(item, 'url', '')}")
+            result, _ = self._parse_with_quality(
+                _item_get(item, "source_id", "") or "", resp.html, url)
+            if result is None:
+                if self._should_escalate(art.type, "parse_empty"):
+                    self._resubmit_main_browser(
+                        batch, art, is_retry, "parse_empty")
+                    return
+                print(f"[Crawler] No content extracted: {url}")
+                self._note_type_failure(url, art.type, "parse_empty")
                 self._handle_main_failure(
                     batch, art, "No content extracted", "parse_empty", is_retry)
                 return
@@ -805,6 +818,34 @@ class Crawler:
             with batch.cond:
                 batch.pending -= 1
                 batch.cond.notify_all()
+
+    def _resubmit_main_browser(
+        self, batch, art, is_retry: bool, error_kind: str,
+    ) -> None:
+        """Five-step browser resubmit: state/pending under cond, submit unlocked."""
+        url = _item_get(art.item, "url", "") or ""
+        with batch.cond:
+            if batch.cancelled or self._stopping():
+                if art.state in ("wait", "parse"):
+                    art.state = "stopped"
+                return
+            self._note_type_failure(url, art.type, error_kind)
+            art.type = "browser"
+            art.state = "wait"
+            batch.pending += 1
+        try:
+            downloader = self._get_main_downloader()
+            fut = downloader.submit(DownloadRequest(
+                url=url, kind="html", priority=PRIORITY_HIGH,
+                type="browser"))
+        except Exception as e:
+            fut = Future()
+            fut.set_result(DownloadResponse(
+                ok=False, error=str(e) or "submit failed",
+                error_kind="unknown"))
+        fut.add_done_callback(
+            lambda f, a=art: self._on_main_download_done(
+                batch, a, f, is_retry))
 
     def _handle_main_failure(
         self, batch, art, error: str, error_kind: str, is_retry: bool,
