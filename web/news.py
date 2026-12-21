@@ -27,6 +27,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+from news.crawler import OutputStyle
 from web.config import render_template
 from news.constants import (
     SENTIMENT_NEGATIVE_THRESHOLD,
@@ -137,7 +138,7 @@ def _run_fetch_url(url: str, crawler, notif: dict, db, ns) -> None:
     try:
         notif["status"] = "running"
         ns.push_sse_event({"type": "update", "notification": dict(notif)})
-        crawler.fetch(url, 1, True, True)  # OutputStyle.POSTGRESQL = 1
+        crawler.fetch(url, OutputStyle.POSTGRESQL, True)
         notif["status"] = "completed"
         article = db.get_article_by_url(url)
         if article:
@@ -159,7 +160,7 @@ def _run_refetch(article_id: int, crawler, notif: dict, db, ns) -> None:
             raise ValueError("文章不存在")
 
         article["content"] = ""
-        crawler.enrich_content(article, with_image=True)
+        crawler.enrich_content(article)
         if not article.get("content"):
             # 抓取失败/被关闭信号打断:不写回空正文,保留库中原正文
             raise RuntimeError("正文抓取失败,已保留原正文")

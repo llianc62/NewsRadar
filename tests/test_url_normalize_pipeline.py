@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import MagicMock
 
-from news.crawler import Crawler, normalize_item_urls
+from news.crawler import Crawler
 
 
 def _load_migration_module():
@@ -17,21 +17,25 @@ def _load_migration_module():
     return mod
 
 
-# ── normalize_item_urls ────────────────────────────────────────────
+# ── Fetcher 产出前清洗 URL（normalize_item_urls 已删除） ──────────
 
 
-def test_normalize_item_urls_strips_tracking_params():
-    items = [{"url": "https://x.com/a?utm_source=rss&utm_medium=feed&id=1"}]
-    normalize_item_urls(items)
-    assert items[0]["url"] == "https://x.com/a?id=1"
+def test_fetcher_output_is_cleaned(monkeypatch):
+    import json
+    from news.fetcher.newsnow import NewsFetcher, NewsnowFetcher
 
-
-def test_normalize_item_urls_clean_url_unchanged_and_missing_safe():
-    items = [{"url": "https://x.com/a"}, {"url": ""}, {}]
-    normalize_item_urls(items)
-    assert items[0]["url"] == "https://x.com/a"
-    assert items[1]["url"] == ""
-    assert "url" not in items[2]
+    payload = {"status": "success", "updatedTime": 1766376000000,
+               "items": [{"title": "A",
+                          "url": "https://x.com/a?utm_source=rss&utm_medium=feed&id=1"}]}
+    monkeypatch.setattr(
+        NewsFetcher, "fetch_data",
+        lambda self, id_info, **kw: (json.dumps(payload), "s", "S"),
+    )
+    cfg = {"crawler": {"newsnow": {
+        "enabled": True, "sources": [{"id": "s", "name": "S"}],
+    }}}
+    items = NewsnowFetcher(cfg, cfg["crawler"]["newsnow"]["sources"][0]).fetch_items()
+    assert items[0].url == "https://x.com/a?id=1"
 
 
 # ── 同步分片行 → NewsData ──────────────────────────────────────────

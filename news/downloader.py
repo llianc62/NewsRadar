@@ -36,6 +36,9 @@ _WAF_CHALLENGE_SIGNS = (
     "__waf_verification_challenge", "正在进行安全检测",
 )
 MAX_IMMEDIATE_RETRIES = 3
+# Task priorities (higher runs first): HTML content high, images low
+PRIORITY_HIGH = 10
+PRIORITY_LOW = 0
 
 
 def _waf_domain_name(url: str) -> str:

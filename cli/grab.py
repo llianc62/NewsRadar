@@ -37,9 +37,7 @@ def grab_one(
     config = load_config("config/config.yaml")
     crawler = Crawler(config=config)
     try:
-        crawler.fetch(url, output_style,
-                      with_content=with_content, with_image=with_image,
-                      target_storage=StorageTarget.LOCAL)
+        crawler.fetch(url, output_style, with_content=with_content)
     except Exception as e:
         print(f"抓取失败: {e}", file=sys.stderr)
         crawler.close()

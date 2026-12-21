@@ -28,12 +28,16 @@ from requests.adapters import HTTPAdapter
 from enum import Enum
 from urllib.parse import urlparse
 from typing import Any, Dict, List, Optional, Tuple
-from concurrent.futures import ThreadPoolExecutor, wait
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 
 from news.fetcher import NewsnowFetcher, RssFetcher
 from news.parser import registry as parser
 from news.images import ImageProcessor
 from news.models import NewsData, NewsItem
+from news.downloader import (
+    DownloadRequest, DownloadResponse, Downloader,
+    PRIORITY_HIGH, PRIORITY_LOW,
+)
 from storage.files import FileStorage, LocalStorage, S3Storage
 from utils import (
     format_date_today, format_datetime_now, format_time_now, sanitize_filename,
@@ -47,19 +51,6 @@ def _item_get(item: Any, key: str, default: Any = None) -> Any:
         return item.get(key, default)
     return getattr(item, key, default)
 
-
-def normalize_item_urls(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Strip tracking params from item URLs, in place.
-
-    The same story can arrive via RSS (with utm params) and a hot list
-    (clean URL); raw-string dedup treats them as two articles and the
-    ``(source_id, url)`` UPSERT key would split them into two rows.
-    """
-    for item in items:
-        url = item.get("url")
-        if url:
-            item["url"] = clean_url(url)
-    return items
 
 class OutputStyle(Enum):
     MARKDOWN = "markdown"
@@ -76,6 +67,28 @@ class StorageTarget(Enum):
 
     LOCAL = "local"
     RESOURCE = "resource"
+
+
+class _MainArticle:
+    __slots__ = ("item", "task_id", "state", "error", "persist_error")
+
+    def __init__(self, item: Any, task_id: Optional[int] = None):
+        self.item = item
+        self.task_id = task_id
+        self.state = "new"  # new -> wait -> parse -> persisted/failed/stopped
+        self.error = ""
+        self.persist_error = False
+
+
+class _MainBatch:
+    def __init__(self, analyze: bool, output_style: OutputStyle):
+        self.lock = threading.Lock()
+        self.cond = threading.Condition(self.lock)
+        self.pending = 0
+        self.cancelled = False
+        self.articles: List[_MainArticle] = []
+        self.analyze = analyze
+        self.output_style = output_style
 
 MAX_IMAGE_PROCESSOR_WORKERS = 20  # Limit for concurrent image downloads
 
@@ -159,6 +172,13 @@ class Crawler:
 
         # Thread pool (lazy)
         self._executor: Optional[ThreadPoolExecutor] = None
+
+        # Downloader pools (lazy, Crawler-level; html and image isolated)
+        self._main_downloader: Optional[Downloader] = None
+        self._image_downloader: Optional[Downloader] = None
+        self._source_runner: Any = None
+        self.download_images = bool(cfg.get("download_images", True))
+        self.image_max_workers = max(1, int(cfg.get("image_max_workers", 16)))
 
         # DB connections (lazy or injected)
         self._pg_db = pg_db
@@ -366,79 +386,80 @@ class Crawler:
     # Public API
     # ═══════════════════════════════════════════════════════════════════
 
+    # ── Downloader / SourceRunner (lazy, test seams) ────────────────
+
+    def _get_source_runner(self):
+        if self._source_runner is None:
+            from news.fetcher.runner import SourceRunner
+            self._source_runner = SourceRunner.from_config(
+                self._config, stop_event=self._stop_event)
+        return self._source_runner
+
+    def _get_main_downloader(self) -> Downloader:
+        with self._stop_lock:
+            if self._stopped:
+                raise RuntimeError("Crawler stopped")
+            if self._main_downloader is None:
+                self._main_downloader = Downloader(
+                    self._config, max_workers=self.max_workers, kind="html",
+                    waf_domains=_WAF_DOMAINS, stop_event=self._stop_event,
+                )
+            return self._main_downloader
+
+    def _get_image_downloader(self) -> Downloader:
+        with self._stop_lock:
+            if self._stopped:
+                raise RuntimeError("Crawler stopped")
+            if self._image_downloader is None:
+                self._image_downloader = Downloader(
+                    self._config, max_workers=self.image_max_workers,
+                    kind="image", waf_domains=frozenset(),
+                    stop_event=self._stop_event,
+                )
+            return self._image_downloader
+
+    # ═══════════════════════════════════════════════════════════════════
+    # Public API
+    # ═══════════════════════════════════════════════════════════════════
+
     def fetch(
         self,
         url: str,
         output_style: OutputStyle,
         with_content: bool = True,
-        with_image: bool = False,
-        target_storage: StorageTarget | None = None,
     ) -> None:
-        """Grab a single URL — download, parse, optionally download images, save.
-
-        Args:
-            url: Web page URL to fetch.
-            output_style: Persistence target.
-            with_content: If False, save metadata only (no HTTP request).
-            with_image: If True, download article images after parsing.
-            target_storage: Which storage backend to use for images.
-                :attr:`StorageTarget.LOCAL` — local filesystem.
-                :attr:`StorageTarget.RESOURCE` — S3/MinIO.
-                ``None`` (default) — resource if available, else local.
-        """
+        """Grab a single URL — download, parse, analyze, persist."""
         if self._stopping():
             raise RuntimeError("daemon is shutting down")
+        url = clean_url(url)
+        item = NewsItem(
+            title="",
+            source_id="manual",
+            source_type="manual",
+            source_name="人工添加",
+            url=url,
+        )
 
-        item: Dict[str, Any] = {
-            "title": "",
-            "source_id": "manual",
-            "source_type": "manual",
-            "source_name": "人工添加",
-            "url": url,
-            "rank": 0,
-            "content": "",
-        }
+        downloader = self._get_main_downloader()
+        try:
+            resp = downloader.submit(
+                DownloadRequest(url=url, kind="html", priority=PRIORITY_HIGH)
+            ).result()
+        except Exception as e:
+            raise RuntimeError(f"页面下载失败: {e}") from e
+        if not resp.ok:
+            raise RuntimeError(f"页面下载失败: {resp.error or 'unknown error'}")
 
-        # ── Download HTML ──────────────────────────────────────────
-        if self._is_waf_domain(url):
-            html, error = self._download_with_crawl4ai(url, self.timeout)
-            if html is None:
-                raise Exception(f"crawl4ai 页面下载失败: {error}")
-        else:
-            try:
-                resp = self.session().get(url, timeout=self.timeout)
-                resp.raise_for_status()
-            except requests.RequestException as e:
-                raise requests.RequestException(
-                    f"HTTP 请求失败: {e}"
-                ) from e
-            html = resp.text
-
-        # ── Parse to Markdown ──────────────────────────────────────
-        result = self.parser.parse(item["source_id"], html, url)
+        result = self.parser.parse(item.source_id, resp.html, url)
         if not result:
             raise Exception(f"无法提取页面正文内容: {url}")
+        self._apply_parse_result(item, result)
+        if not with_content:
+            item.content = ""
 
-        item["title"] = result.get("title")
-        item["author"] = result.get("author", "")
-        item["published_at"] = result.get("published_at", "")
-        item["summary"] = result.get("summary", "")
-        item["category"] = result.get("category", "")
-        item["tags"] = result.get("tags", [])
-
-        if with_content:
-            item["content"] = result["markdown"]
-            if with_image:
-                storage = self._resource_storage
-                if target_storage == StorageTarget.LOCAL:
-                    storage = self._local_storage
-                self._run_batch_image_download([item], storage)
-
-        # ── Analysis + Persistence ──────────────────────────────────
         self._analyze_items(item)
         self.persist(item, output_style=output_style)
         if output_style == OutputStyle.POSTGRESQL:
-            # 派生层（提炼行 + 向量）只在 PG 模式写入
             self._persist_distilled([item])
             self._persist_embeddings([item])
 
@@ -446,96 +467,488 @@ class Crawler:
         self,
         output_style: OutputStyle,
         with_content: bool = False,
-        with_image: bool = False,
     ) -> dict:
-        """Fetch from all configured sources (hot-list + RSS).
-
-        When *output_style* is a DB backend the data is persisted
-        automatically — callers do **not** need a separate save step.
-
-        When *with_image* is True (only meaningful when *with_content*
-        is also True), article images are downloaded in parallel after
-        content parsing.
-        """
+        """Fetch all configured sources; with content, persist each article
+        as soon as it is parsed (never waits for images)."""
         timezone = self._config["app"]["timezone"]
         date = format_date_today(timezone)
         time_str = format_time_now(timezone)
-
         print(f"=== Crawler === {date} {time_str}")
-        all_items: List[Dict[str, Any]] = []
 
-        # ── Hot-list ───────────────────────────────────────────────
-        newsnow_cfg = self._config["crawler"]["newsnow"]
-        if newsnow_cfg["enabled"]:
-            print(f"\n[Hot-list] Fetching {len(newsnow_cfg['sources'])} platforms...")
-            fetcher = NewsnowFetcher(self._config)
-            results = fetcher.fetch()
-            if results:
-                all_items.extend(results)
+        if self._stopping():
+            return {"total": 0, "hotlist": 0, "rss": 0,
+                    "persisted": 0, "failed": 0}
 
-        # ── RSS ────────────────────────────────────────────────────
-        rss_cfg = self._config["crawler"]["rss"]
-        if rss_cfg["enabled"] and not self._stopping():
-            print("\n[RSS] Fetching feeds...")
-            rss_fetcher = RssFetcher(self._config, timezone)
-            rss_results = rss_fetcher.fetch()
-            if rss_results:
-                all_items.extend(rss_results)
+        items = self._get_source_runner().fetch_all()
+        if self._stopping():
+            return {"total": 0, "hotlist": 0, "rss": 0,
+                    "persisted": 0, "failed": 0}
 
-        # ── Normalize URLs (strip tracking params) before dedup ────
-        all_items = normalize_item_urls(all_items)
+        items = self._dedup_items_by_url(items)
+        items = self._filter_existing_content_urls(items)
 
-        # ── Cross-source URL dedup ─────────────────────────────────
-        all_items = self._dedup_items_by_url(all_items)
-
-        all_items = self._filter_existing_content_urls(all_items)
-
-        # ── Enrichment ─────────────────────────────────────────────
-        if with_content:
-            self.enrich_content(*all_items, with_image=with_image)
-
-        # ── Analysis ───────────────────────────────────────────────
-        self._analyze_items(*all_items)
-
-        # ── Persistence ────────────────────────────────────────────
-        self.persist(*all_items, output_style=output_style)
-        if output_style == OutputStyle.POSTGRESQL:
-            # 派生层（提炼行 + 向量）只在 PG 模式写入
-            self._persist_distilled(all_items)
-            self._persist_embeddings(all_items)
-
-        print(f"=== Fetch complete: {len(all_items)} items ===")
-        return {
-            "total": len(all_items),
-            "hotlist": len([i for i in all_items if i.get("source_type") == "hotlist"]),
-            "rss": len([i for i in all_items if i.get("source_type") == "rss"]),
+        result = {
+            "total": len(items),
+            "hotlist": sum(
+                1 for it in items
+                if _item_get(it, "source_type", "") == "hotlist"),
+            "rss": sum(
+                1 for it in items
+                if _item_get(it, "source_type", "") == "rss"),
+            "persisted": 0,
+            "failed": 0,
         }
 
+        if not with_content:
+            self._analyze_items(*items)
+            self.persist(*items, output_style=output_style)
+            if output_style == OutputStyle.POSTGRESQL:
+                self._persist_distilled(items)
+                self._persist_embeddings(items)
+            result["persisted"] = len(items)
+            print(f"=== Fetch complete: {len(items)} items ===")
+            return result
+
+        articles = [_MainArticle(item) for item in items]
+        batch = self._run_main_batch(
+            articles, analyze=True, output_style=output_style)
+        result["persisted"] = sum(
+            1 for a in batch.articles if a.state == "persisted")
+        result["failed"] = sum(
+            1 for a in batch.articles if a.state == "failed")
+        print(
+            f"=== Fetch complete: {result['total']} items "
+            f"(persisted={result['persisted']}, failed={result['failed']}) ==="
+        )
+        return result
+
     # ═══════════════════════════════════════════════════════════════════
-    # Internal — content enrichment (shared by fetch_all + cloud sync)
+    # Internal — dict <-> NewsItem boundary helpers
     # ═══════════════════════════════════════════════════════════════════
 
-    def enrich_content(
+    def _dict_to_newsitem(self, row: Dict[str, Any]) -> NewsItem:
+        tags_val = row.get("tags", [])
+        if isinstance(tags_val, str):
+            try:
+                tags = json.loads(tags_val)
+            except (json.JSONDecodeError, TypeError):
+                tags = []
+        elif isinstance(tags_val, list):
+            tags = tags_val
+        else:
+            tags = []
+        ranks_val = row.get("ranks", [])
+        if isinstance(ranks_val, str):
+            try:
+                ranks = json.loads(ranks_val)
+            except (json.JSONDecodeError, TypeError):
+                ranks = []
+        elif isinstance(ranks_val, list):
+            ranks = ranks_val
+        else:
+            ranks = []
+        sid = row.get("source_id", "manual") or "manual"
+        ti = self._source_tiers.get(sid, {})
+        tier = row.get("tier")
+        if tier is None:
+            tier = ti.get("tier", 4)
+        priority = row.get("priority")
+        if priority is None:
+            priority = ti.get("priority", 0)
+        return NewsItem(
+            title=row.get("title", "") or "",
+            source_id=sid,
+            source_name=row.get("source_name", "") or "",
+            source_type=row.get("source_type", "hotlist") or "hotlist",
+            tier=tier,
+            priority=priority,
+            url=row.get("url", "") or "",
+            mobile_url=row.get("mobile_url", "") or "",
+            rank=row.get("rank", 0) or 0,
+            guid=row.get("guid", "") or "",
+            summary=row.get("summary", "") or "",
+            content=row.get("content", "") or "",
+            author=row.get("author", "") or "",
+            category=row.get("category", "") or "",
+            tags=tags,
+            ranks=ranks,
+            heat_score=row.get("heat_score", 0) or 0,
+            sentiment_score=row.get("sentiment_score", 0) or 0,
+            published_at=row.get("published_at", "") or "",
+            crawled_at=(row.get("crawled_at", "")
+                        or row.get("created_at", "") or ""),
+        )
+
+    def _writeback_newsitem(self, row: Dict[str, Any], item: NewsItem) -> None:
+        for key in ("title", "content", "author", "published_at",
+                    "summary", "category", "tags"):
+            row[key] = getattr(item, key)
+
+    def _apply_parse_result(self, item: Any, result: Dict[str, Any]) -> None:
+        if isinstance(item, dict):
+            item["title"] = result.get("title")
+            item["author"] = result.get("author", "")
+            item["published_at"] = result.get("published_at", "")
+            item["summary"] = result.get("summary", "")
+            item["category"] = result.get("category", "")
+            item["tags"] = result.get("tags", [])
+            item["content"] = result["markdown"]
+        else:
+            item.title = result.get("title")
+            item.author = result.get("author", "")
+            item.published_at = result.get("published_at", "")
+            item.summary = result.get("summary", "")
+            item.category = result.get("category", "")
+            item.tags = result.get("tags", [])
+            item.content = result["markdown"]
+
+    # ═══════════════════════════════════════════════════════════════════
+    # Internal — main content pipeline (immediate persist, no images)
+    # ═══════════════════════════════════════════════════════════════════
+
+    def _run_main_batch(
         self,
-        *items: Dict[str, Any],
-        with_image: bool = False,
-    ) -> None:
-        """Enrich items with parsed Markdown content and optionally images.
+        articles: List[_MainArticle],
+        *,
+        analyze: bool,
+        output_style: OutputStyle,
+        is_retry: bool = False,
+    ) -> _MainBatch:
+        batch = _MainBatch(analyze, output_style)
+        batch.articles = list(articles)
+        if not batch.articles:
+            return batch
+        if self._stopping():
+            with batch.cond:
+                batch.cancelled = True
+            for art in batch.articles:
+                if art.state == "new":
+                    art.state = "stopped"
+            return batch
 
-        Phase 1: download HTML + parse to Markdown via thread pool.
-        Phase 2 (optional): download article images and replace URLs in-place.
+        downloader = None
+        inline_articles: List[_MainArticle] = []
+        for art in batch.articles:
+            item = art.item
+            url = _item_get(item, "url", "") or ""
+            if url:
+                if self._stopping():
+                    with batch.cond:
+                        batch.cancelled = True
+                    art.state = "stopped"
+                    continue
+                with batch.cond:
+                    if batch.cancelled:
+                        art.state = "stopped"
+                        continue
+                    batch.pending += 1
+                    art.state = "wait"
+                if downloader is None:
+                    try:
+                        downloader = self._get_main_downloader()
+                    except Exception as e:
+                        print(f"[Crawler] main downloader unavailable: {e}")
+                        with batch.cond:
+                            batch.cancelled = True
+                            batch.pending -= 1
+                            batch.cond.notify_all()
+                        art.state = "stopped"
+                        continue
+                try:
+                    fut = downloader.submit(DownloadRequest(
+                        url=url, kind="html", priority=PRIORITY_HIGH))
+                except Exception as e:
+                    fut = Future()
+                    fut.set_result(DownloadResponse(
+                        ok=False, error=str(e) or "submit failed"))
+                fut.add_done_callback(
+                    lambda f, a=art: self._on_main_download_done(
+                        batch, a, f, is_retry))
+            elif _item_get(item, "content"):
+                art.state = "inline"
+                inline_articles.append(art)
+            else:
+                art.state = "failed"
+                art.error = "missing url and content"
 
-        Each item dict is mutated in-place — ``content``, ``title``,
-        ``author``, ``published_at``, ``summary``, ``category``, ``tags``
-        are set or updated.  Items without a URL are silently skipped.
-        """
-        batch_list = list(items)
-        self._run_batch_parse(batch_list)
-        if with_image:
-            self._run_batch_image_download(
-                batch_list,
-                image_storage=self._resource_storage
+        for art in inline_articles:
+            if self._stopping():
+                with batch.cond:
+                    batch.cancelled = True
+            with batch.cond:
+                if batch.cancelled:
+                    art.state = "stopped"
+                    continue
+                art.state = "inline"
+            self._process_inline_article(batch, art, is_retry)
+
+        with batch.cond:
+            while batch.pending > 0 and not batch.cancelled:
+                if self._stopping():
+                    batch.cancelled = True
+                    break
+                batch.cond.wait(timeout=0.5)
+            for art in batch.articles:
+                if art.state in ("new", "wait"):
+                    art.state = "stopped"
+        return batch
+
+    def _on_main_download_done(self, batch, art, fut, is_retry):
+        try:
+            with batch.lock:
+                if batch.cancelled:
+                    if art.state in ("wait", "parse"):
+                        art.state = "stopped"
+                    return
+            try:
+                resp = fut.result()
+            except Exception as e:
+                resp = DownloadResponse(ok=False, error=str(e) or "download failed")
+            if self._stopping() or (not resp.ok and resp.error == "stopped"):
+                with batch.lock:
+                    if art.state in ("wait", "parse"):
+                        art.state = "stopped"
+                return
+            with batch.lock:
+                if batch.cancelled:
+                    if art.state in ("wait", "parse"):
+                        art.state = "stopped"
+                    return
+                art.state = "parse"
+            if not resp.ok:
+                self._handle_main_failure(
+                    batch, art, resp.error or "HTML download failed", is_retry)
+                return
+            item = art.item
+            result = self.parser.parse(
+                _item_get(item, "source_id", "") or "", resp.html,
+                _item_get(item, "url", "") or "",
             )
+            if not result:
+                print(f"[Crawler] No content extracted: {_item_get(item, 'url', '')}")
+                self._handle_main_failure(
+                    batch, art, "No content extracted", is_retry)
+                return
+            self._apply_parse_result(item, result)
+            self._finish_parsed_article(batch, art, is_retry)
+        except Exception as e:
+            print(f"[Crawler] Main continuation error: {e}")
+            with batch.lock:
+                if art.state not in ("persisted", "stopped"):
+                    art.state = "failed"
+                if not art.error:
+                    art.error = str(e) or "continuation error"
+        finally:
+            with batch.cond:
+                batch.pending -= 1
+                batch.cond.notify_all()
+
+    def _handle_main_failure(self, batch, art, error: str, is_retry: bool) -> None:
+        art.error = error
+        if self._stopping():
+            with batch.lock:
+                if art.state != "persisted":
+                    art.state = "stopped"
+            return
+        if is_retry or art.task_id is not None:
+            if art.task_id is not None:
+                try:
+                    self._get_pg_db().mark_failure_retried(
+                        art.task_id, error=error)
+                except Exception as e:
+                    print(f"[Crawler] mark_failure_retried error: {e}")
+            with batch.lock:
+                if art.state != "persisted":
+                    art.state = "failed"
+            return
+        self._record_content_fetch_failure(art.item, error)
+        if batch.analyze:
+            try:
+                self._analyze_items([art.item])
+            except Exception as e:
+                print(f"[Crawler] analyze error (failed article): {e}")
+        try:
+            self.persist(art.item, output_style=batch.output_style)
+        except Exception as e:
+            print(f"[Crawler] persist error (failed article): {e}")
+        with batch.lock:
+            if art.state != "persisted":
+                art.state = "failed"
+
+    def _process_inline_article(self, batch, art, is_retry: bool) -> None:
+        if self._stopping():
+            with batch.lock:
+                art.state = "stopped"
+            return
+        try:
+            self._finish_parsed_article(batch, art, is_retry)
+        except Exception as e:
+            print(f"[Crawler] Inline article error: {e}")
+            with batch.lock:
+                if art.state not in ("persisted", "stopped"):
+                    art.state = "failed"
+                if not art.error:
+                    art.error = str(e) or "inline error"
+
+    def _finish_parsed_article(self, batch, art, is_retry: bool = False) -> None:
+        with batch.lock:
+            if batch.cancelled:
+                art.state = "stopped"
+                return
+        if self._stopping():
+            with batch.lock:
+                art.state = "stopped"
+            return
+        if batch.analyze:
+            try:
+                self._analyze_items([art.item])
+            except Exception as e:
+                print(f"[Crawler] analyze error: {e}")
+        with batch.lock:
+            if batch.cancelled:
+                art.state = "stopped"
+                return
+        if self._stopping():
+            with batch.lock:
+                art.state = "stopped"
+            return
+        try:
+            persist_result = self.persist(
+                art.item, output_style=batch.output_style)
+        except Exception as e:
+            art.persist_error = True
+            art.error = str(e) or "persist failed"
+            print(f"[Crawler] persist error: {e}")
+            with batch.lock:
+                if not batch.cancelled:
+                    art.state = "failed"
+            return
+        settled = self._persist_settled(
+            art.item, persist_result, batch.output_style)
+        if settled:
+            if batch.output_style == OutputStyle.POSTGRESQL and batch.analyze:
+                try:
+                    self._persist_distilled([art.item])
+                    self._persist_embeddings([art.item])
+                except Exception as e:
+                    print(f"[Crawler] derived persist error: {e}")
+            with batch.lock:
+                art.state = "persisted"
+            if art.task_id is not None:
+                try:
+                    self._get_pg_db().mark_failure_completed(art.task_id)
+                except Exception as e:
+                    print(f"[Crawler] mark_failure_completed error: {e}")
+        else:
+            art.error = "persist did not write content"
+            with batch.lock:
+                if not batch.cancelled:
+                    art.state = "failed"
+            if art.task_id is not None:
+                try:
+                    self._get_pg_db().mark_failure_retried(
+                        art.task_id, error="persist did not write content")
+                except Exception as e:
+                    print(f"[Crawler] mark_failure_retried error: {e}")
+
+    def _persist_settled(
+        self, item: Any, persist_result: Any, output_style: OutputStyle,
+    ) -> bool:
+        if output_style != OutputStyle.POSTGRESQL:
+            return True
+        processed = 0
+        if isinstance(persist_result, dict):
+            try:
+                processed = int(persist_result.get("processed", 0) or 0)
+            except (TypeError, ValueError):
+                processed = 0
+        if processed > 0:
+            return True
+        url = _item_get(item, "url", "") or ""
+        if not url:
+            return False
+        try:
+            return bool(self._get_pg_db().article_has_content(url))
+        except Exception:
+            return False
+
+    def enrich_content(self, *items) -> None:
+        """Fill missing article bodies (no analyze, no persist, no images)."""
+        targets: List[Any] = []
+        raw_items: List[Any] = []
+        for raw in items:
+            if isinstance(raw, NewsItem):
+                item = raw
+            elif isinstance(raw, dict):
+                item = self._dict_to_newsitem(raw)
+            else:
+                continue
+            if not _item_get(item, "url", "") or _item_get(item, "content", ""):
+                continue
+            raw_items.append(raw)
+            targets.append(item)
+        if not targets or self._stopping():
+            return
+
+        downloader = self._get_main_downloader()
+        cond = threading.Condition()
+        state = {"pending": 0, "cancelled": False}
+
+        def on_done(item, raw, fut):
+            try:
+                with cond:
+                    if state["cancelled"]:
+                        return
+                try:
+                    resp = fut.result()
+                except Exception as e:
+                    resp = DownloadResponse(ok=False, error=str(e))
+                if self._stopping() or resp.error == "stopped":
+                    return
+                if not resp.ok:
+                    self._record_content_fetch_failure(
+                        item, resp.error or "HTML download failed")
+                    return
+                result = self.parser.parse(
+                    _item_get(item, "source_id", "") or "", resp.html,
+                    _item_get(item, "url", "") or "",
+                )
+                if not result:
+                    print(f"[Crawler] No content extracted: {_item_get(item, 'url', '')}")
+                    self._record_content_fetch_failure(item, "No content extracted")
+                    return
+                self._apply_parse_result(item, result)
+                if isinstance(raw, dict):
+                    self._writeback_newsitem(raw, item)
+            except Exception as e:
+                print(f"[Crawler] Enrich continuation error: {e}")
+            finally:
+                with cond:
+                    state["pending"] -= 1
+                    cond.notify_all()
+
+        for item, raw in zip(targets, raw_items):
+            with cond:
+                if state["cancelled"] or self._stopping():
+                    state["cancelled"] = True
+                    break
+                state["pending"] += 1
+            try:
+                fut = downloader.submit(DownloadRequest(
+                    url=item.url, kind="html", priority=PRIORITY_HIGH))
+            except Exception as e:
+                fut = Future()
+                fut.set_result(DownloadResponse(
+                    ok=False, error=str(e) or "submit failed"))
+            fut.add_done_callback(
+                lambda f, it=item, r=raw: on_done(it, r, f))
+
+        with cond:
+            while state["pending"] > 0 and not state["cancelled"]:
+                if self._stopping():
+                    state["cancelled"] = True
+                    break
+                cond.wait(timeout=0.5)
 
     def _analyze_items(self, *items) -> None:
         """Run sentiment, keywords, and heat via the dedicated analyzer worker.
@@ -988,22 +1401,32 @@ class Crawler:
     # ═══════════════════════════════════════════════════════════════════
     def _dedup_items_by_url(
         self,
-        items: List[Dict[str, Any]],
-    ) -> List[Dict[str, Any]]:
+        items: List[Any],
+    ) -> List[Any]:
         """Deduplicate items by URL, keeping the highest-priority source.
 
-        When multiple items share the same URL, the item from the source
-        with the highest ``priority`` (from :meth:`_build_source_tiers`)
-        is kept.  Items with equal priority retain the first encountered.
-        Items with empty URLs are passed through without dedup.
+        Items with a URL dedupe by URL: higher source ``priority`` wins;
+        equal priority keeps the first encountered.  Items without a URL
+        (RSS inline entries) dedupe by ``(source_id, guid)`` keeping the
+        first occurrence; items with neither URL nor guid pass through.
         """
         seen: Dict[str, int] = {}       # url -> index in result
-        result: List[Dict[str, Any]] = []
+        seen_guids: set = set()
+        result: List[Any] = []
         duplicates_removed = 0
 
         for item in items:
-            url = item.get("url", "")
+            url = _item_get(item, "url", "") or ""
             if not url:
+                guid = _item_get(item, "guid", "") or ""
+                if not guid:
+                    result.append(item)
+                    continue
+                key = (_item_get(item, "source_id", "") or "", guid)
+                if key in seen_guids:
+                    duplicates_removed += 1
+                    continue
+                seen_guids.add(key)
                 result.append(item)
                 continue
 
@@ -1012,19 +1435,14 @@ class Crawler:
                 result.append(item)
                 continue
 
-            # URL collision — compare priorities
             existing_idx = seen[url]
             existing_item = result[existing_idx]
-
-            existing_sid = existing_item.get("source_id", "")
-            current_sid = item.get("source_id", "")
-
+            existing_sid = _item_get(existing_item, "source_id", "") or ""
+            current_sid = _item_get(item, "source_id", "") or ""
             existing_prio = self._source_tiers.get(
-                existing_sid, {}
-            ).get("priority", 0)
+                existing_sid, {}).get("priority", 0)
             current_prio = self._source_tiers.get(
-                current_sid, {}
-            ).get("priority", 0)
+                current_sid, {}).get("priority", 0)
 
             if current_prio > existing_prio:
                 result[existing_idx] = item
@@ -1036,50 +1454,42 @@ class Crawler:
                 f"[Crawler] Dedup: removed {duplicates_removed} duplicate URLs "
                 f"(kept {len(result)} of {len(items)} items)"
             )
-
         return result
 
     def _filter_existing_content_urls(
         self,
-        items: List[Dict[str, Any]],
-    ) -> List[Dict[str, Any]]:
+        items: List[Any],
+    ) -> List[Any]:
         """Remove items whose content already exists in the DB.
 
-        For items with a URL, checks by URL.  For items without a URL
-        (e.g. RSS feeds that only ship inline HTML), checks by
-        ``(source_id, guid)``.
-
-        If the DB is unavailable, all items pass through unchanged.
+        URL items check by URL; no-URL items (RSS inline) check by
+        ``(source_id, guid)``.  If the DB is unavailable, the whole batch
+        passes through unchanged (no per-item retries).
         """
         try:
             pg = self._get_pg_db()
         except Exception:
             return items
 
-        # ── URL-based check ───────────────────────────────────────
-        url_items = [it for it in items if it.get("url")]
+        url_items = [it for it in items if _item_get(it, "url", "")]
         existing_urls: set = set()
         if url_items:
             try:
                 existing_urls = pg.get_urls_with_content(
-                    [it["url"] for it in url_items]
-                )
+                    [_item_get(it, "url", "") for it in url_items])
             except Exception:
                 pass
 
-        # ── GUID-based check (no-URL items only) ───────────────────
         existing_guids: set = set()
         no_url_pairs = [
-            (it["source_id"], it["guid"])
+            (_item_get(it, "source_id", "") or "", _item_get(it, "guid", "") or "")
             for it in items
-            if not it.get("url") and it.get("guid")
+            if not _item_get(it, "url", "") and _item_get(it, "guid", "")
         ]
         if no_url_pairs:
-            # Group by source_id for batch query
             by_source: Dict[str, List[str]] = {}
             for sid, guid in no_url_pairs:
                 by_source.setdefault(sid, []).append(guid)
-
             try:
                 with pg.get_conn() as conn:
                     with conn.cursor() as cur:
@@ -1103,10 +1513,12 @@ class Crawler:
         skipped = 0
         filtered = []
         for it in items:
-            if it.get("url") and it["url"] in existing_urls:
+            url = _item_get(it, "url", "") or ""
+            if url and url in existing_urls:
                 skipped += 1
-            elif (not it.get("url")
-                  and (it.get("source_id"), it.get("guid")) in existing_guids):
+            elif (not url
+                  and (_item_get(it, "source_id", "") or "",
+                       _item_get(it, "guid", "") or "") in existing_guids):
                 skipped += 1
             else:
                 filtered.append(it)
@@ -1115,7 +1527,6 @@ class Crawler:
             print(
                 f"[Crawler] Skipping {skipped} items that already have content in DB"
             )
-
         return filtered
 
     def _extract_image_urls(self, markdown: str) -> List[str]:
@@ -1137,26 +1548,27 @@ class Crawler:
     # Failure Task Recorder
     # ═══════════════════════════════════════════════════════════════════
     def _record_content_fetch_failure(
-        self, item: Dict[str, Any], error: str,
+        self, item: Any, error: str,
     ) -> None:
         """Record a failed content fetch to the ``failed_tasks`` table."""
+        url = _item_get(item, "url", "") or ""
         context = {
-            "url": item.get("url", ""),
-            "source_id": item.get("source_id", ""),
-            "source_type": item.get("source_type", ""),
-            "source_name": item.get("source_name", ""),
-            "title": item.get("title", ""),
-            "rank": item.get("rank", 0),
-            "guid": item.get("guid", ""),
-            "mobile_url": item.get("mobile_url", ""),
-            "published_at": item.get("published_at", ""),
+            "url": url,
+            "source_id": _item_get(item, "source_id", "") or "",
+            "source_type": _item_get(item, "source_type", "") or "",
+            "source_name": _item_get(item, "source_name", "") or "",
+            "title": _item_get(item, "title", "") or "",
+            "rank": _item_get(item, "rank", 0) or 0,
+            "guid": _item_get(item, "guid", "") or "",
+            "mobile_url": _item_get(item, "mobile_url", "") or "",
+            "published_at": _item_get(item, "published_at", "") or "",
             "error": error,
         }
         try:
             pg = self._get_pg_db()
             task_id = pg.record_failure("content_fetch", context, self.max_retry)
             if task_id:
-                print(f"[Crawler] Recorded content_fetch failure: {item.get('url')}")
+                print(f"[Crawler] Recorded content_fetch failure: {url}")
         except Exception as e:
             print(f"[Crawler] Failed to record content_fetch failure: {e}")
 
@@ -1712,7 +2124,7 @@ class Crawler:
             if retried:
                 items = [item for item, _ in retried]
                 # Enrich + persist retried items
-                self.enrich_content(*items, with_image=True)
+                self.enrich_content(*items)
                 self.persist(
                     *items, output_style=OutputStyle.POSTGRESQL
                 )
@@ -1767,33 +2179,47 @@ class Crawler:
 
     def persist(
         self,
-        *items: Dict[str, Any],
+        *items: Any,
         output_style: OutputStyle,
-    ) -> None:
-        """Persist item dicts via the backend matching *output_style*."""
+    ) -> Any:
+        """Persist items via the backend matching *output_style*.
 
+        Returns the backend result dict for PostgreSQL (or None for others).
+        """
         data = self._to_newsdata(list(items))
 
         match output_style:
             case OutputStyle.MARKDOWN:
                 self._persist_md(data)
+                return None
             case OutputStyle.HTML:
                 self._persist_html(data)
+                return None
             case OutputStyle.SQLITE:
-                self._persist_sqlite(data)
+                return self._persist_sqlite(data)
             case OutputStyle.POSTGRESQL:
-                self._persist_postgresql(data)
+                return self._persist_postgresql(data)
 
     def _to_newsdata(
         self,
-        items: List[Dict[str, Any]],
+        items: List[Any],
     ) -> NewsData:
-        """Build a :class:`NewsData` from a list of item dicts."""
+        """Build a :class:`NewsData` from NewsItem / item dict entries."""
         tz = self._config.get("app", {}).get("timezone", "Asia/Shanghai")
         date = format_date_today(tz)
 
         by_source: Dict[str, List[NewsItem]] = {}
         for d in items:
+            if isinstance(d, NewsItem):
+                sid = d.source_id or "manual"
+                ti = self._source_tiers.get(sid, {})
+                if sid in self._source_tiers:
+                    d.tier = ti.get("tier", 4)
+                    d.priority = ti.get("priority", 0)
+                if not d.published_at:
+                    d.published_at = format_datetime_now(tz)
+                by_source.setdefault(sid, []).append(d)
+                continue
             sid = d.get("source_id", "manual")
             ti = self._source_tiers.get(sid, {})
             by_source.setdefault(sid, []).append(NewsItem(
@@ -1919,19 +2345,16 @@ class Crawler:
     def _persist_sqlite(self, data: NewsData) -> None:
         """Save to SQLite database."""
         db = self._get_sqlite_db()
-        db.save_news_data(data, self._source_tiers)
+        result = db.save_news_data(data, self._source_tiers)
         db.cleanup()
+        return result
 
-    def _persist_postgresql(self, data: NewsData) -> None:
-        """Save to PostgreSQL.
-
-        Content image paths are stored as bare ``images/xxx.jpg``.
-        The web rendering layer resolves them to ``/media/`` URLs
-        using each article's ``updated_at`` date.
-        """
+    def _persist_postgresql(self, data: NewsData) -> Any:
+        """Save to PostgreSQL and return the save_news_data result dict."""
         db = self._get_pg_db()
         result = db.save_news_data(data, self._source_tiers, crawled_from="local")
         print(f"[Crawler] PG save result: {result}")
+        return result
 
     # ═══════════════════════════════════════════════════════════════════
     # Cloud sync — download S3 SQLite DBs → merge into PostgreSQL
@@ -2033,7 +2456,7 @@ class Crawler:
                         )
 
                 if rows:
-                    self.enrich_content(*rows, with_image=True)
+                    self.enrich_content(*rows)
 
                     news_data = self._rows_to_newsdata(rows, date_str)
                     result = pg_db.save_news_data(
@@ -2130,7 +2553,7 @@ class Crawler:
     def crawl_cycle(self) -> dict:
         """完整抓取轮：fetch → persist → 重试失败任务，返回通知用 dict。"""
         # 1. Normal fetch
-        result = self.fetch_all(OutputStyle.POSTGRESQL, True, True)
+        result = self.fetch_all(OutputStyle.POSTGRESQL, True)
         total = result.get("total", 0) if result else 0
 
         # 2. Retry previously failed tasks (separate from fetch_all)
@@ -2226,6 +2649,14 @@ class Crawler:
             self._stop_analyzer_worker()
         except Exception as e:
             print(f"[Crawler] stop error (analyzer_worker): {e}")
+        for attr in ("_main_downloader", "_image_downloader"):
+            dl = getattr(self, attr)
+            if dl is not None:
+                try:
+                    dl.stop()
+                except Exception as e:
+                    print(f"[Crawler] stop error ({attr}): {e}")
+                setattr(self, attr, None)
 
     def close(self) -> None:
         """Close connections, thread pools, and resources."""
@@ -2248,6 +2679,14 @@ class Crawler:
             self._embedding_client.close()
             self._embedding_client = None
         self._stop_analyzer_worker()
+        for attr in ("_main_downloader", "_image_downloader"):
+            dl = getattr(self, attr)
+            if dl is not None:
+                try:
+                    dl.close()
+                except Exception as e:
+                    print(f"[Crawler] close error ({attr}): {e}")
+                setattr(self, attr, None)
         with self._crawl4ai_lock:
             self._close_crawl4ai()
 
