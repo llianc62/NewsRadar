@@ -407,10 +407,11 @@ class TestMarkFailureRetried:
         assert "status = 'pending'" in sql
 
     def test_mark_failure_retried_accepts_error(self, pg_db, mock_conn_cursor):
-        """Accepts optional error parameter."""
+        """Persists the optional error into context; binds (error, task_id)."""
         pg_db.mark_failure_retried(42, error="connection timeout")
         call_args = mock_conn_cursor.execute.call_args[0]
-        assert call_args[1][0] == 42  # task_id is the first param
+        assert call_args[1] == ("connection timeout", 42)
+        assert "jsonb_build_object('error', %s)" in call_args[0]
 
 
 class TestCleanupExpiredFailures:
