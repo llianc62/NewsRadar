@@ -13,26 +13,19 @@ is :attr:`OutputStyle.SQLITE` or :attr:`OutputStyle.POSTGRESQL`.
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import json
 import os
 import queue
-import random
 import re
 import threading
 import time
-import requests
-from requests.adapters import HTTPAdapter
-
 from enum import Enum
 from urllib.parse import unquote, urlparse
 from typing import Any, Dict, List, Optional, Sequence, Tuple
-from concurrent.futures import Future, ThreadPoolExecutor, wait
+from concurrent.futures import Future
 
-from news.fetcher import NewsnowFetcher, RssFetcher
 from news.parser import registry as parser
-from news.images import ImageProcessor
 from news.models import NewsData, NewsItem
 from news.downloader import (
     DownloadRequest, DownloadResponse, Downloader,
@@ -41,7 +34,7 @@ from news.downloader import (
 from storage.files import FileStorage, LocalStorage, S3Storage
 from utils import (
     format_date_today, format_datetime_now, format_time_now, sanitize_filename,
-    get_configured_time, http_get_with_retry, clean_url,
+    get_configured_time, clean_url,
 )
 
 
@@ -57,16 +50,6 @@ class OutputStyle(Enum):
     HTML = "html"
     SQLITE = "sqlite"
     POSTGRESQL = "postgresql"
-
-
-class StorageTarget(Enum):
-    """Public enum for selecting the image storage backend.
-
-    Used by :meth:`Crawler.fetch` so callers never access private members.
-    """
-
-    LOCAL = "local"
-    RESOURCE = "resource"
 
 
 class _MainArticle:
@@ -119,7 +102,6 @@ def _image_filename(url: str, content_type: str) -> str:
         fext = ext
     return f"{root}{fext}"
 
-MAX_IMAGE_PROCESSOR_WORKERS = 20  # Limit for concurrent image downloads
 
 _WAF_DOMAINS: frozenset[str] = frozenset({"xueqiu.com", "huxiu.com", "juejin.cn", "36kr.com"})
 
@@ -199,9 +181,6 @@ class Crawler:
         else:
             self._resource_storage = self._local_storage
 
-        # Thread pool (lazy)
-        self._executor: Optional[ThreadPoolExecutor] = None
-
         # Downloader pools (lazy, Crawler-level; html and image isolated)
         self._main_downloader: Optional[Downloader] = None
         self._image_downloader: Optional[Downloader] = None
@@ -213,12 +192,6 @@ class Crawler:
         self._pg_db = pg_db
         self._sqlite: Any = None
 
-        # HTTP session (lazy)
-        self._session: Optional[requests.Session] = None
-
-        # Image processor (lazy) — shared across fetch calls
-        self._image_processor: Optional[ImageProcessor] = None
-
         # Analyzer (lazy) — shared analyzer instance
         self._analyzer: Any = None
 
@@ -226,16 +199,6 @@ class Crawler:
         # KNOWLEDGE_EMBEDDING_* 缺失时为 None（跳过向量写入，不阻塞抓取）
         self._embedding_client: Any = None
         self._embedding_checked: bool = False
-
-        # Crawl4AI - async browser for WAF-protected sites.  Runs in a
-        # dedicated background event loop thread; the AsyncWebCrawler
-        # instance is reused across calls.
-        self._crawl4ai_loop: Optional[asyncio.AbstractEventLoop] = None
-        self._crawl4ai_loop_thread: Optional[threading.Thread] = None
-        self._crawl4ai_crawler: Any = None
-        self._last_crawl4ai_fetch_ts: float = 0.0
-        self._crawl4ai_lock = threading.Lock()
-        self._crawl4ai_arun_lock = threading.Lock()
 
         # 终态标记与清理权锁：stop() 之后一切懒创建拒绝新建
         self._stopped = False
@@ -258,46 +221,6 @@ class Crawler:
         """是否已停止（stop() 终态或 daemon 关闭信号）。"""
         return self._stopped or (
             self._stop_event is not None and self._stop_event.is_set())
-
-    # ── HTTP session ─────────────────────────────────────────────────
-
-    @staticmethod
-    def _hook_response_encoding(response, *args, **kwargs):
-        """Response hook: correct encoding when the server omits charset.
-
-        RFC 2616 §3.7.1 defaults to ISO-8859-1 when no charset is
-        specified, but real-world sites serve UTF-8, GBK, and other
-        encodings.  chardet (via ``apparent_encoding``) detects the real
-        encoding and we apply it before ``resp.text`` is ever accessed.
-        """
-        if response.encoding == "ISO-8859-1":
-            response.encoding = response.apparent_encoding
-        return response
-
-    def session(self) -> requests.Session:
-        with self._stop_lock:
-            if self._stopped:
-                raise RuntimeError("Crawler stopped")
-            if self._session is None:
-                self._session = requests.Session()
-                # 并发线程共享本 session，per-host 池必须 >= max_workers，
-                # 否则同源批量抓取（如 nea 全指向 www.nea.gov.cn）连接用完即弃
-                adapter = HTTPAdapter(pool_maxsize=self.max_workers,
-                                      pool_connections=self.max_workers)
-                self._session.mount("http://", adapter)
-                self._session.mount("https://", adapter)
-                self._session.headers.update({
-                    "User-Agent": (
-                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                        "AppleWebKit/537.36 (KHTML, like Gecko)"
-                    ),
-                    "Accept": "text/html,application/xhtml+xml",
-                    "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-                })
-                self._session.hooks["response"].append(self._hook_response_encoding)
-            return self._session
-
-    # ── Lazy resources ───────────────────────────────────────────────
 
     def _get_pg_db(self):
         if self._pg_db is not None:
@@ -326,25 +249,6 @@ class Crawler:
                 timezone=self._config.get("app", {}).get("timezone", "Asia/Shanghai"),
             )
             return self._sqlite
-
-    def _get_executor(self) -> ThreadPoolExecutor:
-        with self._stop_lock:
-            if self._stopped:
-                raise RuntimeError("Crawler stopped")
-            if self._executor is None:
-                self._executor = ThreadPoolExecutor(max_workers=self.max_workers)
-            return self._executor
-
-    def _get_image_processor(self) -> ImageProcessor:
-        with self._stop_lock:
-            if self._stopped:
-                raise RuntimeError("Crawler stopped")
-            if self._image_processor is None:
-                self._image_processor = ImageProcessor(
-                    max_workers=MAX_IMAGE_PROCESSOR_WORKERS,
-                    stop_event=self._stop_event,
-                )
-            return self._image_processor
 
     def _get_analyzer(self):
         if self._analyzer is not None:
@@ -451,13 +355,8 @@ class Crawler:
     # Public API
     # ═══════════════════════════════════════════════════════════════════
 
-    def fetch(
-        self,
-        url: str,
-        output_style: OutputStyle,
-        with_content: bool = True,
-    ) -> None:
-        """Grab a single URL — download, parse, analyze, persist."""
+    def _fetch_parse_item(self, url: str) -> NewsItem:
+        """Download + parse a single URL with the main Downloader."""
         if self._stopping():
             raise RuntimeError("daemon is shutting down")
         url = clean_url(url)
@@ -468,7 +367,6 @@ class Crawler:
             source_name="人工添加",
             url=url,
         )
-
         downloader = self._get_main_downloader()
         try:
             resp = downloader.submit(
@@ -478,19 +376,96 @@ class Crawler:
             raise RuntimeError(f"页面下载失败: {e}") from e
         if not resp.ok:
             raise RuntimeError(f"页面下载失败: {resp.error or 'unknown error'}")
-
         result = self.parser.parse(item.source_id, resp.html, url)
         if not result:
             raise Exception(f"无法提取页面正文内容: {url}")
         self._apply_parse_result(item, result)
+        return item
+
+    def fetch(
+        self,
+        url: str,
+        output_style: OutputStyle,
+        with_content: bool = True,
+    ) -> None:
+        """Grab a single URL — download, parse, analyze, persist."""
+        item = self._fetch_parse_item(url)
         if not with_content:
             item.content = ""
-
         self._analyze_items(item)
         self.persist(item, output_style=output_style)
         if output_style == OutputStyle.POSTGRESQL:
             self._persist_distilled([item])
             self._persist_embeddings([item])
+
+    def fetch_with_local_images(
+        self,
+        url: str,
+        output_style: OutputStyle,
+        with_content: bool = True,
+        image_storage: Optional[FileStorage] = None,
+    ) -> None:
+        """Single-URL grab for local md/html output: download images
+        synchronously before writing and replace them with relative
+        ``images/xxx`` paths (no image_download failure records)."""
+        item = self._fetch_parse_item(url)
+        if with_content and item.content:
+            storage = (
+                image_storage if image_storage is not None
+                else self._local_storage
+            )
+            self._localize_item_images(item, storage)
+        elif not with_content:
+            item.content = ""
+        self._analyze_items(item)
+        self.persist(item, output_style=output_style)
+        if output_style == OutputStyle.POSTGRESQL:
+            self._persist_distilled([item])
+            self._persist_embeddings([item])
+
+    def _localize_item_images(self, item: NewsItem, storage: FileStorage) -> None:
+        image_urls = []
+        for u in self._extract_image_urls(item.content):
+            u = (u or "").strip()
+            if u and self._is_candidate_image_url(u) and u not in image_urls:
+                image_urls.append(u)
+        if not image_urls:
+            return
+        tz = self._config.get("app", {}).get("timezone", "Asia/Shanghai")
+        target_dir = f"news/{format_date_today(tz)}/images"
+        try:
+            downloader = self._get_image_downloader()
+        except Exception as e:
+            print(f"[Crawler] local image downloader unavailable: {e}")
+            return
+        url_map: Dict[str, str] = {}
+        for image_url in image_urls:
+            try:
+                resp = downloader.submit(DownloadRequest(
+                    url=image_url, kind="image", referer=item.url,
+                    priority=PRIORITY_LOW,
+                )).result()
+            except Exception as e:
+                print(f"[Crawler] local image download failed [{image_url}]: {e}")
+                continue
+            if not resp.ok:
+                print(f"[Crawler] local image download failed "
+                      f"[{image_url}]: {resp.error}")
+                continue
+            saved_path, error = self._save_image_response(
+                storage, resp, target_dir, image_url)
+            if not saved_path:
+                print(f"[Crawler] local image save failed "
+                      f"[{image_url}]: {error}")
+                continue
+            filename = saved_path.rsplit("/", 1)[-1]
+            url_map[image_url] = f"images/{filename}"
+        if not url_map:
+            return
+        pattern = re.compile("|".join(
+            re.escape(u) for u in sorted(url_map, key=len, reverse=True)))
+        item.content = pattern.sub(
+            lambda m: url_map[m.group(0)], item.content)
 
     def fetch_all(
         self,
@@ -1034,401 +1009,6 @@ class Crawler:
                     it.tier = ti.get("tier", 4)
             analyzer.analyze_heat(items)
 
-    # ═══════════════════════════════════════════════════════════════════
-    # Internal — batch content fetch
-    # ═══════════════════════════════════════════════════════════════════
-    def _run_batch_parse(
-        self,
-        items: List[Dict[str, Any]],
-    ) -> None:
-        """Phase 1: download HTML + parse Markdown for all items via thread pool.
-
-        Sets ``item["content"]`` (Markdown) and metadata fields
-        (title, author, published_at, summary, category, tags).
-
-        ``_download_and_parse`` internally routes WAF URLs through
-        the per-domain Playwright executor.
-        """
-        valid = [it for it in items if it.get("url") and not it.get("content")]
-        if not valid:
-            return
-
-        print(f"[Crawler] Phase 1 — downloading & parsing {len(valid)} items "
-              f"(workers={self.max_workers})")
-
-        begin = time.time()
-        executor = self._get_executor()
-        futures = {
-            executor.submit(self._download_and_parse, it): it
-            for it in valid
-        }
-
-        success = 0
-        pending = set(futures)
-        while pending:
-            done, pending = wait(pending, timeout=0.5)
-            for future in done:
-                try:
-                    if future.result():
-                        success += 1
-                except Exception as e:
-                    item = futures[future]
-                    print(f"[Crawler] Worker error for {item.get('url', '?')}: {e}")
-            if pending and self._stopping():
-                # 关闭：不等在途下载（最长 30s/60s），先让本轮已解析条目走完
-                # persist；未完成的下一轮补。在途 worker 还会写 item["content"]，
-                # 但那只是个别条目，不影响已落库数据。
-                print(f"[Crawler] Stop signal — persisting parsed items early, "
-                      f"{len(pending)} download(s) deferred to next round")
-                break
-
-        elapsed = time.time() - begin
-        print(f"[Crawler] Phase 1 done: {success}/{len(valid)} success "
-              f"({elapsed:.1f}s)")
-
-    def _get_url_domain(self, url: str) -> str:
-        """Extract the hostname portion of *url*, stripping ``www.`` prefix."""
-        host = urlparse(url).hostname or ""
-        if host.startswith("www."):
-            host = host[4:]
-        return host
-
-    def _is_waf_domain(self, url: str) -> bool:
-        """Check whether *url* hosts on a WAF-protected domain."""
-        return self._get_url_domain(url) in _WAF_DOMAINS
-
-    # ═══════════════════════════════════════════════════════════════════
-    # Crawl4AI - WAF site HTML download
-    # ═══════════════════════════════════════════════════════════════════
-
-    _WAF_CHALLENGE_SIGNS = (
-        "aliyun_waf_aa", "aliyunCaptcha", "滑动验证",
-        "Access Verification", "slide to complete",
-        # 火山引擎 WAF:挑战页 script id 在 head 前 5000 字符内;
-        # 正文文案在 body 末尾,页头极长时仅靠文案会漏检。
-        "__waf_verification_challenge", "正在进行安全检测",
-    )
-
-    def _looks_like_waf_challenge(self, html: Optional[str]) -> bool:
-        """检测 HTML 是否是 WAF 验证码挑战页(而非真实正文)。
-
-        crawl4ai 概率性被 WAF 拦截,拿到的可能是滑块验证页面。
-        命中则视为抓取失败,触发重试。
-        """
-        if not html:
-            return False
-        # 只查前 5000 字符 - WAF 挑战页特征在头部
-        head = html[:5000]
-        return any(sign in head for sign in self._WAF_CHALLENGE_SIGNS)
-
-    def _ensure_crawl4ai(self) -> None:
-        """Lazily start the background event loop + AsyncWebCrawler.
-
-        Thread-safe via double-checked locking - safe to call concurrently
-        from multiple worker threads.  The loop runs in a dedicated daemon
-        thread; the crawler is reused across all subsequent ``arun()`` calls.
-        """
-        if self._crawl4ai_crawler is not None:
-            return
-        with self._crawl4ai_lock:
-            if self._crawl4ai_crawler is not None:
-                return
-            if self._stopping():
-                return
-            # crawl4ai 在 import 时读取该变量打印云服务广告，必须先于 import 设置
-            os.environ.setdefault("CRAWL4AI_NO_CLOUD_NOTICE", "1")
-            from crawl4ai import AsyncWebCrawler, BrowserConfig
-
-            loop = asyncio.new_event_loop()
-            self._crawl4ai_loop = loop
-            ready = threading.Event()
-
-            def _run_loop() -> None:
-                asyncio.set_event_loop(loop)
-                crawler = AsyncWebCrawler(config=BrowserConfig(
-                    browser_type="undetected",
-                    headless=True,
-                    extra_args=[
-                        "--disable-blink-features=AutomationControlled",
-                        "--no-sandbox",
-                        "--disable-setuid-sandbox",
-                        "--disable-dev-shm-usage",
-                        "--disable-gpu",
-                    ],
-                ))
-                loop.run_until_complete(crawler.start())
-                self._crawl4ai_crawler = crawler
-                ready.set()
-                loop.run_forever()
-
-            self._crawl4ai_loop_thread = threading.Thread(
-                target=_run_loop, daemon=True,
-            )
-            self._crawl4ai_loop_thread.start()
-            # Wait for the crawler to finish starting before returning.
-            ready.wait(timeout=120)
-
-    def _recycle_crawl4ai(self) -> None:
-        """WAF 挑战后重建浏览器(全新 profile)。
-
-        阿里云 WAF 按浏览器会话(cookie/profile)拉黑:同一浏览器内
-        重试只会再次被挑战,必须换全新浏览器才能恢复(实测同 IP 下
-        新浏览器立即放行)。持 arun 锁关停,避免并发 arun 打在正被
-        关闭的浏览器上。
-        """
-        with self._crawl4ai_arun_lock:
-            with self._crawl4ai_lock:
-                if self._crawl4ai_crawler is None:
-                    return  # 并发线程已回收过
-                self._close_crawl4ai()
-            if self._stopping():
-                return  # 终态：只关旧浏览器，不重建
-            # 锁外重建 — _ensure_crawl4ai 内部自加 _crawl4ai_lock
-            self._ensure_crawl4ai()
-
-    def _throttle_waf_request(self) -> None:
-        """Enforce a minimum interval between WAF browser requests.
-
-        WAF 频控按突发识别:同轮数十篇 huxiu 背靠背连抓会触发挑战。
-        在 arun 锁内、每次请求前 sleep 补足最小间隔 + 随机抖动,把突发
-        拉平成约 ``waf_request_interval`` 秒一次的节奏。
-        """
-        interval = self.waf_request_interval
-        if interval <= 0:
-            return
-        now = time.monotonic()
-        # 首次请求不 sleep(尚未有上一次请求作参照),后续按间隔补足 + 抖动。
-        if self._last_crawl4ai_fetch_ts:
-            wait = interval - (now - self._last_crawl4ai_fetch_ts) + random.uniform(0, 1)
-            if wait > 0:
-                time.sleep(wait)
-        self._last_crawl4ai_fetch_ts = time.monotonic()
-
-    def _download_with_crawl4ai(
-        self,
-        url: str,
-        timeout: int,
-    ) -> tuple[Optional[str], str]:
-        """Download HTML via crawl4ai (undetected + magic + simulate_user).
-
-        Runs the async ``arun()`` in the background event loop and blocks
-        the caller until it completes.
-
-        Returns:
-            ``(html, "")`` on success, or ``(None, error_message)`` when all
-            retries fail or a WAF challenge page is detected, where
-            ``error_message`` is the real reason (the exception text,
-            ``result.error_message``, or a WAF-challenge marker).
-        """
-        if self._stopping():
-            return None, "stopped"
-
-        self._ensure_crawl4ai()
-        if self._crawl4ai_crawler is None:
-            return None, "stopped"
-        from crawl4ai import CrawlerRunConfig
-
-        config = CrawlerRunConfig(
-            magic=True,
-            simulate_user=True,
-            override_navigator=True,
-            page_timeout=timeout * 1_000,
-        )
-
-        last_error = "crawl4ai fetch failed"
-        for attempt in range(self.max_retry):
-            if self._stopping():
-                # 关闭信号:不再开始下一次重试(每次重试含 60s 级导航)
-                return None, "stopped"
-            try:
-                # Serialize arun() calls - AsyncWebCrawler is not thread-safe
-                # by default (thread_safe=False), so concurrent arun on a
-                # single crawler instance can corrupt state.
-                with self._crawl4ai_arun_lock:
-                    self._throttle_waf_request()
-                    future = asyncio.run_coroutine_threadsafe(
-                        self._crawl4ai_crawler.arun(url=url, config=config),
-                        self._crawl4ai_loop,
-                    )
-                    result = future.result(timeout=timeout + 30)
-            except Exception as e:
-                last_error = str(e)
-                print(f"[Crawler] crawl4ai error for {url} "
-                      f"(attempt {attempt + 1}/{self.max_retry}): {e}")
-                # arun 抛异常(如浏览器进程已死)同样需要换全新浏览器,
-                # 否则下一次重试仍打同一个死浏览器。末次尝试后无需回收。
-                if attempt + 1 < self.max_retry:
-                    self._recycle_crawl4ai()
-                continue
-
-            if not result.success:
-                last_error = result.error_message or "crawl4ai fetch failed"
-                print(f"[Crawler] crawl4ai failed for {url}: "
-                      f"{result.error_message}")
-                # 导航超时/取回失败同样可能是 WAF 会话拉黑(挂起连接
-                # 而非返回滑块页,表现为 page.goto 超时)。同浏览器重试
-                # 必再超时,换全新浏览器再重试(末次尝试后无需回收)。
-                if attempt + 1 < self.max_retry:
-                    self._recycle_crawl4ai()
-                continue
-
-            html = result.html
-            if html and not self._looks_like_waf_challenge(html):
-                return html, ""
-
-            last_error = "WAF challenge detected"
-            print(f"[Crawler] crawl4ai WAF challenge for {url}, "
-                  f"recycling browser ({attempt + 1}/{self.max_retry})...")
-            # WAF 按会话拉黑,同一浏览器内重试必再被挑战 —
-            # 换全新浏览器再重试(末次尝试后无需回收)
-            if attempt + 1 < self.max_retry:
-                self._recycle_crawl4ai()
-
-        return None, last_error
-
-    def _download_and_parse(self, item: Dict[str, Any]) -> bool:
-        """Download HTML for a single item, parse to Markdown (no images).
-
-        Sets ``item["content"]`` (Markdown), and metadata fields
-        (title, author, published_at, summary, category, tags)
-        extracted from the page.
-
-        WAF-protected domains (e.g. xueqiu.com) are routed through
-        crawl4ai; all others use the standard ``requests`` session.
-        """
-        url = item.get("url", "")
-        if not url:
-            return False
-        if self._stopping():
-            # 安全边界：不发起下载，条目正文留空，下一轮补全
-            return False
-
-        if self._is_waf_domain(url):
-            html, error = self._download_with_crawl4ai(url, self.timeout)
-            if html is None:
-                item["_fetch_error"] = error
-                if not self._stopping():
-                    self._record_content_fetch_failure(item, error)
-                return False
-        else:
-            resp, error = http_get_with_retry(
-                self.session(), url, self.timeout, label=url,
-                stop_event=self._stop_event,
-            )
-            if resp is None:
-                print(f"[Crawler] HTTP error for {url}: {error}")
-                item["_fetch_error"] = error
-                if not self._stopping():
-                    self._record_content_fetch_failure(item, error)
-                return False
-            html = resp.text
-
-        # Pure text parsing — no image processing
-        result = self.parser.parse(item["source_id"], html, url)
-        if result is None:
-            print(f"[Crawler] No content extracted: {url}")
-            item["_fetch_error"] = "No content extracted"
-            if not self._stopping():
-                self._record_content_fetch_failure(item, "No content extracted")
-            return False
-
-        item["content"] = result["markdown"]
-        # 用 parser 从 HTML 提取的 title 覆盖 RSS/hotlist 的原始 title。
-        # RSS feed 可能因编码问题产生乱码标题（无 charset header 时
-        # requests 默认按 Latin-1 解码），HTML 页面提取的标题更可靠。
-        if result.get("title"):
-            item["title"] = result["title"]
-        item["author"] = result.get("author", "")
-        item["published_at"] = result.get("published_at", "")
-        item["summary"] = result.get("summary", "")
-        item["category"] = result.get("category", "")
-        item["tags"] = result.get("tags", [])
-        return True
-
-    def _run_batch_image_download(
-        self,
-        items: List[Dict[str, Any]],
-        image_storage=None,
-    ) -> None:
-        """Phase 2: download article images in batch and replace URLs in-place.
-
-        Collects all unique image URLs across items, downloads them via
-        :class:`ImageProcessor`, then replaces each URL with its access URL.
-        Avoids re-extracting URLs per item during replacement — instead
-        iterates over the download map directly.
-
-        Args:
-            image_storage: :class:`FileStorage` for images.  When None,
-                defaults to ``self._image_storage``.  When both are None,
-                image download is skipped.
-        """
-        if image_storage is None:
-            print("[Crawler] Phase 2 — S3 not configured, skipping image download")
-            return
-
-        tasks: Dict[str, dict] = {}
-        for item in items:
-            if not item.get("content"):
-                continue
-            article_url = item.get("url", "")
-            date = format_date_today()
-            for url in self._extract_image_urls(item["content"]):
-                if url in tasks:
-                    continue
-                target_dir = f"news/{date}/images"
-                tasks[url] = {
-                    "target_dir": target_dir,
-                    "article_url": article_url,
-                }
-
-        if not tasks:
-            print("[Crawler] Phase 2 — no images found, skipping")
-            return
-        if self._stopping():
-            return
-
-        print(f"[Crawler] Phase 2 — downloading {len(tasks)} unique images")
-        processor = self._get_image_processor()
-        url_map = processor.download(tasks, storage=image_storage)
-
-        # Record failures for lazy retry
-        self._record_image_download_failures(tasks, url_map)
-
-        if not url_map:
-            print("[Crawler] Phase 2 done (no images downloaded)")
-            return
-
-        # Build a single regex that matches any downloaded image URL.
-        # Sort by length descending so longer URLs are tried first —
-        # prevents a shorter URL from matching inside a longer one.
-        _escaped = [
-            re.escape(url) for url in
-            sorted(url_map.keys(), key=len, reverse=True)
-        ]
-        _pattern = re.compile("|".join(_escaped))
-
-        def _replacer(m: re.Match) -> str:
-            return url_map[m.group(0)]
-
-        t0 = time.time()
-        replaced = 0
-        for item in items:
-            md = item.get("content", "")
-            if not md:
-                continue
-            new_md, n = _pattern.subn(_replacer, md)
-            if n:
-                item["content"] = new_md
-                replaced += n
-
-        elapsed = time.time() - t0
-        article_count = sum(1 for item in items if item.get("content"))
-        print(f"[Crawler] Phase 2 done: {replaced} replacements across "
-              f"{article_count} articles ({elapsed:.1f}s)")
-
-    # ═══════════════════════════════════════════════════════════════════
-    # duplication filter
-    # ═══════════════════════════════════════════════════════════════════
     def _dedup_items_by_url(
         self,
         items: List[Any],
@@ -1601,34 +1181,6 @@ class Crawler:
                 print(f"[Crawler] Recorded content_fetch failure: {url}")
         except Exception as e:
             print(f"[Crawler] Failed to record content_fetch failure: {e}")
-
-    def _record_image_download_failures(
-        self,
-        tasks: Dict[str, dict],
-        results: Dict[str, str],
-    ) -> None:
-        """For each image URL where result is ``""``, record a failure.
-
-        Args:
-            tasks: ``{url: {"target_dir": str, "article_url": str}, ...}``
-                (pre-download, for context).
-            results: ``{url: saved_path_or_""}`` (post-download, for checking).
-        """
-        for url, saved_path in results.items():
-            if saved_path:
-                continue
-            t = tasks.get(url, {})
-            context = {
-                "url": url,
-                "target_dir": t.get("target_dir", ""),
-                "article_url": t.get("article_url", ""),
-            }
-            try:
-                pg = self._get_pg_db()
-                pg.record_failure("image_download", context, self.max_retry)
-                print(f"[Crawler] Recorded image_download failure: {url}")
-            except Exception as e:
-                print(f"[Crawler] Failed to record image_download failure: {e}")
 
     def _retry_content_fetch_failures(self) -> List[Tuple[NewsItem, int]]:
         """Collect due content_fetch tasks as ``(NewsItem, task_id)`` pairs.
@@ -2860,50 +2412,24 @@ class Crawler:
         """停止并释放本实例自建的资源（终态、幂等、线程安全、不抛异常）。
 
         与 :meth:`close` 区分：不 ``join`` 在途 worker，也不碰注入的共享
-        ``pg_db`` —— DB 生命周期归 daemon。
-
-        stop 后 ``session()`` / ``_get_executor()`` /
-        ``_get_image_processor()`` 与 crawl4ai 浏览器拒绝新建；
-        ``_get_analyzer()`` 与 ``_get_embedding_client()`` 有意不限制 ——
-        drain 仍需要 analyzer，embedding client 是普通对象、随实例 GC 释放。
+        ``pg_db`` —— DB 生命周期归 daemon。stop 后不新建 Downloader/线程/浏览器；
+        ``_get_analyzer()`` 与 ``_get_embedding_client()`` 有意不限制。
         """
         with self._stop_lock:
             if self._stopped:
                 return
             self._stopped = True
 
-        # 清理在锁外逐项执行：任何一项失败只记日志，不向调用方抛异常。
-        if self._executor is not None:
-            try:
-                # 不能 cancel_futures=True：直接取消排队 future 不会唤醒
-                # as_completed 的 waiter，会让正在 drain 的批次永久阻塞。
-                # 排队任务由 worker 入口的 _stopping() 检查秒退。
-                self._executor.shutdown(wait=False)
-            except Exception as e:
-                print(f"[Crawler] stop error (executor): {e}")
-            self._executor = None
-        if self._image_processor is not None:
-            try:
-                self._image_processor.stop()
-            except Exception as e:
-                print(f"[Crawler] stop error (image_processor): {e}")
-            self._image_processor = None
-        # shortcut: _close_crawl4ai 内部最多等 30s close + 10s join，挂在坏浏览器
-        # 上会突破关闭时间上界；真遇到再改为后台线程回收。
-        with self._crawl4ai_lock:
-            try:
-                self._close_crawl4ai()
-            except Exception as e:
-                print(f"[Crawler] stop error (crawl4ai): {e}")
-        if self._session is not None:
-            try:
-                self._session.close()
-            except Exception as e:
-                print(f"[Crawler] stop error (session): {e}")
-            self._session = None
+        for attr in ("_main_downloader", "_image_downloader"):
+            dl = getattr(self, attr)
+            if dl is not None:
+                try:
+                    dl.stop()
+                except Exception as e:
+                    print(f"[Crawler] stop error ({attr}): {e}")
+                setattr(self, attr, None)
         if self._sqlite is not None:
             try:
-                # daemon 路径 _sqlite 为空（走 POSTGRESQL）；与 close() 对称清理
                 self._sqlite.cleanup()
             except Exception as e:
                 print(f"[Crawler] stop error (sqlite): {e}")
@@ -2918,35 +2444,9 @@ class Crawler:
             self._stop_analyzer_worker()
         except Exception as e:
             print(f"[Crawler] stop error (analyzer_worker): {e}")
-        for attr in ("_main_downloader", "_image_downloader"):
-            dl = getattr(self, attr)
-            if dl is not None:
-                try:
-                    dl.stop()
-                except Exception as e:
-                    print(f"[Crawler] stop error ({attr}): {e}")
-                setattr(self, attr, None)
 
     def close(self) -> None:
-        """Close connections, thread pools, and resources."""
-        if self._executor is not None:
-            self._executor.shutdown(wait=True)
-            self._executor = None
-        if self._image_processor is not None:
-            self._image_processor.close()
-            self._image_processor = None
-        if self._session is not None:
-            self._session.close()
-            self._session = None
-        if self._pg_db is not None:
-            self._pg_db.close()
-            self._pg_db = None
-        if self._sqlite is not None:
-            self._sqlite.cleanup()
-            self._sqlite = None
-        if self._embedding_client is not None:
-            self._embedding_client.close()
-            self._embedding_client = None
+        """Close DB connections, downloader pools, and other resources."""
         self._stop_analyzer_worker()
         for attr in ("_main_downloader", "_image_downloader"):
             dl = getattr(self, attr)
@@ -2956,61 +2456,12 @@ class Crawler:
                 except Exception as e:
                     print(f"[Crawler] close error ({attr}): {e}")
                 setattr(self, attr, None)
-        with self._crawl4ai_lock:
-            self._close_crawl4ai()
-
-    def _close_crawl4ai(self) -> None:
-        """Shut down the crawl4ai background loop + crawler.
-
-        Caller must hold ``_crawl4ai_lock``.
-        """
-        crawler = self._crawl4ai_crawler
-        loop = self._crawl4ai_loop
-        if crawler is not None and loop is not None:
-            try:
-                fut = asyncio.run_coroutine_threadsafe(
-                    crawler.close(), loop,
-                )
-                fut.result(timeout=30)
-            except Exception as e:
-                print(f"[Crawler] crawl4ai close error: {e}")
-                # close() 在坏浏览器上可能卡在 browser.close()(等待已
-                # 挂起的 CDP 响应)超过 30s。此时若不显式 stop playwright,
-                # 后面的 loop.stop() 会丢弃未完成的 close 协程,其末尾的
-                # playwright.stop() 不执行 → 每次 recycle 泄漏一个
-                # run-driver node 进程。这里兜底强制 stop 回收 driver。
-                self._force_stop_crawl4ai_driver(crawler, loop)
-        if loop is not None:
-            try:
-                loop.call_soon_threadsafe(loop.stop)
-            except Exception:
-                pass
-        if self._crawl4ai_loop_thread is not None:
-            self._crawl4ai_loop_thread.join(timeout=10)
-        self._crawl4ai_crawler = None
-        self._crawl4ai_loop = None
-        self._crawl4ai_loop_thread = None
-
-    def _force_stop_crawl4ai_driver(self, crawler: Any, loop: Any) -> None:
-        """Best-effort: stop the crawl4ai playwright driver after close() hung.
-
-        Reaches crawl4ai's internal playwright instance (0.9.x layout:
-        ``crawler.crawler_strategy.browser_manager.playwright``) and calls
-        ``stop()`` to reap the underlying ``run-driver`` node process.
-        Degrades silently if the chain moved or ``stop`` is unavailable.
-        """
-        pw = None
-        try:
-            pw = crawler.crawler_strategy.browser_manager.playwright
-        except Exception:
-            pw = None
-        if pw is None or not hasattr(pw, "stop"):
-            return
-        try:
-            fut = asyncio.run_coroutine_threadsafe(pw.stop(), loop)
-            fut.result(timeout=10)
-        except Exception as e:
-            print(f"[Crawler] crawl4ai driver force-stop error: {e}")
-
-
-
+        if self._pg_db is not None:
+            self._pg_db.close()
+            self._pg_db = None
+        if self._sqlite is not None:
+            self._sqlite.cleanup()
+            self._sqlite = None
+        if self._embedding_client is not None:
+            self._embedding_client.close()
+            self._embedding_client = None

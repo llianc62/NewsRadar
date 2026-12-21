@@ -369,8 +369,9 @@ def test_ci_without_content_analyzes_and_batch_persists(monkeypatch):
 def test_crawler_init_lazy_no_downloader_or_threads():
     c = Crawler(CFG)
     assert c._main_downloader is None and c._image_downloader is None
-    assert c._executor is None and c._image_processor is None
-    assert c._analyzer_worker_thread is None and c._crawl4ai_crawler is None
+    assert c._source_runner is None and c._analyzer_worker_thread is None
+    assert not any(t.name.startswith(("downloader-", "waf-lane", "crawler-analyzer"))
+                   for t in threading.enumerate())
     c.stop()
 
 

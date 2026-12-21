@@ -389,3 +389,133 @@ async def test_sync_job_stops_crawler_when_cycle_raises(monkeypatch):
     assert daemon._scheduler.seen == created
     assert stopped == cycle_tid
     assert stopped != [loop_tid]
+
+
+# ── ImageUpdate job（lazy 图片更新） ────────────────────────────
+
+def test_image_update_interval():
+    from main import _image_update_interval
+
+    assert _image_update_interval({"crawler": {
+        "download_images": False, "image_update_circle": 60}}) is None
+    assert _image_update_interval({"crawler": {
+        "download_images": True, "image_update_circle": 20}}) == 20
+    assert _image_update_interval({"crawler": {}}) == 60
+    assert _image_update_interval({"crawler": {
+        "download_images": "false", "image_update_circle": 60}}) is None
+
+
+def test_run_registers_image_update_only_when_enabled():
+    from main import NewsRadarDaemon
+    src = inspect.getsource(NewsRadarDaemon.run)
+    assert '_image_update_interval(self.config)' in src
+    assert '"ImageUpdate"' in src
+    nested = src.split('"ImageUpdate"', 1)[1]
+    before = src.split('"ImageUpdate"', 1)[0]
+    assert "is not None" in before[-200:]
+
+
+@pytest.mark.asyncio
+async def test_image_update_job_runs_and_stops_fresh_crawler(monkeypatch):
+    events = []
+    created = []
+
+    class _FakeCrawler:
+        def __init__(self, *args, **kwargs):
+            created.append(self)
+            self.update_tid = None
+            self.stop_tid = None
+            events.append("init")
+
+        def update_images(self):
+            events.append("update")
+            self.update_tid = threading.get_ident()
+            return {"scanned": 1}
+
+        def stop(self):
+            events.append("stop")
+            self.stop_tid = threading.get_ident()
+
+    monkeypatch.setattr("main.Crawler", _FakeCrawler)
+    daemon = _job_daemon()
+    loop_tid = threading.get_ident()
+
+    first = await daemon._image_update_job()
+    second = await daemon._image_update_job()
+
+    assert first == second == {"scanned": 1}
+    assert events == ["init", "update", "stop", "init", "update", "stop"]
+    assert len(created) == 2 and created[0] is not created[1]
+    assert daemon._scheduler.seen == created
+    for cr in created:
+        assert cr.stop_tid == cr.update_tid
+        assert cr.stop_tid != loop_tid
+
+
+@pytest.mark.asyncio
+async def test_image_update_job_stops_crawler_when_update_raises(monkeypatch):
+    stopped = []
+    created = []
+
+    class _FakeCrawler:
+        def __init__(self, *args, **kwargs):
+            created.append(self)
+
+        def update_images(self):
+            raise RuntimeError("boom")
+
+        def stop(self):
+            stopped.append(threading.get_ident())
+
+    monkeypatch.setattr("main.Crawler", _FakeCrawler)
+    daemon = _job_daemon()
+
+    with pytest.raises(RuntimeError, match="boom"):
+        await daemon._image_update_job()
+
+    assert daemon._scheduler.seen == created
+    assert len(stopped) == 1 and stopped[0] != threading.get_ident()
+
+
+# ── grab-one --images ───────────────────────────────────────────
+
+def test_grab_one_keeps_with_image_flag_and_immediate_call(monkeypatch):
+    from typer.testing import CliRunner
+    from cli import app
+    from cli.grab import grab_one
+    from news.crawler import OutputStyle
+
+    assert "with_image" in inspect.signature(grab_one).parameters
+
+    calls = {}
+
+    class _FakeCrawler:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def fetch(self, url, output_style, with_content=True):
+            calls["fetch"] = (url, output_style, with_content)
+
+        def update_images(self, article_urls=None, force=False,
+                          image_storage=None):
+            calls["update"] = (
+                list(article_urls or []), force, type(image_storage).__name__)
+            return {"scanned": 1, "downloaded": 1}
+
+        def close(self):
+            calls["close"] = True
+
+    monkeypatch.setattr("cli.grab.Crawler", _FakeCrawler)
+    monkeypatch.setattr(
+        "cli.grab.load_config",
+        lambda path: {"storage": {"local": {"data_path": "output"}}})
+
+    result = CliRunner().invoke(app, [
+        "grab-one", "https://e.com/a?utm_source=x",
+        "-o", "postgresql", "--images",
+    ])
+    assert result.exit_code == 0, result.output
+    assert calls["fetch"] == (
+        "https://e.com/a?utm_source=x", OutputStyle.POSTGRESQL, True)
+    assert calls["update"] == (["https://e.com/a"], True, "LocalStorage")
+    assert calls["close"] is True

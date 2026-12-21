@@ -451,3 +451,93 @@ def test_get_image_downloader_config_and_http_channel():
             "https://www.huxiu.com/a.jpg", kind="image") == "http"
     finally:
         c.stop()
+
+
+def test_fetch_with_local_images_replaces_with_relative_paths(monkeypatch):
+    from concurrent.futures import Future
+    from news.downloader import DownloadResponse
+
+    pg = FakePg()
+    c = _crawler(pg)
+
+    class MainDL:
+        def submit(self, req):
+            fut = Future()
+            fut.set_result(DownloadResponse(ok=True, html="<html>real</html>"))
+            return fut
+
+    class Parser:
+        def parse(self, source_id, html, url=""):
+            return {
+                "markdown": "![x](https://cdn/a.png) ![y](images/already.jpg)",
+                "title": "T", "author": "", "published_at": "",
+                "summary": "", "category": "", "tags": [],
+            }
+
+    monkeypatch.setattr(c, "_get_main_downloader", lambda: MainDL())
+    monkeypatch.setattr(c, "parser", Parser())
+    monkeypatch.setattr(c, "_get_analyzer", lambda: None)
+    fake_img = FakeImageDownloader({
+        "https://cdn/a.png": DownloadResponse(
+            ok=True, content=b"img", content_type="image/png"),
+    })
+    monkeypatch.setattr(c, "_get_image_downloader", lambda: fake_img)
+    storage = FakeStorage()
+    persisted = []
+    monkeypatch.setattr(c, "persist", lambda item, output_style:
+                        persisted.append((item, output_style)))
+
+    c.fetch_with_local_images(
+        "https://e/a", OutputStyle.MARKDOWN, image_storage=storage)
+
+    assert persisted and persisted[0][1] == OutputStyle.MARKDOWN
+    assert persisted[0][0].content == \
+        "![x](images/a.png) ![y](images/already.jpg)"
+    assert list(storage.saved) == [next(iter(storage.saved))]
+    saved = next(iter(storage.saved))
+    assert saved.startswith("news/") and saved.endswith("/images/a.png")
+    assert pg.recorded == [] and pg.pending_calls == []
+    c.stop()
+
+
+def test_fetch_with_local_images_failure_writes_no_failure_record(monkeypatch):
+    from concurrent.futures import Future
+    from news.downloader import DownloadResponse
+
+    pg = FakePg()
+    c = _crawler(pg)
+
+    class MainDL:
+        def submit(self, req):
+            fut = Future()
+            fut.set_result(DownloadResponse(ok=True, html="<html>real</html>"))
+            return fut
+
+    class Parser:
+        def parse(self, source_id, html, url=""):
+            return {
+                "markdown": "![x](https://cdn/fail.png)",
+                "title": "T", "author": "", "published_at": "",
+                "summary": "", "category": "", "tags": [],
+            }
+
+    monkeypatch.setattr(c, "_get_main_downloader", lambda: MainDL())
+    monkeypatch.setattr(c, "parser", Parser())
+    monkeypatch.setattr(c, "_get_analyzer", lambda: None)
+    fake_img = FakeImageDownloader({
+        "https://cdn/fail.png": DownloadResponse(
+            ok=False, error="HTTP 404"),
+    })
+    monkeypatch.setattr(c, "_get_image_downloader", lambda: fake_img)
+    storage = FakeStorage()
+    persisted = []
+    monkeypatch.setattr(c, "persist", lambda item, output_style:
+                        persisted.append(item))
+
+    c.fetch_with_local_images(
+        "https://e/a", OutputStyle.MARKDOWN, image_storage=storage)
+
+    assert persisted[0].content == "![x](https://cdn/fail.png)"
+    assert pg.recorded == [] and pg.retried == []
+    assert storage.saved == {}
+    c.stop()
