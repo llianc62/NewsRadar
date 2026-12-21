@@ -23,6 +23,7 @@ from config import load_config
 from storage.postgres import PostgreSQL
 from web.app import create_app
 from news.crawler import Crawler
+from news.downloader import HostChannelPolicy
 from agent.agent import ensure_default_agent
 from agent.factory import AgentFactory, load_base_prompt
 from agent.mcp.supervisor import MCPSupervisor
@@ -70,6 +71,7 @@ class NewsRadarDaemon:
         self._agent_factory = None
         self._weixin_task = None
         self._supervisor = MCPSupervisor(_mcp_server_cfgs(self.config))
+        self._host_channel_policy = HostChannelPolicy()
 
     # ── Database init (fast, synchronous) ────────────────────────
 
@@ -85,7 +87,8 @@ class NewsRadarDaemon:
     async def _crawl_job(self) -> dict:
         """Fetch news (with content) → save to PostgreSQL → retry failures."""
         crawler = Crawler(self.config, pg_db=self.db,
-                          stop_event=self._scheduler.stop_event)
+                          stop_event=self._scheduler.stop_event,
+                          host_policy=self._host_channel_policy)
 
         def run():
             try:
@@ -98,7 +101,8 @@ class NewsRadarDaemon:
     async def _sync_job(self) -> dict:
         """Sync cloud SQLite data into PostgreSQL."""
         crawler = Crawler(self.config, pg_db=self.db,
-                          stop_event=self._scheduler.stop_event)
+                          stop_event=self._scheduler.stop_event,
+                          host_policy=self._host_channel_policy)
 
         def run():
             try:
@@ -111,7 +115,8 @@ class NewsRadarDaemon:
     async def _image_update_job(self) -> dict:
         """Lazy image update pipeline — fresh Crawler per round, always stopped."""
         crawler = Crawler(self.config, pg_db=self.db,
-                          stop_event=self._scheduler.stop_event)
+                          stop_event=self._scheduler.stop_event,
+                          host_policy=self._host_channel_policy)
 
         def run():
             try:
@@ -203,7 +208,8 @@ class NewsRadarDaemon:
         s3_config = self.config.get("storage", {}).get("resource", {})
         # web refetch 共享该 crawler:同样注入停止信号,关闭时批次不再开始
         crawler = Crawler(self.config, pg_db=self.db,
-                          stop_event=self._scheduler.stop_event)
+                          stop_event=self._scheduler.stop_event,
+                          host_policy=self._host_channel_policy)
         app = create_app(self.db, s3_config, scheduler=self._scheduler,
                          crawler=crawler,
                          agent_config=self.config,
@@ -225,7 +231,8 @@ class NewsRadarDaemon:
         batch_cfg = load_batch_config(self.config)
         if batch_cfg["enabled"]:
             batch_crawler = Crawler(self.config, pg_db=self.db,
-                                    stop_event=self._scheduler.stop_event)
+                                    stop_event=self._scheduler.stop_event,
+                                    host_policy=self._host_channel_policy)
             self._distill_lock = threading.Lock()
             register_batch_job(self._scheduler, self.config, self.db,
                                batch_crawler, lock=self._distill_lock,
