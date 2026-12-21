@@ -1723,7 +1723,7 @@ class Crawler:
                 # conflict skipped) must not mark the task completed.
                 pg = self._get_pg_db()
                 for item, task_id in retried:
-                    url = normalize_url(item.get("url", ""))
+                    url = clean_url(item.get("url", ""))
                     if pg.article_has_content(url):
                         pg.mark_failure_completed(task_id)
                         result["content_success"] += 1
