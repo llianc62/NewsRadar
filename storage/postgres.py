@@ -101,7 +101,12 @@ _UPDATE_SET_OVERWRITE = """title = EXCLUDED.title,
 _HOTLIST_INSERT_SQL = f"""{_INSERT_PREFIX}
 ON CONFLICT (url)
 WHERE source_type = 'hotlist' AND url != ''
-DO NOTHING"""
+DO UPDATE SET
+        content = EXCLUDED.content,
+        updated_at = NOW()
+WHERE (news_articles.content IS NULL OR news_articles.content = '')
+  AND EXCLUDED.content IS NOT NULL
+  AND EXCLUDED.content != ''"""
 
 _RSS_INSERT_SQL = f"""{_INSERT_PREFIX}
 ON CONFLICT (source_id, guid)
@@ -1371,7 +1376,8 @@ class PostgreSQL:
 
         Dedup: hotlist on (source_id, url), rss on (source_id, guid),
         manual on (source_id, url).
-        Content is preserved via CASE WHEN on conflict for hotlist/rss;
+        Content is preserved via CASE WHEN on conflict for rss;
+        hotlist only backfills content when the existing row is empty;
         manual always overwrites content.
         """
         if source_tiers is None:
@@ -1408,7 +1414,7 @@ class PostgreSQL:
         with self.get_conn() as conn:
             with conn.cursor() as cur:
                 if hotlist_rows:
-                    sql = _HOTLIST_INSERT_SQL  # always DO NOTHING on URL conflict
+                    sql = _HOTLIST_INSERT_SQL  # backfill content only when empty
                     n, s = self._execute_batch(cur, sql, hotlist_rows)
                     processed += n
                     skipped += s

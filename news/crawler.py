@@ -765,6 +765,7 @@ class Crawler:
         if self._is_waf_domain(url):
             html, error = self._download_with_crawl4ai(url, self.timeout)
             if html is None:
+                item["_fetch_error"] = error
                 if not self._stopping():
                     self._record_content_fetch_failure(item, error)
                 return False
@@ -775,6 +776,7 @@ class Crawler:
             )
             if resp is None:
                 print(f"[Crawler] HTTP error for {url}: {error}")
+                item["_fetch_error"] = error
                 if not self._stopping():
                     self._record_content_fetch_failure(item, error)
                 return False
@@ -784,6 +786,9 @@ class Crawler:
         result = self.parser.parse(item["source_id"], html, url)
         if result is None:
             print(f"[Crawler] No content extracted: {url}")
+            item["_fetch_error"] = "No content extracted"
+            if not self._stopping():
+                self._record_content_fetch_failure(item, "No content extracted")
             return False
 
         item["content"] = result["markdown"]
@@ -1178,7 +1183,10 @@ class Crawler:
             print(f"[Crawler] Retry success (content_fetch): {url}")
             return item, task["id"]
 
-        pg.mark_failure_retried(task["id"], error="HTTP failed after retries")
+        pg.mark_failure_retried(
+            task["id"],
+            error=item.get("_fetch_error") or "HTTP failed after retries",
+        )
         print(f"[Crawler] Retry failed (content_fetch): {url}")
         return None
 
@@ -1607,10 +1615,17 @@ class Crawler:
                 # Content is now durable — only now mark the tasks done.
                 # If persist raised above, tasks stay pending and retry
                 # next round instead of becoming content-less orphans.
+                # A persist that silently wrote nothing (e.g. hotlist
+                # conflict skipped) must not mark the task completed.
                 pg = self._get_pg_db()
-                for _, task_id in retried:
-                    pg.mark_failure_completed(task_id)
-                result["content_success"] = len(retried)
+                for item, task_id in retried:
+                    url = normalize_url(item.get("url", ""))
+                    if pg.article_has_content(url):
+                        pg.mark_failure_completed(task_id)
+                        result["content_success"] += 1
+                    else:
+                        pg.mark_failure_retried(
+                            task_id, error="persist did not write content")
         except Exception as e:
             print(f"[Crawler] Content retry error (non-fatal): {e}")
 
