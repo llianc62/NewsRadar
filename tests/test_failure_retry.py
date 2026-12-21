@@ -1037,6 +1037,81 @@ def integration_crawler(integration_pg_db):
 
 
 @pytest.mark.integration
+class TestHotlistBackfillIntegration:
+    """真库验证 _HOTLIST_INSERT_SQL 的正文回填语义。"""
+
+    @staticmethod
+    def _item(url, title, content):
+        from news.models import NewsItem
+        return NewsItem(
+            title=title,
+            source_id="__hotlist_backfill_test__",
+            source_name="Test",
+            source_type="hotlist",
+            tier=2,
+            priority=5,
+            url=url,
+            content=content,
+            published_at="2026-12-21T08:00:00+08:00",
+        )
+
+    def test_hotlist_content_backfill_rules(self, integration_pg_db):
+        import uuid
+        from news.models import NewsData
+
+        src = "__hotlist_backfill_test__"
+        url_empty = f"https://example.com/__hotlist_backfill__/{uuid.uuid4()}"
+        url_null = f"https://example.com/__hotlist_backfill__/{uuid.uuid4()}"
+        urls = [url_empty, url_null]
+
+        def save(url, title, content):
+            nd = NewsData(date="2026-12-21", items={
+                src: [self._item(url, title, content)],
+            })
+            integration_pg_db.save_news_data(
+                nd, {src: {"tier": 2, "priority": 5}})
+
+        def fetch(url):
+            with integration_pg_db.get_conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT content, title FROM news_articles "
+                        "WHERE url = %s", (url,))
+                    return cur.fetchone()
+
+        try:
+            # 1a) 已存在 content='' 的热榜行 -> 新正文非空时回填，其余列不变
+            save(url_empty, "orig-title", "")
+            assert fetch(url_empty)[0] in ("", None)
+            save(url_empty, "new-title", "backfilled body")
+            assert fetch(url_empty) == ("backfilled body", "orig-title")
+
+            # 2) 已存在非空正文 -> 不同正文不覆写原 content
+            save(url_empty, "another-title", "should not overwrite")
+            assert fetch(url_empty) == ("backfilled body", "orig-title")
+
+            # 3) 新正文为空 -> 不清空已有正文
+            save(url_empty, "empty-again", "")
+            assert fetch(url_empty) == ("backfilled body", "orig-title")
+
+            # 1b) 已存在 content 为 NULL -> 新正文非空时同样回填
+            save(url_null, "null-title", "")
+            with integration_pg_db.get_conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "UPDATE news_articles SET content = NULL WHERE url = %s",
+                        (url_null,))
+            save(url_null, "null-title-2", "filled from null")
+            assert fetch(url_null) == ("filled from null", "null-title")
+        finally:
+            with integration_pg_db.get_conn() as conn:
+                with conn.cursor() as cur:
+                    for url in urls:
+                        cur.execute(
+                            "DELETE FROM news_articles WHERE url = %s", (url,))
+
+
+@pytest.mark.integration
 @pytest.mark.skipif(not _httpbin_reachable(), reason="External test URLs not reachable")
 class TestRetryFailedTasksIntegration:
     """End-to-end tests for retry_failed_tasks flow."""
