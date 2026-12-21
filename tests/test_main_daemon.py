@@ -255,11 +255,13 @@ class _RunNowScheduler:
 
 def _job_daemon():
     from main import NewsRadarDaemon
+    from news.downloader import HostChannelPolicy
 
     daemon = object.__new__(NewsRadarDaemon)
     daemon.config = {}
     daemon.db = MagicMock()
     daemon._scheduler = _RunNowScheduler()
+    daemon._host_channel_policy = HostChannelPolicy()
     return daemon
 
 
@@ -550,3 +552,43 @@ async def test_daemon_rounds_do_not_poison_shared_stop_event(monkeypatch):
     assert len(daemon._scheduler.seen) == 4
     assert all(c._main_downloader is None and c._image_downloader is None
                for c in daemon._scheduler.seen)
+
+
+@pytest.mark.asyncio
+async def test_daemon_shares_host_policy_across_jobs(monkeypatch):
+    from news.downloader import HostChannelPolicy
+    captured = []
+
+    class _FakeCrawler:
+        def __init__(self, *a, **kw):
+            captured.append(kw.get("host_policy"))
+
+        def crawl_cycle(self):
+            return {"success": True, "summary": "ok", "count": 0}
+
+        def sync_cycle(self):
+            return {"success": True, "summary": "ok", "count": 0}
+
+        def update_images(self):
+            return {"scanned": 0}
+
+        def stop(self):
+            pass
+
+    monkeypatch.setattr("main.Crawler", _FakeCrawler)
+    daemon = _job_daemon()
+    await daemon._crawl_job()
+    await daemon._sync_job()
+    await daemon._image_update_job()
+    assert len(captured) == 3
+    assert captured[0] is daemon._host_channel_policy
+    assert captured[1] is captured[0] and captured[2] is captured[0]
+
+
+def test_run_wires_web_and_batch_crawlers_to_shared_policy():
+    from main import NewsRadarDaemon
+    init_src = inspect.getsource(NewsRadarDaemon.__init__)
+    assert "HostChannelPolicy()" in init_src
+    run_src = inspect.getsource(NewsRadarDaemon.run)
+    assert run_src.count("host_policy=self._host_channel_policy") >= 2
+    assert "crawler = Crawler(" in run_src and "batch_crawler = Crawler(" in run_src

@@ -203,6 +203,10 @@ def test_hotlist_skip_not_settled(monkeypatch):
     res = crawler.fetch_all(OutputStyle.POSTGRESQL, with_content=True)
     assert res["persisted"] == 0 and res["failed"] == 1
     assert pg.save_news_data.call_count == 1
+    pg.record_failure.assert_called_once()
+    ctx = pg.record_failure.call_args[0][1]
+    assert ctx["error_kind"] == "persist_failed"
+    assert ctx["error"] == "persist did not write content"
     pg.mark_failure_completed.assert_not_called()
     crawler.stop()
 
@@ -211,7 +215,8 @@ def test_html_failure_records_failure_and_persists_empty_metadata(monkeypatch):
     pg = _mock_pg()
     crawler = Crawler(CFG, pg_db=pg)
     spy = SpyAnalyzer()
-    fake = FakeDownloader({"https://e/a": DownloadResponse(ok=False, error="HTTP 500")})
+    fake = FakeDownloader({"https://e/a": DownloadResponse(
+        ok=False, error="HTTP 500", error_kind="http_5xx")})
     _setup(crawler, monkeypatch,
            [NewsItem(title="A", source_id="a", source_type="rss", url="https://e/a")],
            downloader=fake, parser=FakeParser(), analyzer=spy)
@@ -221,6 +226,7 @@ def test_html_failure_records_failure_and_persists_empty_metadata(monkeypatch):
     task_type, ctx = pg.record_failure.call_args[0][:2]
     assert task_type == "content_fetch"
     assert ctx["error"] == "HTTP 500" and ctx["url"] == "https://e/a"
+    assert ctx["error_kind"] == "http_5xx"
     assert spy.sentiment_calls == [] and len(spy.heat_calls) == 1
     assert pg.save_news_data.call_count == 1
     data = pg.save_news_data.call_args[0][0]
@@ -258,7 +264,10 @@ def test_persist_exception_marks_failed_without_crash(monkeypatch):
     monkeypatch.setattr(crawler, "persist", MagicMock(side_effect=RuntimeError("db down")))
     res = crawler.fetch_all(OutputStyle.POSTGRESQL, with_content=True)
     assert res["persisted"] == 0 and res["failed"] == 1
-    pg.record_failure.assert_not_called()
+    pg.record_failure.assert_called_once()
+    ctx = pg.record_failure.call_args[0][1]
+    assert ctx["error_kind"] == "persist_failed"
+    assert ctx["error"] == "db down"
     pg.mark_failure_completed.assert_not_called()
     crawler.stop()
 
@@ -461,6 +470,7 @@ def test_enrich_content_records_failure_on_parse_none(monkeypatch):
     assert raw.get("content", "") == ""
     pg.record_failure.assert_called_once()
     assert pg.record_failure.call_args[0][1]["error"] == "No content extracted"
+    assert pg.record_failure.call_args[0][1]["error_kind"] == "parse_empty"
     crawler.stop()
 
 

@@ -9,7 +9,7 @@ import types
 
 import pytest
 
-from news.downloader import Downloader, DownloadRequest
+from news.downloader import Downloader, DownloadRequest, HostChannelPolicy
 
 
 class FakeResult:
@@ -84,6 +84,7 @@ def test_lane_start_failure_returns_real_error_not_stopped(monkeypatch):
         r = d.submit(DownloadRequest(url="https://www.huxiu.com/a.html", kind="html")).result(timeout=2)
         assert not r.ok and r.error.startswith("browser lane start failed:")
         assert r.error != "stopped" and "no browser" in r.error
+        assert r.error_kind == "browser_start_failed"
         # subsequent submits return the same real error, no restart
         r2 = d.submit(DownloadRequest(url="https://www.huxiu.com/b.html", kind="html")).result(timeout=1)
         assert not r2.ok and r2.error == r.error
@@ -95,10 +96,70 @@ def test_lane_start_failure_returns_real_error_not_stopped(monkeypatch):
 def test_channel_seam_bare_domains_and_image_never_browser():
     d = Downloader({}, max_workers=1, waf_domains={"huxiu.com"})
     try:
-        assert d.resolve_channel("https://www.huxiu.com/a.html") == "waf_browser"
-        assert d.resolve_channel("https://www.huxiu.com/a.jpg", kind="html") == "waf_browser"
+        assert d.resolve_channel("https://www.huxiu.com/a.html") == "browser"
+        assert d.resolve_channel("https://www.huxiu.com/a.jpg", kind="html") == "browser"
         assert d.resolve_channel("https://www.huxiu.com/a.jpg", kind="image") == "http"
         assert d.resolve_channel("https://example.com/a", kind="html") == "http"
+    finally:
+        d.close()
+
+
+def test_host_channel_policy_exact_seed_and_learning():
+    p = HostChannelPolicy(seed_domains={"huxiu.com"})
+    assert p.is_browser_first("https://www.huxiu.com/a") is True
+    assert p.is_browser_first("https://huxiu.com/a") is True
+    assert p.is_browser_first("https://m.huxiu.com/a") is False
+    assert p.is_browser_first("https://huxiu.com.evil.com/a") is False
+    p.mark_browser_first("https://m.huxiu.com/a")
+    assert p.is_browser_first("https://m.huxiu.com/b") is True
+    assert p.lane_key("https://www.m.huxiu.com/a") == "m.huxiu.com"
+    p.clear_browser_first("https://m.huxiu.com/a")
+    assert p.is_browser_first("https://m.huxiu.com/b") is False
+    p.clear_browser_first("https://www.huxiu.com/a")
+    assert p.is_browser_first("https://huxiu.com/a") is True
+
+
+def test_host_channel_policy_concurrent_read_write():
+    p = HostChannelPolicy(seed_domains={"huxiu.com"})
+    errors = []
+    def worker(i):
+        try:
+            for n in range(100):
+                p.mark_browser_first(f"https://t{i}.example/{n}")
+                p.is_browser_first(f"https://t{(i + 1) % 8}.example/{n}")
+                p.clear_browser_first(f"https://t{i}.example/{n}")
+        except Exception as e:
+            errors.append(e)
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+    for t in threads: t.start()
+    for t in threads: t.join(5)
+    assert not errors and p.is_browser_first("https://www.huxiu.com/a") is True
+
+
+def test_resolve_channel_requested_type_and_invalid():
+    p = HostChannelPolicy(seed_domains={"huxiu.com"})
+    d = Downloader({}, max_workers=1, host_policy=p)
+    try:
+        assert d.resolve_channel("https://www.huxiu.com/a", requested="http") == "http"
+        assert d.resolve_channel("https://e.com/a", requested="browser") == "browser"
+        assert d.resolve_channel("https://e.com/a", requested="auto") == "http"
+        assert d.resolve_channel("https://www.huxiu.com/a.jpg", kind="image", requested="browser") == "http"
+        with pytest.raises(ValueError):
+            d.resolve_channel("https://e.com/a", requested="bogus")
+    finally:
+        d.close()
+
+
+def test_explicit_browser_type_routes_unknown_host(monkeypatch):
+    _install_fake_crawl4ai(monkeypatch)
+    FakeCrawler.results = [FakeResult()]
+    d = Downloader({}, max_workers=1)
+    try:
+        r = d.submit(DownloadRequest(
+            url="https://new-waf.example/a", kind="html",
+            type="browser")).result(timeout=2)
+        assert r.ok
+        assert FakeCrawler.starts >= 1
     finally:
         d.close()
 
@@ -116,6 +177,7 @@ def test_stop_closes_lanes_and_never_recreates(monkeypatch):
         assert FakeCrawler.closes >= 1
         r2 = d.submit(DownloadRequest(url="https://www.huxiu.com/b.html", kind="html")).result(timeout=1)
         assert not r2.ok and r2.error == "stopped"
+        assert r2.error_kind == "stopped"
         assert FakeCrawler.starts == starts_before
     finally:
         d.close()
@@ -220,5 +282,52 @@ def test_waf_challenge_recycles_browser(monkeypatch):
         assert r.ok and "real article" in r.html
         assert FakeCrawler.starts == 2  # initial browser + recycled browser
         assert FakeCrawler.closes >= 1
+    finally:
+        d.close()
+
+
+def test_waf_challenge_exhausted_returns_waf_kind(monkeypatch):
+    _install_fake_crawl4ai(monkeypatch)
+    FakeCrawler.results = [
+        FakeResult(html="<html><head><title>滑动验证</title></head></html>"),
+        FakeResult(html="<html><head><title>滑动验证</title></head></html>"),
+    ]
+    d = Downloader({"crawler": {"waf_request_interval": 0, "max_retry": 2}},
+                   max_workers=1, waf_domains={"huxiu.com"})
+    try:
+        r = d.submit(DownloadRequest(url="https://www.huxiu.com/a.html", kind="html")).result(timeout=3)
+        assert not r.ok and r.error == "WAF challenge detected"
+        assert r.error_kind == "waf_challenge"
+    finally:
+        d.close()
+
+
+def test_browser_arun_exception_returns_browser_error(monkeypatch):
+    _install_fake_crawl4ai(monkeypatch)
+
+    class RaisingCrawler(FakeCrawler):
+        async def arun(self, **kw):
+            raise RuntimeError("navigation failed")
+
+    sys.modules["crawl4ai"].AsyncWebCrawler = RaisingCrawler
+    d = Downloader({"crawler": {"waf_request_interval": 0, "max_retry": 1}},
+                   max_workers=1, waf_domains={"huxiu.com"})
+    try:
+        r = d.submit(DownloadRequest(url="https://www.huxiu.com/a.html", kind="html")).result(timeout=3)
+        assert not r.ok and r.error_kind == "browser_error"
+    finally:
+        d.close()
+        sys.modules.pop("crawl4ai", None)
+
+
+def test_browser_success_false_returns_browser_error(monkeypatch):
+    _install_fake_crawl4ai(monkeypatch)
+    FakeCrawler.results = [FakeResult(success=False, error_message="net::ERR_TIMED_OUT")]
+    d = Downloader({"crawler": {"waf_request_interval": 0, "max_retry": 1}},
+                   max_workers=1, waf_domains={"huxiu.com"})
+    try:
+        r = d.submit(DownloadRequest(url="https://www.huxiu.com/a.html", kind="html")).result(timeout=3)
+        assert not r.ok and r.error_kind == "browser_error"
+        assert "ERR_TIMED_OUT" in r.error
     finally:
         d.close()

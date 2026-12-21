@@ -426,6 +426,14 @@ class TestMarkFailureRetried:
         call_args = mock_conn_cursor.execute.call_args[0]
         assert call_args[1] == ("connection timeout", 42)
         assert "jsonb_build_object('error', %s)" in call_args[0]
+        assert "error_kind" not in call_args[0]
+
+    def test_mark_failure_retried_accepts_error_kind(self, pg_db, mock_conn_cursor):
+        """Empty error_kind keeps existing field; non-empty binds (error, kind, id)."""
+        pg_db.mark_failure_retried(42, error="http error", error_kind="http_5xx")
+        call_args = mock_conn_cursor.execute.call_args[0]
+        assert "jsonb_build_object('error_kind', %s)" in call_args[0]
+        assert call_args[1] == ("http error", "http_5xx", 42)
 
 
 class TestCleanupExpiredFailures:
@@ -733,7 +741,8 @@ class TestRetryLoopIsolation:
 
         mock_pg.mark_failure_completed.assert_not_called()
         mock_pg.mark_failure_retried.assert_called_once_with(
-            12, error="persist did not write content")
+            12, error="persist did not write content",
+            error_kind="persist_failed")
         mock_pg.record_failure.assert_not_called()
         assert result["content_success"] == 0
 
@@ -760,7 +769,8 @@ class TestRetryLoopIsolation:
 
         mock_pg.mark_failure_completed.assert_called_once_with(1)
         mock_pg.mark_failure_retried.assert_called_once_with(
-            2, error="persist did not write content")
+            2, error="persist did not write content",
+            error_kind="persist_failed")
         retry_crawler._analyze_items.assert_not_called()
         assert result["content_success"] == 1
 
@@ -822,7 +832,7 @@ class TestRetryLoopIsolation:
         result = retry_crawler.retry_failed_tasks()
 
         mock_pg.mark_failure_retried.assert_called_once_with(
-            3, error="No content extracted")
+            3, error="No content extracted", error_kind="parse_empty")
         mock_pg.mark_failure_completed.assert_not_called()
         mock_pg.record_failure.assert_not_called()
         retry_crawler._analyze_items.assert_not_called()
@@ -846,7 +856,7 @@ class TestRetryLoopIsolation:
         result = retry_crawler.retry_failed_tasks()
 
         mock_pg.mark_failure_retried.assert_called_once_with(
-            4, error="503 Service Unavailable")
+            4, error="503 Service Unavailable", error_kind="unknown")
         mock_pg.record_failure.assert_not_called()
         mock_pg.mark_failure_completed.assert_not_called()
         assert result["content_success"] == 0
@@ -915,7 +925,7 @@ class TestRetryLoopIsolation:
 
         assert order[0] == "record" and "submit" in order
         mock_pg.mark_failure_retried.assert_called_once_with(
-            5, error="No content extracted")
+            5, error="No content extracted", error_kind="parse_empty")
         mock_pg.mark_failure_completed.assert_not_called()
         retry_crawler._analyze_items.assert_not_called()
         assert result["content_success"] == 0
@@ -1067,6 +1077,7 @@ class TestBackfillMissingContent:
         assert mock_pg.record_failure.call_args[0][0] == "content_fetch"
         ctx = mock_pg.record_failure.call_args[0][1]
         assert ctx["error"] == "backfill: content missing"
+        assert ctx["error_kind"] == "backfill_missing"
         assert mock_pg.record_failure.call_args[0][2] == retry_crawler.max_retry
         # 标完成推迟到 persist 之后。
         mock_pg.mark_failure_completed.assert_not_called()
@@ -1097,7 +1108,7 @@ class TestBackfillMissingContent:
         result = retry_crawler.retry_failed_tasks()
 
         mock_pg.mark_failure_retried.assert_called_once_with(
-            5, error="HTTP failed after retries")
+            5, error="HTTP failed after retries", error_kind="unknown")
         mock_pg.mark_failure_completed.assert_not_called()
         assert result["content_success"] == 0
 

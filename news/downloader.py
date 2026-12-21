@@ -18,6 +18,7 @@ import asyncio
 import os
 import queue
 import random
+import re
 import threading
 import time
 from concurrent.futures import Future
@@ -35,20 +36,172 @@ _WAF_CHALLENGE_SIGNS = (
     "Access Verification", "slide to complete",
     "__waf_verification_challenge", "正在进行安全检测",
 )
+_WAF_STATUS_CODES = frozenset({403, 412, 429, 503})
+_WAF_STRONG_COOKIE_SIGNS = ("acw_sc__v2", "__jsluid_s", "__jsl_clearance")
+_SCRIPT_STYLE_RE = re.compile(r"<script\b.*?</script>|<style\b.*?</style>", re.I | re.S)
+_TAG_RE = re.compile(r"<[^>]+>")
+_TITLE_META_SCRIPT_RE = re.compile(
+    r"<title\b.*?</title>|<meta\b[^>]*>|<script\b.*?</script>", re.I | re.S)
 MAX_IMMEDIATE_RETRIES = 3
 # Task priorities (higher runs first): HTML content high, images low
 PRIORITY_HIGH = 10
 PRIORITY_LOW = 0
 
 
-def _waf_domain_name(url: str) -> str:
-    """Hostname of *url* with a leading ``www.`` stripped."""
-    if url.startswith("//"):
-        url = "https:" + url
-    host = urlparse(url).hostname or ""
+def classify_request_error(exc: BaseException) -> str:
+    """Map a requests exception to a stable ``error_kind``."""
+    if isinstance(exc, requests.exceptions.ProxyError):
+        return "proxy_error"
+    if isinstance(exc, requests.exceptions.InvalidURL):
+        return "invalid_url"
+    if isinstance(exc, requests.exceptions.SSLError):
+        text = str(exc)
+        if "EOF" in text or "UNEXPECTED_EOF" in text or "SSLEOFError" in text:
+            return "ssl_eof"
+        return "ssl_error"
+    if isinstance(exc, requests.exceptions.Timeout):
+        return "timeout"
+    if isinstance(exc, requests.exceptions.ConnectionError):
+        return "connection_error"
+    return "unknown"
+
+
+def classify_http_status(status: Optional[int]) -> str:
+    if status is not None and 400 <= status <= 499:
+        return "http_4xx"
+    if status is not None and 500 <= status <= 599:
+        return "http_5xx"
+    return "unknown"
+
+
+def looks_like_waf_challenge(html: str) -> bool:
+    """Strict WAF challenge page check.
+
+    A sign in the visible body only counts when the visible text is tiny;
+    a sign inside title/meta/script counts even in a long document.
+    """
+    html = html or ""
+    matched = [s for s in _WAF_CHALLENGE_SIGNS if s in html]
+    if not matched:
+        return False
+    structured = " ".join(
+        m.group(0) for m in _TITLE_META_SCRIPT_RE.finditer(html))
+    if any(s in structured for s in matched):
+        return True
+    visible = _TAG_RE.sub(" ", _SCRIPT_STYLE_RE.sub(" ", html))
+    visible = " ".join(visible.split())
+    return len(visible) < 200
+
+
+def _header_text(headers: Any) -> str:
+    if not headers:
+        return ""
+    if hasattr(headers, "items"):
+        try:
+            return " ".join(f"{k}: {v}" for k, v in headers.items())
+        except Exception:
+            return str(headers)
+    return str(headers)
+
+
+def looks_like_waf_response(
+    status: Optional[int],
+    headers: Any,
+    body: str,
+) -> bool:
+    """Decide whether an HTTP response is a WAF challenge page."""
+    body = body or ""
+    effective = 200 if status is None else status
+    if 200 <= effective < 400:
+        return looks_like_waf_challenge(body)
+    if effective not in _WAF_STATUS_CODES:
+        return False
+    if looks_like_waf_challenge(body):
+        return True
+    header_text = _header_text(headers).lower()
+    return any(sign in header_text for sign in _WAF_STRONG_COOKIE_SIGNS)
+
+
+def _bare_host(url_or_host: str) -> str:
+    """Normalize a URL or bare hostname: lowercase, strip one leading ``www.``.
+
+    Accepts a full URL (scheme or protocol-relative) or a bare hostname
+    (with optional port); path-bearing scheme-less strings are not parsed.
+    """
+    raw = (url_or_host or "").strip()
+    if not raw:
+        return ""
+    if raw.startswith("//"):
+        host = urlparse("https:" + raw).hostname or ""
+    elif "://" in raw:
+        host = urlparse(raw).hostname or ""
+    else:
+        host = raw.split(":", 1)[0]
+    host = host.lower()
     if host.startswith("www."):
         host = host[4:]
     return host
+
+
+class HostChannelPolicy:
+    """Per-process sticky HTTP/browser routing policy.
+
+    Static ``seed_domains`` are always browser-first; hosts learned from
+    WAF hard signals are browser-first for the lifetime of the process.
+    """
+
+    def __init__(self, seed_domains: Any = _WAF_DOMAINS):
+        self._lock = threading.Lock()
+        self._seed = {_bare_host(d) for d in seed_domains if _bare_host(d)}
+        self._learned: Set[str] = set()
+
+    def is_browser_first(self, url_or_host: str) -> bool:
+        host = _bare_host(url_or_host)
+        if not host:
+            return False
+        with self._lock:
+            return host in self._seed or host in self._learned
+
+    def mark_browser_first(self, url_or_host: str) -> None:
+        host = _bare_host(url_or_host)
+        if not host:
+            return
+        with self._lock:
+            self._learned.add(host)
+
+    def clear_browser_first(self, url_or_host: str) -> None:
+        host = _bare_host(url_or_host)
+        if not host:
+            return
+        with self._lock:
+            self._learned.discard(host)
+
+    def lane_key(self, url_or_host: str) -> str:
+        return _bare_host(url_or_host)
+
+
+def _normalize_bypass_hosts(value: Any) -> List[str]:
+    if not isinstance(value, (list, tuple, set, frozenset)):
+        return ["csrc.gov.cn"]
+    hosts: List[str] = []
+    for item in value:
+        if not isinstance(item, str):
+            continue
+        raw = item.strip()
+        if not raw:
+            continue
+        if raw.startswith("//"):
+            host = urlparse("https:" + raw).hostname or ""
+        elif "://" in raw:
+            host = urlparse(raw).hostname or ""
+        else:
+            host = raw.split("/", 1)[0].split(":", 1)[0]
+        host = host.strip().lower()
+        if host.startswith("www."):
+            host = host[4:]
+        if host and host not in hosts:
+            hosts.append(host)
+    return hosts
 
 
 def _browser_kwargs() -> Dict[str, Any]:
@@ -71,6 +224,7 @@ class DownloadRequest:
     kind: str
     referer: str = ""
     priority: int = 0
+    type: str = "auto"
 
 
 @dataclass
@@ -80,6 +234,7 @@ class DownloadResponse:
     html: str = ""
     content: bytes = b""
     content_type: str = ""
+    error_kind: str = ""
 
 
 def _sleep_interruptible(
@@ -136,18 +291,23 @@ class _WafLane:
 
     def submit(self, request: DownloadRequest, fut: Future) -> None:
         error = ""
+        error_kind = ""
         with self._lock:
             if self._stopped or self._downloader._stopping():
                 error = "stopped"
+                error_kind = "stopped"
             elif self.status == "failed":
                 error = f"browser lane start failed: {self.start_error}"
+                error_kind = "browser_start_failed"
             elif not self._accepting:
                 error = "stopped"
+                error_kind = "stopped"
             else:
                 self._queue.put((request, fut))
                 return
         if not fut.done():
-            fut.set_result(DownloadResponse(ok=False, error=error))
+            fut.set_result(
+                DownloadResponse(ok=False, error=error, error_kind=error_kind))
 
     def stop(self) -> None:
         with self._lock:
@@ -159,7 +319,8 @@ class _WafLane:
             self._queue.put((None, None))
         for _, fut in pending:
             if not fut.done():
-                fut.set_result(DownloadResponse(ok=False, error="stopped"))
+                fut.set_result(DownloadResponse(
+                    ok=False, error="stopped", error_kind="stopped"))
         self._start_done.set()
         self._close_browser()
         self._stop_loop()
@@ -235,11 +396,12 @@ class _WafLane:
     def _run_worker(self) -> None:
         self._start_done.wait()
         if self._stopping():
-            self._finish_pending("stopped")
+            self._finish_pending("stopped", "stopped")
             return
         if self.status == "failed":
             self._finish_pending(
-                f"browser lane start failed: {self.start_error}")
+                f"browser lane start failed: {self.start_error}",
+                "browser_start_failed")
             return
         while True:
             request, fut = self._queue.get()
@@ -249,36 +411,44 @@ class _WafLane:
                 continue
             if self._stopping():
                 if not fut.done():
-                    fut.set_result(DownloadResponse(ok=False, error="stopped"))
+                    fut.set_result(DownloadResponse(
+                        ok=False, error="stopped", error_kind="stopped"))
                 continue
             try:
                 resp = self._download_browser(request)
             except Exception as e:
                 resp = DownloadResponse(
-                    ok=False, error=str(e) or e.__class__.__name__)
+                    ok=False, error=str(e) or e.__class__.__name__,
+                    error_kind="browser_error")
             if not fut.done():
                 fut.set_result(resp)
 
-    def _finish_pending(self, error: str) -> None:
+    def _finish_pending(self, error: str, error_kind: str) -> None:
         with self._lock:
             pending = self._drain_locked()
         for _, fut in pending:
             if not fut.done():
-                fut.set_result(DownloadResponse(ok=False, error=error))
+                fut.set_result(DownloadResponse(
+                    ok=False, error=error, error_kind=error_kind))
 
     def _download_browser(self, request: DownloadRequest) -> DownloadResponse:
         downloader = self._downloader
         max_retry = max(1, int(downloader._crawler_cfg.get("max_retry", 3)))
         last_error = "crawl4ai fetch failed"
+        last_kind = "browser_error"
         for attempt in range(1, max_retry + 1):
             if self._stopping():
-                return DownloadResponse(ok=False, error="stopped")
+                return DownloadResponse(
+                    ok=False, error="stopped", error_kind="stopped")
             if self.status == "failed":
                 return DownloadResponse(
                     ok=False,
-                    error=f"browser lane start failed: {self.start_error}")
+                    error=f"browser lane start failed: {self.start_error}",
+                    error_kind="browser_start_failed")
             if self._crawler is None:
-                return DownloadResponse(ok=False, error="crawl4ai fetch failed")
+                return DownloadResponse(
+                    ok=False, error="crawl4ai fetch failed",
+                    error_kind="browser_error")
             from crawl4ai import CrawlerRunConfig
             run_config = CrawlerRunConfig(
                 magic=True,
@@ -295,30 +465,33 @@ class _WafLane:
                 result = fut.result(timeout=downloader._timeout + 30)
             except Exception as e:
                 last_error = str(e) or e.__class__.__name__
+                last_kind = "browser_error"
                 if attempt < max_retry:
                     self._recycle_browser()
                 continue
             if self._stopping():
-                return DownloadResponse(ok=False, error="stopped")
+                return DownloadResponse(
+                    ok=False, error="stopped", error_kind="stopped")
             if not getattr(result, "success", False):
                 last_error = (
                     getattr(result, "error_message", "")
                     or "crawl4ai fetch failed")
+                last_kind = "browser_error"
                 if attempt < max_retry:
                     self._recycle_browser()
                 continue
             html = getattr(result, "html", "") or ""
-            if html and not self._looks_like_waf_challenge(html):
+            if html and not looks_like_waf_challenge(html):
                 return DownloadResponse(ok=True, html=html)
             last_error = "WAF challenge detected"
+            last_kind = "waf_challenge"
             if attempt < max_retry:
                 self._recycle_browser()
-        return DownloadResponse(ok=False, error=last_error)
+        return DownloadResponse(ok=False, error=last_error, error_kind=last_kind)
 
     @staticmethod
     def _looks_like_waf_challenge(html: str) -> bool:
-        head = html[:5000]
-        return any(sign in head for sign in _WAF_CHALLENGE_SIGNS)
+        return looks_like_waf_challenge(html)
 
     def _throttle(self) -> None:
         interval = float(
@@ -388,6 +561,7 @@ class Downloader:
         kind: str = "html",
         waf_domains: Optional[Set[str]] = None,
         stop_event: Optional[threading.Event] = None,
+        host_policy: Optional[HostChannelPolicy] = None,
     ):
         self._config = config or {}
         crawler_cfg = (
@@ -403,16 +577,20 @@ class Downloader:
         # Crawler round never poisons subsequent rounds.
         self._own_stop_event = threading.Event()
         self._shared_stop_event = stop_event
-        self._waf_domains = (
-            set(waf_domains) if waf_domains is not None
-            else set(_WAF_DOMAINS)
+        self._host_policy = (
+            host_policy if host_policy is not None else HostChannelPolicy(
+                seed_domains=waf_domains if waf_domains is not None
+                else _WAF_DOMAINS)
         )
+        self._proxy_bypass_hosts = _normalize_bypass_hosts(
+            crawler_cfg.get("proxy_bypass_hosts", ["csrc.gov.cn"]))
         self._lock = threading.RLock()
         self._seq = 0
         self._queue: queue.PriorityQueue = queue.PriorityQueue()
         self._workers: List[threading.Thread] = []
         self._lanes: Dict[str, _WafLane] = {}
         self._session: Optional[requests.Session] = None
+        self._direct_session: Optional[requests.Session] = None
         self._stopped = False
 
     # ── Stop state ──────────────────────────────────────────────────
@@ -438,19 +616,22 @@ class Downloader:
 
     # ── Routing seam ────────────────────────────────────────────────
 
-    def resolve_channel(self, url: str, kind: str = "html") -> str:
-        """Single routing point: ``"waf_browser"`` | ``"http"``.
-
-        Only HTML requests on WAF domains use the browser channel; images
-        and everything else go over HTTP.
-        """
+    def resolve_channel(
+        self,
+        url: str,
+        kind: str = "html",
+        requested: str = "auto",
+    ) -> str:
+        """Single routing point: ``"browser"`` | ``"http"``."""
         if kind != "html":
             return "http"
-        return (
-            "waf_browser"
-            if _waf_domain_name(url) in self._waf_domains
-            else "http"
-        )
+        if requested == "http":
+            return "http"
+        if requested == "browser":
+            return "browser"
+        if requested != "auto":
+            raise ValueError(f"invalid request type: {requested}")
+        return "browser" if self._host_policy.is_browser_first(url) else "http"
 
     # ── Public API ──────────────────────────────────────────────────
 
@@ -460,17 +641,20 @@ class Downloader:
         url = (request.url or "").strip()
         with self._lock:
             if self._stopped or self._stopping():
-                fut.set_result(DownloadResponse(ok=False, error="stopped"))
+                fut.set_result(DownloadResponse(
+                    ok=False, error="stopped", error_kind="stopped"))
                 return fut
             if url.startswith("//"):
                 url = "https:" + url
                 request = replace(request, url=url)
             if not (url.startswith("http://") or url.startswith("https://")):
                 fut.set_result(DownloadResponse(
-                    ok=False, error=f"invalid url: {request.url}"))
+                    ok=False, error=f"invalid url: {request.url}",
+                    error_kind="invalid_url"))
                 return fut
-            if self.resolve_channel(url, request.kind) == "waf_browser":
-                domain = _waf_domain_name(url)
+            channel = self.resolve_channel(url, request.kind, request.type)
+            if channel == "browser":
+                domain = self._host_policy.lane_key(url)
                 lane = self._lanes.get(domain)
                 if lane is None:
                     lane = _WafLane(self, domain)
@@ -508,13 +692,14 @@ class Downloader:
         with self._lock:
             workers = list(self._workers)
             lanes = list(self._lanes.values())
-            session = self._session
+            sessions = [s for s in (self._session, self._direct_session)
+                        if s is not None]
         for t in workers:
             if t is not threading.current_thread():
                 t.join(timeout=5)
         for lane in lanes:
             lane.join()
-        if session is not None:
+        for session in sessions:
             try:
                 session.close()
             except Exception:
@@ -522,6 +707,7 @@ class Downloader:
         with self._lock:
             self._workers = []
             self._session = None
+            self._direct_session = None
 
     def _force_stop_crawl4ai_driver(self, crawler: Any, loop: Any) -> None:
         """Best-effort: stop the crawl4ai playwright driver after close() hung."""
@@ -553,8 +739,9 @@ class Downloader:
             t.start()
             self._workers.append(t)
 
-    def _make_session(self) -> requests.Session:
+    def _make_session(self, trust_env: bool = True) -> requests.Session:
         session = requests.Session()
+        session.trust_env = trust_env
         adapter = HTTPAdapter(
             pool_maxsize=self._max_workers,
             pool_connections=self._max_workers,
@@ -572,6 +759,27 @@ class Downloader:
         session.hooks["response"].append(_hook_response_encoding)
         return session
 
+    def _bypass_proxy(self, url: str) -> bool:
+        host = (urlparse(url).hostname or "").lower()
+        if not host:
+            return False
+        for d in self._proxy_bypass_hosts:
+            if host == d or host.endswith("." + d):
+                return True
+        return False
+
+    def _session_for_url(
+        self,
+        url: str,
+        normal_session: requests.Session,
+    ) -> requests.Session:
+        if not self._bypass_proxy(url):
+            return normal_session
+        with self._lock:
+            if self._direct_session is None:
+                self._direct_session = self._make_session(trust_env=False)
+            return self._direct_session
+
     def _worker_loop(self, session: requests.Session) -> None:
         while True:
             _, _, request, fut = self._queue.get()
@@ -580,12 +788,15 @@ class Downloader:
             if fut.done():
                 continue
             if self._stopping():
-                fut.set_result(DownloadResponse(ok=False, error="stopped"))
+                fut.set_result(DownloadResponse(
+                    ok=False, error="stopped", error_kind="stopped"))
                 continue
             try:
                 resp = self._download(session, request)
             except Exception as e:
-                resp = DownloadResponse(ok=False, error=str(e))
+                resp = DownloadResponse(
+                    ok=False, error=str(e),
+                    error_kind=classify_request_error(e))
             if not fut.done():
                 fut.set_result(resp)
 
@@ -604,29 +815,79 @@ class Downloader:
         url = request.url
         headers = {"Referer": request.referer} if request.referer else None
         last_error = "HTTP request failed"
+        last_kind = "unknown"
+        use_fresh = False
         for attempt in range(1, MAX_IMMEDIATE_RETRIES + 1):
             if self._stopping():
-                return DownloadResponse(ok=False, error="stopped")
+                return DownloadResponse(
+                    ok=False, error="stopped", error_kind="stopped")
+            temp_session = None
+            status = None
+            if use_fresh:
+                temp_session = self._make_session(
+                    trust_env=not self._bypass_proxy(url))
+                req_session = temp_session
+                use_fresh = False
+            else:
+                req_session = self._session_for_url(url, session)
             try:
-                resp = session.get(url, timeout=self._timeout, headers=headers)
+                resp = req_session.get(
+                    url, timeout=self._timeout, headers=headers)
+                status = getattr(resp, "status_code", None)
+                if request.kind != "image":
+                    text = getattr(resp, "text", "") or ""
+                    waf_headers = getattr(resp, "headers", None) or {}
+                    cookies = getattr(resp, "cookies", None)
+                    if cookies:
+                        merged = dict(waf_headers) if hasattr(waf_headers, "items") else {}
+                        try:
+                            merged.update(
+                                {f"cookie_{k}": v for k, v in cookies.items()})
+                        except Exception:
+                            pass
+                        waf_headers = merged
+                    if looks_like_waf_response(status, waf_headers, text):
+                        return DownloadResponse(
+                            ok=False, error="WAF challenge detected",
+                            error_kind="waf_challenge")
                 resp.raise_for_status()
+            except requests.exceptions.HTTPError as e:
+                last_error = str(e)
+                last_kind = classify_http_status(status)
+                if last_kind == "unknown":
+                    last_kind = classify_request_error(e)
             except requests.RequestException as e:
                 last_error = str(e)
-                if attempt == MAX_IMMEDIATE_RETRIES:
-                    break
-                # 2s, 4s backoff — interruptible by private or shared stop
-                self._wait(2 ** attempt)
-                continue
-            if self._stopping():
-                return DownloadResponse(ok=False, error="stopped")
-            if request.kind == "image":
-                resp_headers = getattr(resp, "headers", None) or {}
-                return DownloadResponse(
-                    ok=True,
-                    content=getattr(resp, "content", b"") or b"",
-                    content_type=resp_headers.get("Content-Type", ""),
-                )
-            return DownloadResponse(ok=True, html=resp.text)
+                last_kind = classify_request_error(e)
+            else:
+                if self._stopping():
+                    return DownloadResponse(
+                        ok=False, error="stopped", error_kind="stopped")
+                if request.kind == "image":
+                    resp_headers = getattr(resp, "headers", None) or {}
+                    return DownloadResponse(
+                        ok=True,
+                        content=getattr(resp, "content", b"") or b"",
+                        content_type=resp_headers.get("Content-Type", ""),
+                    )
+                return DownloadResponse(ok=True, html=text)
+            finally:
+                if temp_session is not None:
+                    try:
+                        temp_session.close()
+                    except Exception:
+                        pass
+            if attempt == MAX_IMMEDIATE_RETRIES:
+                break
+            if last_kind == "ssl_eof":
+                use_fresh = True
+                delay = 2 ** attempt + random.uniform(0, 1)
+            else:
+                delay = 2 ** attempt
+            # 2s, 4s backoff — interruptible by private or shared stop
+            self._wait(delay)
         if self._stopping():
-            return DownloadResponse(ok=False, error="stopped")
-        return DownloadResponse(ok=False, error=last_error)
+            return DownloadResponse(
+                ok=False, error="stopped", error_kind="stopped")
+        return DownloadResponse(
+            ok=False, error=last_error, error_kind=last_kind)

@@ -34,42 +34,47 @@
 
 1. **Source** — `_get_source_runner().fetch_all()` 并行抓源 + 配置顺序合并。
 2. **Dedup / Skip** — `_dedup_items_by_url()`：有 URL 按清洗后 `url` 去重，source `priority` 最高者胜（同 priority 保留先出现）；无 URL 的 RSS inline 按 `(source_id, guid)` 去重。`_filter_existing_content_urls()`：PG 批量查询跳过已有正文的 URL / `(source_id, guid)`；无 PG 时一次探测失败整批跳过（不逐条重试）。
-3. **逐条提交** — 有 URL 的 `NewsItem` 提交 `DownloadRequest(kind="html", priority=PRIORITY_HIGH)` 到主链路 Downloader（`_get_main_downloader()`，`max_workers`）。无 URL 但有 inline content 的条目直接走解析完成后的 analyze/persist。
+3. **逐条提交** — 有 URL 的 `NewsItem` 提交 `DownloadRequest(kind="html", priority=PRIORITY_HIGH, type=<初始类型>)` 到主链路 Downloader（`_get_main_downloader()`，`max_workers`）；初始类型由共享 `HostChannelPolicy.is_browser_first(url)` 解析为显式 `"http"` 或 `"browser"`。无 URL 但有 inline content 的条目直接走解析完成后的 analyze/persist。
 4. **continuation（在完成下载的 worker 线程、锁外执行）**：
    - HTML 成功 → `Parser.parse(source_id, html, url)` 覆盖标题/摘要/作者/发布时间/分类/tags → `analyze=True` 时 `_analyze_items([item])` → **立即 `persist(item)`**（不等其他下载/图片）。
    - **落库校验（settled）**：`save_news_data` `processed>0` 或回读 `article_has_content(url)` 为真；否则 `failed`（`persist did not write content`，不算 settled）。
    - 成功 settle 后 POSTGRESQL 紧接 `_persist_distilled([item])` / `_persist_embeddings([item])`。
-   - HTML 失败：非 stop 记 `failed_tasks(content_fetch, error=真实错误)`；仍按现状持久化元数据空正文行（analyze=True 时只算 heat）。
-   - 解析返回 None：记 `failed_tasks(content_fetch, error="No content extracted")`（item 72 口径），仍持久化元数据空正文行。
-   - persist 抛异常：记录日志、状态 `failed`，不标成功。
-5. **pending / stop 协议** — 先持锁 `pending += 1` 再锁外 `submit`；submit 抛异常也走同一完成路径。检测到 `_stopping()` 时置 `cancelled=True`，停止提交剩余条目；迟到回调丢弃（不改 item、不 persist、不记失败、不 submit）；等待循环在 cancelled 后不再等待未完成文章。
-6. **返回统计** — `total`（去重/过滤后进入主链路的条数）、`hotlist`、`rss`、`persisted`（settled 通过数）、`failed`（HTML/解析/落库失败数，不含 stopped）。
+   - **HTTP→browser 升级**：初始 `type=="http"` 的请求遇到 `waf_challenge` 或解析空（`parse_empty`）时，按五步协议（cond 内标记 host/置 `type="browser"`/`state="wait"`/`pending += 1` → 释放锁 → submit → add_done_callback → 当前回调 finally `pending -= 1`）重新提交 browser；升级判定先于失败记录（不产生 pending 失败行/空正文 persist）。`waf_challenge` 调用 `mark_browser_first` 学习 host；`parse_empty` 只升级当前 URL 不学习；browser 初始路径不再升级；`browser_start_failed` 清除已学 host。
+   - 最终失败：记 `failed_tasks(content_fetch, error=真实错误, error_kind=...)`（`resp.error_kind or "unknown"` / `parse_empty` / `persist_failed`）；仍按现状持久化元数据空正文行（analyze=True 时只算 heat）。
+   - persist 抛异常（普通批次）记 `persist_failed`；重试批次保持任务 pending 不消耗重试次数。
+5. **pending / stop 协议** — 先持锁 `pending += 1` 再锁外 `submit`；submit 抛异常也走同一完成路径。检测到 `_stopping()` 时置 `cancelled=True`，停止提交剩余条目；迟到回调丢弃（不改 item、不 persist、不记失败、不 submit）；等待循环在 cancelled 后不再等待未完成文章。升级重提交在取消/停止时不再 submit、不污染 host 学习。
+6. **返回统计** — `total`（去重/过滤后进入主链路的条数）、`hotlist`、`rss`、`persisted`（settled 通过数）、`failed`（HTML/解析/落库失败数，不含 stopped）；结束后按 `error_kind` 打印一行失败分类计数。
 7. **CI `with_content=False`** — 不创建 Downloader / 线程 / 浏览器，不 import crawl4ai；SourceRunner 线程池调用内创建并 join；保留 `_analyze_items`（heat）与单次批 `persist` 行为，返回 `persisted=len(items), failed=0`。
 
-`Crawler.fetch(url, output_style, with_content=True)` 走同一 `_fetch_parse_item` + 主链路下载器（WAF 同样经 Downloader lane）；入口对 URL 调 `clean_url`；解析失败/下载失败抛异常；持久化 + PG 派生层顺序与现状一致。
+`Crawler.fetch(url, output_style, with_content=True)` 走 `_fetch_parse_item` 同步循环 + 主链路下载器：初始 type → 下载 → 解析/最小质量判据 → 必要时升级 browser 一次 → 仍失败抛普通异常（空 markdown 不再返回空正文 item）；`waf_challenge` 学习 host、`browser_start_failed` 清除学到的 host；入口对 URL 调 `clean_url`；持久化 + PG 派生层顺序与现状一致。
 
-`Crawler.enrich_content(*items)` 只做正文补齐（有 URL 且无 content 的条目走 Downloader HTML + Parser）；dict 入口在边界转 `NewsItem` 并写回 `title/content/author/published_at/summary/category/tags`；不 analyze、不 persist、不下载图片。
+`Crawler.enrich_content(*items)` 只做正文补齐（有 URL 且无 content 的条目走 Downloader HTML + Parser）；与主批次同一升级语义（`waf_challenge`/`parse_empty` 可升级一次 browser；取消/停止后不重提交、不学习 host）；dict 入口在边界转 `NewsItem` 并写回 `title/content/author/published_at/summary/category/tags`；不 analyze、不 persist、不下载图片。
 
 ## Downloader（`news/downloader.py`）
 
 唯一网络下载入口，HTML 与图片共用同一实现类，各自实例/池隔离：
 
-- **主链路 Downloader**（`_get_main_downloader`，`max_workers`，`kind="html"`，WAF 浏览器通道）。
-- **图片 pipeline Downloader**（`_get_image_downloader`，`image_max_workers`，`kind="image"`，只走 HTTP，waf_domains 为空）。
+- **主链路 Downloader**（`_get_main_downloader`，`max_workers`，`kind="html"`，共享 `HostChannelPolicy`）。
+- **图片 pipeline Downloader**（`_get_image_downloader`，`image_max_workers`，`kind="image"`，只走 HTTP，不参与路由/升级）。
 
 接口与结构：
 
-- `DownloadRequest(url, kind, referer="", priority=0)` / `DownloadResponse(ok, error, html, content, content_type)`；`priority` 数值越高越先（HTML `PRIORITY_HIGH`，图片 `PRIORITY_LOW`）。
+- `DownloadRequest(url, kind, referer="", priority=0, type="auto")` / `DownloadResponse(ok, error, html, content, content_type, error_kind="")`；`priority` 数值越高越先（HTML `PRIORITY_HIGH`，图片 `PRIORITY_LOW`）；`type` 取 `"auto" | "http" | "browser"`。
+- `HostChannelPolicy(seed_domains=_WAF_DOMAINS)`：静态种子 `{"xueqiu.com", "huxiu.com", "juejin.cn", "36kr.com"}`（去一个前导 `www.` 后精确匹配，不扩子域）+ 进程内粘性学习集合（无 TTL、不落库）；方法 `is_browser_first` / `mark_browser_first` / `clear_browser_first` / `lane_key`（锁保护，lane key 与学习键均为规范化 hostname）。daemon 创建并共享给每轮 Crawler 及长驻 Web/batch crawler；未注入时 Crawler 自建。
+- `Downloader.resolve_channel(url, kind="html", requested="auto") -> "browser" | "http"`：`kind != "html"` 永远 `"http"`；`requested` 显式值优先；`auto` 查 `HostChannelPolicy`；非法 `requested` 抛 `ValueError`。
 - `Downloader.submit(req) -> Future[DownloadResponse]` 不阻塞、无界优先级队列；worker 线程惰性创建（首次真正提交才建线程池/Session）。
-- **非法 URL**（非 http/https）：立即返回已完成失败 Future `"invalid url: <url>"`，不发请求；协议相对 `//` 补 `https:`。
-- **HTTP 通道**：`requests.Session` + `HTTPAdapter` 连接池 ≥ worker 数 + encoding hook；共 3 次尝试（2s/4s 退避，`_sleep_interruptible` 可被 stop 打断）；`stop_event` 置位时在途返回 `"stopped"`。
-- **WAF 浏览器通道**：`resolve_channel(url, kind="html") -> "waf_browser" | "http"` 是唯一路由 seam（`kind="image"` 永远 `"http"`；裸域名集合 `{"xueqiu.com", "huxiu.com", "juejin.cn", "36kr.com"}`，hostname 去 `www.` 匹配，可注入）。
-  - 每个 WAF 域名一条独立 **lane**：独立队列、专用 worker 线程、独立事件循环线程 + `AsyncWebCrawler`（`browser_type="undetected"` + `headless` + 反自动化 args）、独立最小间隔（`waf_request_interval` 秒 + 抖动）、独立重试（`max_retry` 次）、同域名并发 1，不同域名并行。
-  - lane 状态 `starting | ready | failed` + `start_error`：启动异常在 lane 线程内捕获并置 `failed`；随后任务立即返回 `"browser lane start failed: <err>"`（不干等 120s、不误报 `"stopped"`）；只有全局 stop 返回 `"stopped"`。
-  - 挑战检测 `_looks_like_waf_challenge`（前 5000 字符匹配 `_WAF_CHALLENGE_SIGNS`）；导航失败/超时或挑战 → 关闭旧浏览器（全新 profile）并重建再试（末次不回收）。阿里云 WAF 按浏览器会话(profile/cookie)拉黑。
+- **非法 URL**（非 http/https）：立即返回已完成失败 Future `"invalid url: <url>"`、`error_kind="invalid_url"`；协议相对 `//` 补 `https:`。stop 后立即返回 `"stopped"` / `error_kind="stopped"`。
+- **HTTP 通道**：`requests.Session` + `HTTPAdapter` 连接池 ≥ worker 数 + encoding hook；共 3 次尝试（2s/4s 退避，`_sleep_interruptible` 可被 stop 打断）；`stop_event` 置位时在途返回 `"stopped"`。异常按类型分类（`proxy_error`/`invalid_url`/`ssl_eof`/`ssl_error`/`timeout`/`connection_error`/`unknown`），状态码归类 `http_4xx`/`http_5xx`。
+  - **WAF 硬信号**：`kind=="html"` 时在 `raise_for_status` 前用 `looks_like_waf_response(status, headers, body)` 检查；2xx 挑战页或 WAF 状态 `{403, 412, 429, 503}` 配合强挑战/anti-bot cookie（`acw_sc__v2`/`__jsluid_s`/`__jsl_clearance`，`acw_tc` 不算）返回 `ok=False, error="WAF challenge detected", error_kind="waf_challenge"`，不进入原地重试（交由 Crawler 升级 browser）；普通 403/404/429 归 `http_4xx`/`http_5xx`。2xx 判据为强组合：挑战标记 + 极短可见文本（<200 字符）或标记位于 title/meta/script；普通长文出现“滑动验证”不判 WAF；`kind=="image"` 不做 WAF 检查。
+  - **SSL EOF 新连接重试**：`error_kind=="ssl_eof"` 时下一次尝试换用一次性新建 Session（保留 headers/hook/proxy 配置，用后关闭）并加 0–1s 抖动退避；证书类 `ssl_error` 不换 Session。
+  - **代理直连**：`crawler.proxy_bypass_hosts`（默认 `["csrc.gov.cn"]`，加载时规范化）命中 host 及其子域时使用 `requests.Session(trust_env=False)` 直连（同时忽略环境代理/`NO_PROXY`/`REQUESTS_CA_BUNDLE`/`CURL_CA_BUNDLE`/`.netrc`）；其余走普通 Session；`close()` 关闭两者。
+- **WAF 浏览器通道**：
+  - 每个规范化 host 一条独立 **lane**：独立队列、专用 worker 线程、独立事件循环线程 + `AsyncWebCrawler`（`browser_type="undetected"` + `headless` + 反自动化 args）、独立最小间隔（`waf_request_interval` 默认仍 3 秒 + 0–1s 抖动，本轮不调）、独立重试（`max_retry` 默认仍 3 次）、同域名并发 1，不同域名并行。
+  - lane 状态 `starting | ready | failed` + `start_error`：启动异常在 lane 线程内捕获并置 `failed`；随后任务立即返回 `"browser lane start failed: <err>"`、`error_kind="browser_start_failed"`（不干等 120s、不误报 `"stopped"`）；只有全局 stop 返回 `"stopped"`。
+  - 挑战检测统一走 `looks_like_waf_challenge`（严格判据）；挑战/空 html 返回 `error="WAF challenge detected"`、`error_kind="waf_challenge"`；`arun` 异常或 `result.success=False` 返回 `browser_error`。挑战或导航失败 → 关闭旧浏览器（全新 profile）并重建再试（末次不回收）。阿里云 WAF 按浏览器会话(profile/cookie)拉黑。
   - close 卡住超时 → `_force_stop_crawl4ai_driver` 兜底 `playwright.stop()`，防泄漏 `run-driver` node 进程。
   - 模块顶层不 import crawl4ai（仅 lane 首次使用时惰性 import）；`Crawler.__init__` 不创建 Downloader/线程/浏览器。
-- **生命周期**：`stop()` 终态（不 join、唤醒/回收队列任务，stop 后 submit 立即返回 `"stopped"`，不新建线程/浏览器）；`close()` 停止并等待 worker/lane，释放 Session；二者幂等、线程安全、不抛异常。
+- **生命周期**：`stop()` 终态（不 join、唤醒/回收队列任务，stop 后 submit 立即返回 `"stopped"`，不新建线程/浏览器）；`close()` 停止并等待 worker/lane，释放普通与直连 Session；二者幂等、线程安全、不抛异常。
 
 ## 图片更新 pipeline（lazy、独立、可关闭）
 
@@ -79,7 +84,7 @@
 2. 到期失败任务：`get_pending_failures(task_type="image_download", limit=retry_batch_size, backoff_base_minutes=retry_backoff_base_minutes)` → `jobs_by_url`；`list_failure_urls("image_download")` → 全部 pending/failed URL；`blocked_urls = 全部 URL − jobs_by_url.keys()`（**jobs 优先于 blocked**，未到期/永久失败跳过）。
 3. 扫描文章：`updated_at >= NOW() - failure_retention_days` 且 `content ILIKE '%http%' OR ... '%<img%' OR ... '%![%'` 宽预筛 + Python `_extract_image_urls` 精确提取远程图片 URL（本地路径跳过，非法占位符也提交并快速失败记录）。每个 URL 本轮唯一 canonical `target_dir`：到期任务用 context 的 `target_dir`（缺省今天 D），其余用 `news/{D}/images`。`article_urls` 指定时只扫描/处理指定文章（grab-one 立即调用）；`force=True` 跳过 blocked/pending 限制与 due 领取。
 4. **single-flight**：key = `(id(storage), target_dir, url)`；同一 URL 下载+保存只做一次，多篇引用共享结果。图片 Downloader 提交 `DownloadRequest(kind="image", referer=文章 URL, priority=PRIORITY_LOW)`。
-5. continuation：下载成功 → 按 Content-Type/文件名保存（`news/{D}/images/xxx`，`FileStorage.save` 重试 3 次，间隔 `2**attempt`）→ 得到 `saved_path`。失败每 key 一次：到期任务 `mark_failure_retried(task_id, error=真实错误)`；新 URL `record_failure("image_download", {url, target_dir, article_url})`。
+5. continuation：下载成功 → 按 Content-Type/文件名保存（`news/{D}/images/xxx`，`FileStorage.save` 重试 3 次，间隔 `2**attempt`）→ 得到 `saved_path`。失败每 key 一次：到期任务 `mark_failure_retried(task_id, error=真实错误, error_kind=...)`；新 URL `record_failure("image_download", {url, target_dir, article_url, error, error_kind})`；下载失败透传 `resp.error_kind or "unknown"`，保存失败 `image_save_failed`。
 6. 批次末按文章汇总 `mapping {old_url: saved_path}`（成功 URL 按长度降序避免前缀误替换）调用 `PostgreSQL.apply_image_updates(article_id, mapping, storage)`（单事务 `SELECT ... FOR UPDATE`；单趟锚定路径 `images/` / `news/YYYY-MM-DD/images/`；legacy 裸路径按候选日期 + `FileStorage.exists` 归一，找不到保留不更新 `updated_at`；同事务刷新 `news_distilled.content_hash`）。到期任务引用文章用一次批量 `find_articles_by_image_urls(urls)` 取。
 7. 到期任务成功 URL 在对应文章 apply 成功后才 `mark_failure_completed`；apply 失败保持 pending 下轮重扫；新 URL 成功不写任务。
 8. **stop 语义**：批次被 stop 中断时**完全不 apply**（不写 DB、不标 completed/retried、不记新失败）；到期任务保持 pending，新 URL 下次扫描再处理；已保存文件下次可覆盖（幂等）。
@@ -87,13 +92,13 @@
 
 ## 失败重试系统
 
-`failed_tasks` 表记录失败的 `content_fetch` / `image_download` / `distill` 任务（`max_retry`、`retry_times`、context 含 `error`）。指数退避：`get_pending_failures()` 只取距 `last_retry`（新任务取 `created_at`）已过 `retry_backoff_base_minutes * 2^retry_times` 分钟的任务；每轮先 `cleanup_expired_failures(failure_retention_days)` 清理过期任务。
+`failed_tasks` 表记录失败的 `content_fetch` / `image_download` / `distill` 任务（`max_retry`、`retry_times`，context 含 `error` 与稳定 `error_kind`）。`error_kind` 取值：`waf_challenge`、`ssl_eof`、`ssl_error`、`proxy_error`、`timeout`、`connection_error`、`http_4xx`、`http_5xx`、`parse_empty`、`browser_error`、`browser_start_failed`、`persist_failed`、`image_save_failed`、`invalid_url`、`backfill_missing`、`stopped`、`unknown`。指数退避：`get_pending_failures()` 只取距 `last_retry`（新任务取 `created_at`）已过 `retry_backoff_base_minutes * 2^retry_times` 分钟的任务；每轮先 `cleanup_expired_failures(failure_retention_days)` 清理过期任务。统计只覆盖 `content_fetch`/`image_download` 任务行，不记录 RSS/NewsNow 源接口失败，不新增表；`python -m cli fetch-stats [--days N] [--task-type ...]` 只读聚合 source/host/error_kind 的未解决/已完成计数与占比（天数 clamp 到 `[1, failure_retention_days]`，旧记录缺 `error_kind` 记 `legacy`）。
 
 - **content_fetch 重试契约**（`retry_failed_tasks`，批次 `analyze=False`）：
-  - `_retry_content_fetch_failures()` 收集到期 pending 任务为 `(NewsItem, task_id)`（URL 先 `clean_url`；已有正文直接 `mark_failure_completed` 跳过）；`_backfill_missing_content_failures()` 对无正文且无 pending/failed 记录的近期文章先 `record_failure("content_fetch", context, max_retry)` 建 pending 再返回候选；两者合并进同一主内容批次。
-  - 逐条结算：`settled`（persist 成功且校验通过）→ `mark_failure_completed`；`failed(error)` → `mark_failure_retried(task_id, error=真实错误)`（不再调用 `record_failure` 吞 pending 行；`persist did not write content` 同样走 retried）；`stopped` 或 persist 抛异常 → 保持 pending 不标 completed/retried。
-  - `mark_failure_retried` SQL 将 `error` 写入 `context`（`context = COALESCE(context,'{}'::jsonb) || jsonb_build_object('error', %s)`，参数绑定 `(error, task_id)`）。
-  - 批量上限 `retry_batch_size`（默认 200），新任务优先；单条异常只跳过不炸整轮。
+  - `_retry_content_fetch_failures()` 收集到期 pending 任务为 `(NewsItem, task_id)`（URL 先 `clean_url`；已有正文直接 `mark_failure_completed` 跳过）；`_backfill_missing_content_failures()` 对无正文且无 pending/failed 记录的近期文章先 `record_failure("content_fetch", context, max_retry)` 建 pending（context `error_kind="backfill_missing"`）再返回候选；两者合并进同一主内容批次，与主批次同一 HTTP→browser 升级协议。
+  - 逐条结算：`settled`（persist 成功且校验通过）→ `mark_failure_completed`；`failed(error)` → `mark_failure_retried(task_id, error=真实错误, error_kind=...)`（不再调用 `record_failure` 吞 pending 行；`persist did not write content` 同样走 retried，`error_kind="persist_failed"`）；`stopped` 或 persist 抛异常 → 保持 pending 不标 completed/retried。
+  - `mark_failure_retried(task_id, error="", error_kind="")` SQL 将 `error` 合并进 `context`；`error_kind` 非空时追加 `|| jsonb_build_object('error_kind', %s)`（参数绑定 `(error, error_kind, task_id)`），为空时只更新 error、不覆盖已有 kind。
+  - 批量上限 `retry_batch_size`（默认 200），新任务优先；单条异常只跳过不炸整轮；批次结束打印失败分类计数。
 - **image_download 重试**归属 `Crawler.update_images()`（见上）。
 - **distill 重试/backfill** 保留在 `retry_failed_tasks()` 末尾（`backend=agent` 回滚态由爬取周期驱动）；批量提炼由 `DistillBatchJob` 驱动。
 
@@ -107,7 +112,7 @@
 - 延迟资源 `_get_pg_db()` / `_get_sqlite_db()` / `_get_analyzer()` / `_get_embedding_client()` double-check 加锁（`get_pg_db` 构造失败不缓存坏对象）；`_get_main_downloader()` / `_get_image_downloader()` 在 `_stop_lock` 下惰性创建，stop 后拒绝新建。
 - Downloader 池为 Crawler 级共享；一次 `fetch_all`/`enrich_content`/`fetch`/`update_images` 调用的批次状态只在调用内存在，不挂在 Crawler 全局。
 - `stop()` 停止并丢弃 main/image Downloader、sqlite、embedding client、analyzer worker（不碰注入的共享 `pg_db`）；`close()` 等待 Downloader worker 结束并关闭自身资源。
-- Daemon `Crawl` / `Sync` / `ImageUpdate` 每轮新建 `Crawler` 并在 `finally` 调 `stop()`；`ImageUpdate` 仅在 `crawler.download_images` 为真时注册（间隔 `image_update_circle`）。
+- Daemon `Crawl` / `Sync` / `ImageUpdate` 每轮新建 `Crawler` 并在 `finally` 调 `stop()`；`ImageUpdate` 仅在 `crawler.download_images` 为真时注册（间隔 `image_update_circle`）。Daemon 持有共享 `HostChannelPolicy` 传给每轮 Crawler 及长驻 Web/batch crawler，学习结果跨周期生效。
 
 ### 相关配置（`config.yaml` → `crawler`）
 
@@ -120,7 +125,8 @@
 | `image_max_workers` | 16 | 图片更新 pipeline HTTP worker 数（<1 钳 1） |
 | `download_images` | true | 图片更新 pipeline 开关 |
 | `image_update_circle` | 60 | ImageUpdate job 调度间隔（分钟） |
-| `waf_request_interval` | 3 | WAF 浏览器 lane 请求最小间隔（秒，+1s 抖动） |
+| `waf_request_interval` | 3 | WAF 浏览器 lane 请求最小间隔（秒，+1s 抖动；本轮不调整） |
+| `proxy_bypass_hosts` | `["csrc.gov.cn"]` | HTTP 直连主机（含子域，规范化小写/去 www）；命中使用 `trust_env=False` Session，忽略环境代理/NO_PROXY/证书 env/.netrc |
 | `retry_backoff_base_minutes` | 60 | 失败重试指数退避基数（分钟，每次翻倍） |
 | `retry_batch_size` | 200 | 每轮每类型重试上限 |
 | `failure_retention_days` | 7 | failed_tasks 过期清理 + 图片扫描窗口天数 |
