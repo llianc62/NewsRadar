@@ -74,3 +74,24 @@ class TestParseEdgeCases:
         parser = HtmlParser()
         result = parser.parse("")
         assert result is None
+
+
+class TestToMarkdownDropsScript:
+    """markdownify must drop <script>/<style> content, not leak it as text."""
+
+    def test_script_and_style_content_not_leaked(self):
+        html = (
+            '<div><script>var bj_config = {x: 1};</script>'
+            '<style>.a{color:red;}</style>'
+            '<p>正文内容</p></div>'
+        )
+        markdown = HtmlParser()._to_markdown(html)
+        assert "正文内容" in markdown
+        assert "bj_config" not in markdown
+        assert "color:red" not in markdown
+
+    def test_escaped_script_literal_stays_in_text(self):
+        # HTML 转义的 <script> 是正文文本，不是 script 节点，必须保留
+        html = "<p>示例：&lt;script&gt;alert(1)&lt;/script&gt; 是这样写的。</p>"
+        markdown = HtmlParser()._to_markdown(html)
+        assert "<script>alert(1)</script>" in markdown

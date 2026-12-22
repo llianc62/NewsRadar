@@ -397,7 +397,6 @@ class HtmlParser:
         return markdownify(
             html,
             heading_style="ATX",
-            strip=["script", "style"],
             escape_asterisks=False,
             escape_underscores=False,
         )
