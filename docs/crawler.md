@@ -11,7 +11,7 @@
 | `fetch(url, output_style, with_content=True)` | 单 URL：下载 → 解析 → analyze → 立即落库（入口 `clean_url`；失败抛异常） |
 | `fetch_all(output_style, with_content=False)` | 并行抓源 → 合并去重/跳过已有正文 → 主链路（有正文时逐篇即时落库）；返回 `total/hotlist/rss/persisted/failed` |
 | `enrich_content(*items)` | 只补正文（`NewsItem` 或 dict 入口，dict 解析后写回字段）；不 analyze、不 persist、不下载图片 |
-| `update_images(article_urls=None, force=False, image_storage=None)` | 独立 lazy 图片更新 pipeline；返回 `scanned/downloaded/failed/applied` |
+| `update_images(article_urls=None, force=False, image_storage=None)` | 独立 lazy 图片更新 pipeline（S3 对账 + 消费 `image_origins` 待下载队列）；返回 `scanned/downloaded/failed/applied` |
 | `sync_from_cloud()` | 从 S3 下载 SQLite → `enrich_content`（仅正文）→ UPSERT PG |
 | `retry_failed_tasks()` | content_fetch 重试/backfill（主链路批次，`analyze=False`）+ distill 重试/backfill |
 | `stop()` / `close()` | 终态释放；幂等、线程安全、不抛异常；stop 后不新建 Downloader / 线程 / 浏览器 |
@@ -79,17 +79,27 @@
 
 ## 图片更新 pipeline（lazy、独立、可关闭）
 
+图片管线基于 `image_origins` 映射表（`original_url_hash → storage_key`，详见 [storage.md](storage.md)）；**图片下载链路不改写 `news_articles.content` / `updated_at` / `news_distilled.content_hash`**，正文始终保留远程图片 URL，详情页渲染时再查表替换为本地 `/media/...`。
+
+- **候选登记**：正文写入 PostgreSQL 时（`save_news_data` 每页同一事务、`update_article_content`、`update_article_full`）用共享 `news/image_urls.py` 提取远程图片 URL，幂等 `INSERT INTO image_origins ... ON CONFLICT DO NOTHING`（`storage_key = NULL` 待下载；`referer` 为首次登记文章 URL）。登记与那一页正文 INSERT 同事务提交；登记异常包装为 `ImageOriginRegistrationError` 重抛（不被 `psycopg2.Error` 的 100→10→1 降级吞掉，该页正文一并回滚）。只有本次实际写入正文的行登记（hotlist 旧正文空回填 / RSS 旧正文空回填 / manual 覆盖；RSS 旧正文非空不登记；`skip_existing` 不登记）。
+- **首次种子**：`python -m cli backfill-image-origins --days 7` 把近 7 天有正文文章的远程图片 URL 幂等登记进队列（不挂每轮 job）。
+
 `Crawler.update_images(article_urls=None, force=False, image_storage=None)`（daemon `ImageUpdate` job 每 `crawler.image_update_circle` 分钟调用，独立新建 Crawler + `finally stop()`）：
 
-1. `crawler.download_images=false` 或已 stop：**立即返回零计数**（无 DB 扫描/请求/失败记录），正文保留远程图片 URL。
-2. 到期失败任务：`get_pending_failures(task_type="image_download", limit=retry_batch_size, backoff_base_minutes=retry_backoff_base_minutes)` → `jobs_by_url`；`list_failure_urls("image_download")` → 全部 pending/failed URL；`blocked_urls = 全部 URL − jobs_by_url.keys()`（**jobs 优先于 blocked**，未到期/永久失败跳过）。
-3. 扫描文章：`updated_at >= NOW() - failure_retention_days` 且 `content ILIKE '%http%' OR ... '%<img%' OR ... '%![%'` 宽预筛 + Python `_extract_image_urls` 精确提取远程图片 URL（先剥离 fenced code block；HTML `<img src>` 过 `is_valid_media_url`；`_is_candidate_image_url` 拒绝占位符/根相对/本地前缀，非法 URL 不入队、不记 `invalid_url` 失败）。到期 `image_download` 任务若 URL 非法，认领时直接 `mark_failure_completed` 收敛。每个 URL 本轮唯一 canonical `target_dir`：到期任务用 context 的 `target_dir`（缺省今天 D），其余用 `news/{D}/images`。`article_urls` 指定时只扫描/处理指定文章（grab-one 立即调用）；`force=True` 跳过 blocked/pending 限制与 due 领取。
-4. **single-flight**：key = `(id(storage), target_dir, url)`；同一 URL 下载+保存只做一次，多篇引用共享结果。图片 Downloader 提交 `DownloadRequest(kind="image", referer=文章 URL, priority=PRIORITY_LOW)`。
-5. continuation：下载成功 → 按 Content-Type/文件名保存（`news/{D}/images/xxx`，`FileStorage.save` 重试 3 次，间隔 `2**attempt`）→ 得到 `saved_path`。失败每 key 一次：到期任务 `mark_failure_retried(task_id, error=真实错误, error_kind=...)`；新 URL `record_failure("image_download", {url, target_dir, article_url, error, error_kind})`；下载失败透传 `resp.error_kind or "unknown"`，保存失败 `image_save_failed`。
-6. 批次末按文章汇总 `mapping {old_url: saved_path}`（成功 URL 按长度降序避免前缀误替换）调用 `PostgreSQL.apply_image_updates(article_id, mapping, storage)`（单事务 `SELECT ... FOR UPDATE`；单趟锚定路径 `images/` / `news/YYYY-MM-DD/images/`；legacy 裸路径按候选日期 + `FileStorage.exists` 归一，找不到保留不更新 `updated_at`；同事务刷新 `news_distilled.content_hash`）。到期任务引用文章用一次批量 `find_articles_by_image_urls(urls)` 取。
-7. 到期任务成功 URL 在对应文章 apply 成功后才 `mark_failure_completed`；apply 失败保持 pending 下轮重扫；新 URL 成功不写任务。
-8. **stop 语义**：批次被 stop 中断时**完全不 apply**（不写 DB、不标 completed/retried、不记新失败）；到期任务保持 pending，新 URL 下次扫描再处理；已保存文件下次可覆盖（幂等）。
-9. web `_resolve_image_paths(content, updated_at)` 单趟锚定：`news/YYYY-MM-DD/images/...` → `/media/news/...`；legacy 裸 `images/...` → `/media/news/{updated_at 日期}/images/...`；远程 URL / `//` / `/media/...` 不动，幂等。
+1. `crawler.download_images=false` 或已 stop：**立即返回零计数**（无 DB 查询/请求/失败记录）。
+2. 完整周期轮次（`article_urls is None`）先做 S3 对账 `_reconcile_image_origins(pg, storage)`：`S3Storage.list_all_keys("news/")` 全量分页列举（失败返回 `None`）；`storage` 无 `list_all_keys`（如 `LocalStorage`）或 LIST 返回 `None` → 记日志跳过、**不清任何 `storage_key`**；否则取含 `/images/` 的 key 集合，对比 `list_mapped_image_origins()`，仅对缺失行 `clear_missing_image_origins(missing)`（`storage_key=NULL, updated_at=NOW()`），健康行不写库。完整轮次忽略 `force=True`（记 warning，不解除 blocked、不重下已映射行）。
+3. 完整周期候选：
+   - `get_pending_failures(task_type="image_download", limit=retry_batch_size, backoff_base_minutes=retry_backoff_base_minutes)` 取到期任务；`list_failure_contexts("image_download")` 取全部 pending/failed 行；两边 `context.url` 先 `normalize_image_url`（历史未归一化 URL 与归一后的队列行比对）。
+   - 非法 URL 的到期任务逐条 `mark_failure_completed`；`get_pending_image_origins()` 取 `storage_key IS NULL` 行，过滤非法 URL 后按 `original_url` 建索引；对全部到期合法 norm 的 hash 去重后调一次 `get_image_origins_by_hashes`。
+   - 到期 norm：对应队列行为 pending → 候选；队列行已有 `storage_key` → 这些到期任务逐个 `mark_failure_completed`、不下载；无对应 `image_origins` 行 → 忽略（等 7 天清理）。`blocked = failure 合法 norm − 到期 norm`；pending 行不在 blocked 且未作为到期候选 → 候选。
+   - 每个候选携带 `hash`、`original_url`、`referer`（只取行里的 `referer`，空则不发 Referer 头）、`due_ids`、`failure_ids`。
+4. 限定轮次（`article_urls` 非 None，grab-one `--images`）：跳过对账；`get_article_contents_by_urls([clean_url(u)...])` → 从已落库 `content` 提取远程 URL → `record_image_urls` 幂等登记 → `get_image_origins_by_hashes` 取候选（`force=False` 丢弃已有 `storage_key` 行；`force=True` 全部保留并重下更新）；不 claim failed_tasks、不算 blocked。
+5. **single-flight**：key = `(id(storage), target_dir, canonical_url)`（`target_dir = news/{今天}/images`）；图片 Downloader 提交 `DownloadRequest(kind="image", referer=行 referer, priority=PRIORITY_LOW)`。
+6. 成功 → 按 Content-Type/文件名保存（`news/{D}/images/xxx`，`FileStorage.save` 重试 3 次，间隔 `2**attempt`）→ `set_image_origin_storage_key(hash, saved_path)`（写前同事务检查 `storage_key` 撞键并 warning）成功才计 `applied`；随后 `mark_failures_completed(due_ids | failure_ids)`。写映射失败/异常不标 completed、不计 applied。失败 → 到期任务逐个 `mark_failure_retried(task_id, error=真实错误, error_kind=...)`；`due_ids` 与 `failure_ids` 均为空时 `record_failure("image_download", {url: 归一化 URL, article_url: referer, target_dir, error, error_kind}, max_retry)`，`storage_key` 保持 NULL；下载失败透传 `resp.error_kind or "unknown"`，保存失败 `image_save_failed`。
+7. **stop 语义**：批次被 stop 中断时不更新映射、不标 completed/retried、不记新失败；已保存文件下次可覆盖（幂等）。
+8. 返回四键：`scanned` = 本轮选中候选行数，`downloaded` = 下载保存成功数，`failed` = 下载/保存失败数，`applied` = 成功写入 `storage_key` 行数（≤ downloaded）；对账数量只记日志。
+9. 旧函数 `apply_image_updates` / `rewrite_article_image_content` / `_scan_image_articles` / `find_articles_by_image_urls` 保留不删，但不在 `update_images` 调用链上。
+10. web `_resolve_image_paths(content, updated_at)` 单趟锚定：`news/YYYY-MM-DD/images/...` → `/media/news/...`；legacy 裸 `images/...` → `/media/news/{updated_at 日期}/images/...`；远程 URL / `//` / `/media/...` 不动，幂等（详情页渲染前还会按 `image_origins` 把已映射远程图替换为 `/media/{storage_key}`，见 [web.md](web.md)）。
 
 ## 失败重试系统
 
@@ -130,7 +140,7 @@
 | `proxy_bypass_hosts` | `["csrc.gov.cn"]` | HTTP 直连主机（含子域，规范化小写/去 www）；命中使用 `trust_env=False` Session，忽略环境代理/NO_PROXY/证书 env/.netrc |
 | `retry_backoff_base_minutes` | 60 | 失败重试指数退避基数（分钟，每次翻倍） |
 | `retry_batch_size` | 200 | 每轮每类型重试上限 |
-| `failure_retention_days` | 7 | failed_tasks 过期清理 + 图片扫描窗口天数 |
+| `failure_retention_days` | 7 | failed_tasks 过期清理窗口天数（种子 CLI 默认 `--days 7`） |
 
 `postgresql.max_connections` 默认 48（主链路 20 + 图片 16 + 余量 12）。
 

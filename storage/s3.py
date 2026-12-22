@@ -197,6 +197,25 @@ class S3Client:
             logger.error("list_objects failed (prefix=%r): %s", prefix, e)
             return []
 
+    def list_all_objects(self, prefix: str = "") -> Optional[List[str]]:
+        """List every object key under *prefix* (untruncated pagination).
+
+        Returns ``None`` on failure so callers can distinguish a failed
+        listing from an empty bucket.
+        """
+        try:
+            keys: List[str] = []
+            paginator = self._client.get_paginator("list_objects_v2")
+            for page in paginator.paginate(
+                Bucket=self.bucket_name, Prefix=prefix,
+            ):
+                for obj in page.get("Contents", []) or []:
+                    keys.append(obj["Key"])
+            return keys
+        except Exception as e:
+            logger.error("list_all_objects failed (prefix=%r): %s", prefix, e)
+            return None
+
     # ── Download ────────────────────────────────────────────────────
 
     def download_file(self, key: str, local_path: Path) -> bool:

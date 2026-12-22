@@ -182,3 +182,58 @@ class TestExecuteBatchRetry:
             )
             assert processed + skipped == 25
             assert mock_exec.call_count == 4  # 1 fail + 3 retries
+
+
+class TestExecuteBatchOnPageSuccess:
+    @pytest.fixture
+    def pg(self):
+        pg = PostgreSQL({
+            "host": "localhost", "port": 5432, "database": "test",
+            "user": "test", "password": "test",
+        })
+        pg._pool = MagicMock()
+        return pg
+
+    def test_callback_receives_returning_rows_in_same_page(self, pg):
+        mock_cur = MagicMock()
+        seen = []
+        with patch("psycopg2.extras.execute_values",
+                   return_value=[("u1", "c1"), ("u2", "c2")]) as mock_exec:
+            processed, skipped = pg._execute_batch(
+                mock_cur, "INSERT ... RETURNING url, content", [("r1",), ("r2",)],
+                page_size=100,
+                on_page_success=lambda cur, rows: seen.extend(rows),
+            )
+        assert (processed, skipped) == (2, 0)
+        assert seen == [("u1", "c1"), ("u2", "c2")]
+        assert mock_exec.call_args[1]["fetch"] is True
+        assert mock_exec.call_args[1]["page_size"] == 100
+
+    def test_callback_error_aborts_page_without_smaller_retry(self, pg):
+        from storage.postgres import ImageOriginRegistrationError
+
+        class RecordingConn:
+            def __init__(self):
+                self.exited = []
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, et, ev, tb):
+                self.exited.append(et)
+                return False
+
+        mock_cur = MagicMock()
+        conn = RecordingConn()
+        calls = []
+        with patch("psycopg2.extras.execute_values",
+                   side_effect=lambda *a, **k: calls.append(k) or [("u", "c")]):
+            with pytest.raises(ImageOriginRegistrationError):
+                pg._execute_batch_retry(
+                    mock_cur, conn, "INSERT ... RETURNING", [("r1",), ("r2",)],
+                    100,
+                    on_page_success=lambda cur, rows: (_ for _ in ()).throw(
+                        RuntimeError("register failed")),
+                )
+        assert len(calls) == 1
+        assert conn.exited == [ImageOriginRegistrationError]
