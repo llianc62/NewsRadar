@@ -26,6 +26,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from concurrent.futures import Future
 
 from news.parser import registry as parser
+from news.parser.quality import is_valid_media_url, strip_fenced_blocks
 from news.models import NewsData, NewsItem
 from news.downloader import (
     DownloadRequest, DownloadResponse, Downloader,
@@ -43,6 +44,17 @@ def _item_get(item: Any, key: str, default: Any = None) -> Any:
     if isinstance(item, dict):
         return item.get(key, default)
     return getattr(item, key, default)
+
+
+_QUALITY_FLAGS_RE = re.compile(r"^Low quality content \(flags:\s*(.*)\)$")
+
+
+def _quality_flags_from_error(error: str) -> List[str]:
+    """从 "Low quality content (flags: a, b)" 提取 flags；其余返回 []。"""
+    m = _QUALITY_FLAGS_RE.match((error or "").strip())
+    if not m:
+        return []
+    return [f.strip() for f in m.group(1).split(",") if f.strip()]
 
 
 class OutputStyle(Enum):
@@ -368,16 +380,26 @@ class Crawler:
 
     def _parse_with_quality(
         self, source_id: str, html: str, url: str,
-    ) -> Tuple[Optional[dict], str]:
+    ) -> Tuple[Optional[dict], str, str]:
+        """Parse with quality gate. Returns ``(result, error_kind, error)``.
+
+        Judgment order is fixed: hard_fail first (parse_low_quality), then
+        None / empty markdown (parse_empty). Missing ``quality`` key passes.
+        """
         result = self.parser.parse(source_id, html, url)
+        quality = (result.get("quality") or {}) if isinstance(result, dict) else {}
+        if quality.get("hard_fail"):
+            flags = quality.get("flags") or []
+            error = f"Low quality content (flags: {', '.join(flags)})"
+            return None, "parse_low_quality", error
         if result is None or not ((result.get("markdown") or "").strip()):
-            return None, "parse_empty"
-        return result, ""
+            return None, "parse_empty", "No content extracted"
+        return result, "", ""
 
     def _should_escalate(self, current_type: str, error_kind: str) -> bool:
         return (
             current_type == "http"
-            and error_kind in ("waf_challenge", "parse_empty")
+            and error_kind in ("waf_challenge", "parse_empty", "parse_low_quality")
         )
 
     def _note_type_failure(
@@ -419,13 +441,13 @@ class Crawler:
                     continue
                 raise RuntimeError(
                     f"页面下载失败: {resp.error or 'unknown error'}")
-            result, _ = self._parse_with_quality(
+            result, kind, error = self._parse_with_quality(
                 item.source_id, resp.html, url)
             if result is None:
-                if self._should_escalate(current_type, "parse_empty"):
+                if self._should_escalate(current_type, kind):
                     current_type = "browser"
                     continue
-                raise Exception(f"无法提取页面正文内容: {url}")
+                raise Exception(f"无法提取页面正文内容: {error}")
             self._apply_parse_result(item, result)
             return item
 
@@ -793,17 +815,21 @@ class Crawler:
                     batch, art, resp.error or "HTML download failed",
                     kind, is_retry)
                 return
-            result, _ = self._parse_with_quality(
+            result, kind, error = self._parse_with_quality(
                 _item_get(item, "source_id", "") or "", resp.html, url)
             if result is None:
-                if self._should_escalate(art.type, "parse_empty"):
+                if self._should_escalate(art.type, kind):
                     self._resubmit_main_browser(
-                        batch, art, is_retry, "parse_empty")
+                        batch, art, is_retry, kind)
                     return
-                print(f"[Crawler] No content extracted: {url}")
-                self._note_type_failure(url, art.type, "parse_empty")
+                if kind == "parse_empty":
+                    print(f"[Crawler] No content extracted: {url}")
+                else:
+                    print(f"[Crawler] {error}: {url}")
+                self._note_type_failure(url, art.type, kind)
                 self._handle_main_failure(
-                    batch, art, "No content extracted", "parse_empty", is_retry)
+                    batch, art, error, kind, is_retry,
+                    quality_flags=_quality_flags_from_error(error) or None)
                 return
             self._apply_parse_result(item, result)
             self._finish_parsed_article(batch, art, is_retry)
@@ -849,6 +875,7 @@ class Crawler:
 
     def _handle_main_failure(
         self, batch, art, error: str, error_kind: str, is_retry: bool,
+        quality_flags: Optional[List[str]] = None,
     ) -> None:
         art.error = error
         art.error_kind = error_kind
@@ -868,7 +895,8 @@ class Crawler:
                 if art.state != "persisted":
                     art.state = "failed"
             return
-        self._record_content_fetch_failure(art.item, error, error_kind)
+        self._record_content_fetch_failure(
+            art.item, error, error_kind, quality_flags=quality_flags)
         if batch.analyze:
             try:
                 self._analyze_items([art.item])
@@ -1009,7 +1037,8 @@ class Crawler:
         cond = threading.Condition()
         state = {"pending": 0, "cancelled": False}
 
-        def _deliver_failure(item, raw, error, kind, current_type):
+        def _deliver_failure(item, raw, error, kind, current_type,
+                             quality_flags=None):
             with cond:
                 if state["cancelled"] or self._stopping():
                     return
@@ -1020,7 +1049,8 @@ class Crawler:
             if can_escalate:
                 _submit(item, raw, "browser")
                 return
-            self._record_content_fetch_failure(item, error, kind)
+            self._record_content_fetch_failure(
+                item, error, kind, quality_flags=quality_flags)
 
         def _submit(item, raw, req_type):
             with cond:
@@ -1058,15 +1088,15 @@ class Crawler:
                         item, raw, resp.error or "HTML download failed",
                         resp.error_kind or "unknown", current_type)
                     return
-                result, _ = self._parse_with_quality(
+                result, kind, error = self._parse_with_quality(
                     _item_get(item, "source_id", "") or "", resp.html,
                     _item_get(item, "url", "") or "",
                 )
                 if result is None:
                     print(f"[Crawler] No content extracted: {_item_get(item, 'url', '')}")
                     _deliver_failure(
-                        item, raw, "No content extracted", "parse_empty",
-                        current_type)
+                        item, raw, error, kind, current_type,
+                        quality_flags=_quality_flags_from_error(error) or None)
                     return
                 self._apply_parse_result(item, result)
                 if isinstance(raw, dict):
@@ -1277,19 +1307,26 @@ class Crawler:
             )
         return filtered
 
-    def _extract_image_urls(self, markdown: str) -> List[str]:
-        """Extract image URLs from Markdown text.
+    @staticmethod
+    def _extract_image_urls(markdown: str) -> List[str]:
+        """Extract image URLs from Markdown text (fenced code blocks skipped).
 
         Matches both Markdown image syntax (``![alt](url)``) and inline
-        HTML ``<img src="url">`` tags.
+        HTML ``<img src="url">`` tags; invalid URLs are filtered out.
         """
+        markdown = strip_fenced_blocks(markdown or "")
         urls: List[str] = []
         # Markdown image: ![alt](url) or ![alt](url "title").
         # Also matches protocol-relative URLs (//i2.chinanews.com.cn/…)
         # which chinanews/huanqiu use for content images.
         urls.extend(re.findall(r'!\[.*?\]\(((?:https?:)?//[^\s)]+)(?:\s+"[^"]*")?\)', markdown))
-        # HTML img: <img src="url">
-        urls.extend(re.findall(r'<img[^>]+src=["\']([^"\']+)["\']', markdown, re.IGNORECASE))
+        # HTML img: <img src="url">（跳过 data-src 等；仅保留合法媒体 URL）
+        for src in re.findall(
+            r'<img[^>]+(?<![-\w])src=["\']([^"\']+)["\']',
+            markdown, re.IGNORECASE,
+        ):
+            if is_valid_media_url(src):
+                urls.append(src)
         return urls
 
     # ═══════════════════════════════════════════════════════════════════
@@ -1297,6 +1334,7 @@ class Crawler:
     # ═══════════════════════════════════════════════════════════════════
     def _record_content_fetch_failure(
         self, item: Any, error: str, error_kind: str = "unknown",
+        quality_flags: Optional[List[str]] = None,
     ) -> None:
         """Record a failed content fetch to the ``failed_tasks`` table."""
         url = _item_get(item, "url", "") or ""
@@ -1313,6 +1351,8 @@ class Crawler:
             "error": error,
             "error_kind": error_kind,
         }
+        if quality_flags is not None:
+            context["quality_flags"] = quality_flags
         try:
             pg = self._get_pg_db()
             task_id = pg.record_failure("content_fetch", context, self.max_retry)
@@ -1376,16 +1416,14 @@ class Crawler:
 
     @staticmethod
     def _is_candidate_image_url(url: str) -> bool:
-        """Remote/protocol-relative URLs or invalid placeholders (not local)."""
+        """Only valid remote/protocol-relative URLs are downloadable."""
         url = (url or "").strip()
         if not url:
             return False
         low = url.lower()
-        if low.startswith(("http://", "https://", "//")):
-            return True
         if low.startswith(("images/", "/media/", "news/", "data:", "mailto:")):
             return False
-        return True  # placeholder/relative → submitted → invalid url failure
+        return is_valid_media_url(url)
 
     def _scan_image_articles(
         self, pg: Any, article_urls: Optional[List[str]] = None,
@@ -1524,7 +1562,7 @@ class Crawler:
             for task in due_tasks:
                 ctx = task.get("context") or {}
                 url = ctx.get("url", "") or ""
-                if not url:
+                if not url or not self._is_candidate_image_url(url):
                     try:
                         pg.mark_failure_completed(task["id"])
                     except Exception:

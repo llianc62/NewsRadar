@@ -9,11 +9,42 @@ from __future__ import annotations
 import re
 import html as _html
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import trafilatura
 from readability import Document
 from markdownify import markdownify
+
+from news.parser.quality import (
+    assess_parse_quality,
+    count_valid_media,
+    fragment_has_valid_media,
+    is_valid_media_url,
+    is_video_embed_url,
+    visible_text_len,
+)
+
+_LAZY_IMG_ATTRS = (
+    "data-src", "data-original", "data-srcset", "data-lazy-src", "data-url",
+)
+_IMG_TAG_RE = re.compile(r"<img\b[^>]*>", re.IGNORECASE)
+_TAG_SRC_ATTR_RE = re.compile(
+    r"""(?<![-\w])src\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""",
+    re.IGNORECASE,
+)
+_VIDEO_BLOCK_RE = re.compile(
+    r"<video\b([^>]*)>(.*?)</video>", re.IGNORECASE | re.DOTALL,
+)
+_VIDEO_SELF_CLOSE_RE = re.compile(r"<video\b([^>]*?)/>", re.IGNORECASE)
+_IFRAME_BLOCK_RE = re.compile(
+    r"<iframe\b([^>]*)>(.*?)</iframe>", re.IGNORECASE | re.DOTALL,
+)
+_IFRAME_SELF_CLOSE_RE = re.compile(r"<iframe\b([^>]*?)/>", re.IGNORECASE)
+_IFRAME_OPEN_RE = re.compile(r"<iframe\b[^>]*>", re.IGNORECASE)
+_IFRAME_CLOSE_RE = re.compile(r"</iframe>", re.IGNORECASE)
+_SOURCE_TAG_RE = re.compile(r"<source\b[^>]*>", re.IGNORECASE)
+_MD_IMAGE_SANITIZE_RE = re.compile(r"!\[([^\]]*)\]\(([^)]*)\)")
+_HTML_IMG_SANITIZE_RE = re.compile(r"<img\b[^>]*>", re.IGNORECASE)
 
 
 def split_keyword_tags(tags: List[str]) -> List[str]:
@@ -76,39 +107,71 @@ class HtmlParser:
 
         # 2. _preprocess: 子类清理 HTML
         content_html = self._preprocess(content_html, url)
+        # 汇合点统一懒加载修复（幂等；所有子类必经）
+        content_html = self._resolve_lazy_images(content_html)
 
         # 3. 元数据提取（用原始 HTML，trafilatura；片段可能只含 <article>，无 meta/JSON-LD）
         metadata = self._extract_metadata(html, url)
-        # 子类提取的元数据优先级更高
-        metadata.update(extracted_meta)
+        # 子类提取的元数据优先级更高（标量仅非空覆盖）
+        metadata = self._merge_metadata(metadata, extracted_meta)
 
-        # 4. readability 提取正文。图片主导的 node（微信长图稿，正文就是
-        # 一两张图 + 署名）文本太少，readability 必返回空壳 —— 此时对已
-        # 提取的 node 直接转 Markdown（markdownify 保留 <img>），node 也
-        # 无可用内容才回退整页 _fallback（整页兜底会剥掉所有 <img>）。
+        # 4. readability 提取正文。图片主导/纯图/纯视频 node 文本太少时
+        # readability 必返回空壳或丢媒体 —— 此时对已提取的 node 直接转
+        # Markdown（markdownify 保留 <img>），node 也无可用内容才走 _fallback。
         readable_html = self._readability_extract(content_html, url)
+        fragment_had_media = self._fragment_has_valid_media(content_html)
         if readable_html:
-            markdown = self._to_markdown(readable_html)
+            markdown = self._to_markdown(self._normalize_media_tags(readable_html))
+            if (
+                fragment_had_media
+                and count_valid_media(markdown) == 0
+                and visible_text_len(markdown) < 100
+            ):
+                markdown = self._to_markdown(self._normalize_media_tags(content_html))
         else:
-            markdown = self._to_markdown(content_html)
+            markdown = self._to_markdown(self._normalize_media_tags(content_html))
             if not self._markdown_has_content(markdown):
-                return self._fallback(html, url)
+                fb_md, fb_meta = self._fallback(content_html, url)
+                metadata = self._merge_metadata(metadata, fb_meta)
+                markdown = fb_md
 
-        # 5. HTML → Markdown 后的内容校验（带图短文放宽见 _markdown_has_content）
-        if not self._markdown_has_content(markdown):
-            return None
-
-        # 6. Markdown 格式化
+        # 5. Markdown 格式化
         markdown = self._format_markdown(markdown)
 
-        # 7. 标题兜底
+        # 6. 质量评估（净化前）→ 输出净化
+        quality = assess_parse_quality(markdown)
+        markdown = self._sanitize_markdown_media(markdown)
+
+        # 7. 标题兜底（hard_fail / 通过两条返回前共用）
         if not metadata.get("title"):
             metadata["title"] = self._extract_markdown_heading(markdown)
         if not metadata.get("title"):
             metadata["title"] = self._extract_title_from_html(html)
 
-        # 8. 拼装结果
-        return self._build_result(markdown=markdown, **metadata)
+        # 8. 内容门 / 拼装结果：hard_fail 优先于内容门与空串判定
+        if quality["hard_fail"]:
+            return self._build_result(markdown=markdown, quality=quality, **metadata)
+        if not self._markdown_has_content(markdown):
+            if count_valid_media(markdown) >= 1:
+                return self._build_result(markdown=markdown, quality=quality, **metadata)
+            return None
+        return self._build_result(markdown=markdown, quality=quality, **metadata)
+
+    @staticmethod
+    def _merge_metadata(metadata: Dict[str, Any], extracted_meta: Dict[str, Any]) -> Dict[str, Any]:
+        """标量键仅非空覆盖；tags 键存在即覆盖（含空列表）。"""
+        merged = dict(metadata or {})
+        for key in ("title", "author", "summary", "published_at", "category"):
+            if extracted_meta.get(key):
+                merged[key] = extracted_meta[key]
+        if "tags" in extracted_meta:
+            tags = extracted_meta["tags"]
+            merged["tags"] = tags if tags is not None else []
+        return merged
+
+    @staticmethod
+    def _fragment_has_valid_media(html: str) -> bool:
+        return fragment_has_valid_media(html)
 
     # ── Hooks (子类可覆写) ─────────────────────────────────────────
 
@@ -142,20 +205,124 @@ class HtmlParser:
         )
 
     @staticmethod
+    def _tag_attr(tag: str, name: str) -> Optional[str]:
+        """取标签属性值（None = 属性不存在）。"""
+        m = re.search(
+            rf"""(?<![-\w]){re.escape(name)}\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""",
+            tag,
+            re.IGNORECASE,
+        )
+        if not m:
+            return None
+        for g in m.groups():
+            if g is not None:
+                return g.strip()
+        return ""
+
+    @staticmethod
     def _resolve_lazy_images(html: str) -> str:
-        """把懒加载属性（``data-src`` 等）转为 ``src``。"""
-        for data_attr in ("data-src", "data-original", "data-srcset"):
+        """把懒加载属性（``data-src`` 等）转为 ``src``；幂等。"""
+        for data_attr in _LAZY_IMG_ATTRS:
             html = re.sub(
                 rf"<img([^>]*)\s+{data_attr}=[\"']([^\"']+)[\"']([^>]*)\s+src=[\"'][^\"']*[\"']",
-                rf"<img\1 src=\"\2\"\3",
+                rf'<img\1 src="\2"\3',
                 html,
             )
             html = re.sub(
                 rf"<img([^>]*)\s+src=[\"'][^\"']*[\"']([^>]*)\s+{data_attr}=[\"']([^\"']+)[\"']",
-                rf"<img\1 src=\"\3\"\2",
+                rf'<img\1 src="\3"\2',
                 html,
             )
+
+        # 无 src / src 为空的懒加载图：插入 src，并消费 data-* 属性保证幂等
+        def _insert_src(m: re.Match) -> str:
+            tag = m.group(0)
+            if HtmlParser._tag_attr(tag, "src") is not None:
+                return tag
+            for data_attr in _LAZY_IMG_ATTRS:
+                am = re.search(
+                    rf"""\s+{re.escape(data_attr)}\s*=\s*(?:"([^"]+)"|'([^']+)')""",
+                    tag,
+                    re.IGNORECASE,
+                )
+                if not am:
+                    continue
+                value = am.group(1) or am.group(2)
+                new_tag = tag[:am.start()] + tag[am.end():]
+                return new_tag.replace("<img", f'<img src="{value}"', 1)
+            return tag
+
+        return _IMG_TAG_RE.sub(_insert_src, html)
+
+    @staticmethod
+    def _normalize_media_tags(html: str) -> str:
+        """视频/白名单 iframe → ``<a href>视频</a>`` 形态，其余 iframe 移除。"""
+        def _video_html(attrs: str, inner: str) -> str:
+            open_tag = f"<video{attrs}>"
+            src = HtmlParser._tag_attr(open_tag, "src") or ""
+            if not src:
+                sm = _SOURCE_TAG_RE.search(inner)
+                if sm:
+                    src = HtmlParser._tag_attr(sm.group(0), "src") or ""
+            if not src:
+                return ""
+            out = f'<a href="{src}">视频</a>'
+            poster = HtmlParser._tag_attr(open_tag, "poster")
+            if poster:
+                out += f'<br><img src="{poster}">'
+            return out
+
+        def _iframe_html(attrs: str) -> str:
+            src = HtmlParser._tag_attr(f"<iframe{attrs}>", "src") or ""
+            if src and is_video_embed_url(src):
+                return f'<a href="{src}">视频</a>'
+            return ""
+
+        html = _VIDEO_BLOCK_RE.sub(
+            lambda m: _video_html(m.group(1), m.group(2)), html,
+        )
+        html = _VIDEO_SELF_CLOSE_RE.sub(
+            lambda m: _video_html(m.group(1), ""), html,
+        )
+        html = _IFRAME_BLOCK_RE.sub(
+            lambda m: _iframe_html(m.group(1)), html,
+        )
+        html = _IFRAME_SELF_CLOSE_RE.sub(
+            lambda m: _iframe_html(m.group(1)), html,
+        )
+        html = _IFRAME_OPEN_RE.sub(lambda m: _iframe_html(m.group(0)[7:]), html)
+        html = _IFRAME_CLOSE_RE.sub("", html)
         return html
+
+    @staticmethod
+    def _sanitize_markdown_media(markdown: str) -> str:
+        """剔除非法图片引用（fenced code block 内原样保留），alt 非空保留为文本。"""
+        def _md_repl(m: re.Match) -> str:
+            alt, target = m.group(1), m.group(2).strip()
+            url = target.split()[0] if target else ""
+            if is_valid_media_url(url):
+                return m.group(0)
+            return alt
+
+        def _html_repl(m: re.Match) -> str:
+            tag = m.group(0)
+            src = HtmlParser._tag_attr(tag, "src")
+            if src is not None and is_valid_media_url(src):
+                return tag
+            return HtmlParser._tag_attr(tag, "alt") or ""
+
+        out_lines: List[str] = []
+        in_fence = False
+        for line in (markdown or "").splitlines():
+            if line.strip().startswith("```"):
+                in_fence = not in_fence
+                out_lines.append(line)
+                continue
+            if not in_fence:
+                line = _MD_IMAGE_SANITIZE_RE.sub(_md_repl, line)
+                line = _HTML_IMG_SANITIZE_RE.sub(_html_repl, line)
+            out_lines.append(line)
+        return "\n".join(out_lines)
 
     # ── Pipeline steps ─────────────────────────────────────────────
 
@@ -267,18 +434,23 @@ class HtmlParser:
 
     # ── Fallback: HTML strip ───────────────────────────────────────
 
-    def _fallback(self, html_text: str, url: str = "") -> Optional[Dict[str, Any]]:
-        """Strip HTML tags, collapse whitespace — used when readability fails."""
-        title = self._extract_title_from_html(html_text)
+    def _fallback(self, html_text: str, url: str = "") -> Tuple[str, Dict[str, Any]]:
+        """Strip HTML tags — used when readability fails. Preserves media.
 
-        author = self._extract_meta(html_text, r'name=["\']author["\']')
-        summary = (
-            self._extract_meta(html_text, r'name=["\']description["\']')
-            or self._extract_meta(html_text, r'property=["\']og:description["\']')
-        )
-        published_at = self._extract_meta(
-            html_text, r'property=["\']article:published_time["\']'
-        )
+        输入为预处理后的 content_html 片段；返回 ``(markdown, meta)``。
+        不按长度丢行、不判定可用性（交上游质量门/内容门）。
+        """
+        meta = {
+            "title": self._extract_title_from_html(html_text),
+            "author": self._extract_meta(html_text, r'name=["\']author["\']'),
+            "summary": (
+                self._extract_meta(html_text, r'name=["\']description["\']')
+                or self._extract_meta(html_text, r'property=["\']og:description["\']')
+            ),
+            "published_at": self._extract_meta(
+                html_text, r'property=["\']article:published_time["\']'
+            ),
+        }
 
         text = re.sub(
             r'<(script|style|nav|header|footer|aside)[^>]*>.*?</\1>',
@@ -287,23 +459,41 @@ class HtmlParser:
             flags=re.DOTALL | re.IGNORECASE,
         )
 
+        text = self._normalize_media_tags(text)
+
+        # <a href="...">视频</a> 在剥标签前转成 markdown 链接
+        text = re.sub(
+            r'<a\b[^>]*\bhref\s*=\s*(?:"([^"]+)"|\'([^\']+)\')[^>]*>\s*视频\s*</a>',
+            lambda m: f"[视频]({m.group(1) or m.group(2)})",
+            text,
+            flags=re.IGNORECASE,
+        )
+
+        # 所有带 src 属性的 <img>（含空/占位/data:）转 ![alt](src)
+        def _img_repl(m: re.Match) -> str:
+            tag = m.group(0)
+            src = HtmlParser._tag_attr(tag, "src")
+            if src is None:
+                return ""
+            alt = HtmlParser._tag_attr(tag, "alt") or ""
+            return f"![{alt}]({src})"
+
+        text = _IMG_TAG_RE.sub(_img_repl, text)
+
+        # 块级标签断行，剩余标签剥除，保留换行结构
+        text = re.sub(
+            r"</?(?:p|div|br|h[1-6]|li|ul|ol|tr|table|blockquote|section|article|pre)"
+            r"(?:\s[^>]*)?/?>",
+            "\n",
+            text,
+            flags=re.IGNORECASE,
+        )
         text = re.sub(r'<[^>]+>', ' ', text)
         text = _html.unescape(text)
-        text = re.sub(r'\s+', ' ', text).strip()
 
-        paragraphs = [p.strip() for p in text.split('\n') if len(p.strip()) > 80]
-        if paragraphs:
-            text = '\n\n'.join(paragraphs)
-
-        if len(text) > 100:
-            return self._build_result(
-                markdown=text,
-                title=title,
-                author=author,
-                published_at=published_at,
-                summary=summary,
-            )
-        return None
+        lines = [re.sub(r"\s+", " ", line).strip() for line in text.split("\n")]
+        markdown = "\n".join(line for line in lines if line)
+        return markdown, meta
 
     @staticmethod
     def _extract_markdown_heading(markdown: str) -> str:
@@ -469,6 +659,7 @@ class HtmlParser:
         summary: str = "",
         category: str = "",
         tags: Optional[List[str]] = None,
+        quality: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Build a unified result dict from extracted content and metadata."""
         if tags:
@@ -482,4 +673,5 @@ class HtmlParser:
             "summary": summary,
             "category": category,
             "tags": tags or [],
+            "quality": quality or {"hard_fail": False, "kind": "", "flags": []},
         }
