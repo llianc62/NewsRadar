@@ -152,9 +152,23 @@ def test_parse_with_quality_empty_markdown_and_image_only(monkeypatch):
         "<html>empty</html>": {"markdown": "   "},
         "<html>img</html>": {"markdown": "![x](images/a.jpg)"},
     }))
-    assert c._parse_with_quality("s", "<html>empty</html>", "u") == (None, "parse_empty")
-    result, kind = c._parse_with_quality("s", "<html>img</html>", "u")
-    assert result is not None and kind == ""
+    assert c._parse_with_quality("s", "<html>empty</html>", "u") == (
+        None, "parse_empty", "No content extracted")
+    result, kind, error = c._parse_with_quality("s", "<html>img</html>", "u")
+    assert result is not None and kind == "" and error == ""
+    c.stop()
+
+
+def test_parse_with_quality_low_quality_returns_triple(monkeypatch):
+    c = Crawler({"app": {"timezone": "Asia/Shanghai"}, "crawler": {}, "storage": {}})
+    monkeypatch.setattr(c, "parser", _HtmlParser({
+        "<html>bad</html>": {"markdown": "x",
+                             "quality": {"hard_fail": True, "kind": "parse_low_quality",
+                                         "flags": ["template_noise", "footer_only_noise"]}},
+    }))
+    result, kind, error = c._parse_with_quality("s", "<html>bad</html>", "u")
+    assert result is None and kind == "parse_low_quality"
+    assert error == "Low quality content (flags: template_noise, footer_only_noise)"
     c.stop()
 
 
@@ -168,6 +182,8 @@ def test_should_escalate_negative_kinds(kind):
     assert c._should_escalate("browser", "waf_challenge") is False
     assert c._should_escalate("http", "waf_challenge") is True
     assert c._should_escalate("http", "parse_empty") is True
+    assert c._should_escalate("http", "parse_low_quality") is True
+    assert c._should_escalate("browser", "parse_low_quality") is False
     c.stop()
 
 # ── Main batch escalation ────────────────────────────────────────────
@@ -371,4 +387,68 @@ def test_main_batch_browser_waf_challenge_marks_and_does_not_escalate(monkeypatc
     assert [r.type for r in dl.requests] == ["browser"]
     assert policy.is_browser_first("https://e.com/a") is True
     assert pg.record_failure.call_args[0][1]["error_kind"] == "waf_challenge"
+    c.stop()
+
+
+_LOWQ = {"markdown": "x", "title": "T", "author": "", "published_at": "",
+         "summary": "", "category": "", "tags": [],
+         "quality": {"hard_fail": True, "kind": "parse_low_quality",
+                     "flags": ["template_noise"]}}
+
+
+def test_main_batch_low_quality_escalates_then_records_with_flags(monkeypatch):
+    policy = HostChannelPolicy(seed_domains=set())
+    pg = _pg()
+    c = Crawler({"app": {"timezone": "Asia/Shanghai"}, "crawler": {"max_workers": 2}, "storage": {}},
+                pg_db=pg, host_policy=policy)
+    dl = _SyncDL({
+        ("https://e.com/a", "http"): DownloadResponse(ok=True, html="<html>noise1</html>"),
+        ("https://e.com/a", "browser"): DownloadResponse(ok=True, html="<html>noise2</html>"),
+    })
+
+    class SR:
+        def fetch_all(self):
+            return [NewsItem(title="A", source_id="s", source_type="rss", url="https://e.com/a")]
+
+    monkeypatch.setattr(c, "_get_source_runner", lambda: SR())
+    monkeypatch.setattr(c, "_get_main_downloader", lambda: dl)
+    monkeypatch.setattr(c, "parser", _HtmlParser({
+        "<html>noise1</html>": _LOWQ, "<html>noise2</html>": _LOWQ}))
+    monkeypatch.setattr(c, "_get_analyzer", lambda: None)
+    res = c.fetch_all(OutputStyle.POSTGRESQL, with_content=True)
+    assert res["persisted"] == 0 and res["failed"] == 1
+    assert [r.type for r in dl.requests] == ["http", "browser"]
+    pg.record_failure.assert_called_once()
+    ctx = pg.record_failure.call_args[0][1]
+    assert ctx["error_kind"] == "parse_low_quality"
+    assert ctx["error"] == "Low quality content (flags: template_noise)"
+    assert ctx["quality_flags"] == ["template_noise"]
+    assert policy.is_browser_first("https://e.com/a") is False   # 不学 host
+    c.stop()
+
+
+def test_enrich_low_quality_records_failure_with_flags(monkeypatch):
+    import threading
+    policy = HostChannelPolicy(seed_domains=set())
+    pg = _pg()
+    c = Crawler({"app": {"timezone": "Asia/Shanghai"}, "crawler": {}, "storage": {}}, pg_db=pg, host_policy=policy)
+    dl = _SeqDL({
+        ("https://e.com/a", "http"): DownloadResponse(ok=True, html="<html>noise</html>"),
+        ("https://e.com/a", "browser"): DownloadResponse(ok=True, html="<html>noise2</html>"),
+    })
+    monkeypatch.setattr(c, "_get_main_downloader", lambda: dl)
+    monkeypatch.setattr(c, "parser", _HtmlParser({
+        "<html>noise</html>": _LOWQ, "<html>noise2</html>": _LOWQ}))
+    raw = {"url": "https://e.com/a", "source_id": "s", "title": "t"}
+    t = threading.Thread(target=lambda: c.enrich_content(raw), daemon=True)
+    t.start(); t.join(2)
+    assert not t.is_alive(), "enrich 同步回调升级死锁"
+    assert "content" not in raw or raw.get("content") == ""
+    assert [r.type for r in dl.requests] == ["http", "browser"]
+    assert policy.is_browser_first("https://e.com/a") is False
+    pg.record_failure.assert_called_once()
+    ctx = pg.record_failure.call_args[0][1]
+    assert ctx["error_kind"] == "parse_low_quality"
+    assert ctx["error"] == "Low quality content (flags: template_noise)"
+    assert ctx["quality_flags"] == ["template_noise"]
     c.stop()
