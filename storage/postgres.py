@@ -3497,15 +3497,20 @@ class PostgreSQL:
                 )
                 return cur.rowcount
 
-    def list_mapped_image_origins(self) -> List[Tuple[str, str]]:
-        """Return ``(hash, storage_key)`` for all mapped rows."""
+    def list_mapped_image_origins(
+        self, days: Optional[int] = None,
+    ) -> List[Tuple[str, str]]:
+        """Return ``(hash, storage_key)`` for mapped rows, optionally recent."""
+        sql = """SELECT original_url_hash, storage_key
+                 FROM image_origins
+                 WHERE storage_key IS NOT NULL"""
+        params: Tuple[Any, ...] = ()
+        if days is not None:
+            sql += "\n  AND updated_at >= NOW() - make_interval(days => %s)"
+            params = (days,)
         with self.get_conn() as conn:
             with conn.cursor() as cur:
-                cur.execute(
-                    """SELECT original_url_hash, storage_key
-                       FROM image_origins
-                       WHERE storage_key IS NOT NULL"""
-                )
+                cur.execute(sql, params)
                 return [(r[0], r[1]) for r in cur.fetchall() or []]
 
     def get_article_contents_by_urls(
