@@ -5,7 +5,7 @@ import requests
 
 from news.downloader import (
     DownloadRequest, DownloadResponse, Downloader,
-    classify_request_error, looks_like_waf_response,
+    classify_request_error, looks_like_waf_challenge, looks_like_waf_response,
 )
 
 
@@ -282,3 +282,41 @@ def test_ssl_eof_twice_uses_fresh_session_each_retry_and_final_kind(monkeypatch)
         assert not r2.ok and r2.error_kind == "ssl_eof" and len(calls2) == 3
     finally:
         d2.close()
+
+
+def test_waf_response_ignores_normal_pages_with_aliyun_captcha_sdk():
+    body = "<p>" + "正常文章正文内容，包含标题与段落。" * 30 + "</p>"
+    yicai_like = (
+        '<html><head><script src="/assets/yc_autologin.js"></script>'
+        '<script type="text/javascript" src="https://o.alicdn.com/captcha-frontend/aliyunCaptcha/AliyunCaptcha.js"></script>'
+        '<title>警惕气候异常对国际大米市场产生冲击</title></head><body>' + body + '</body></html>'
+    )
+    paper_like = (
+        '<html><head><title>正常文章标题_澎湃新闻</title>'
+        '<script>window.AliyunCaptchaConfig = { region: "cn", prefix: "1dl38w" };</script>'
+        '<script src="https://o.alicdn.com/captcha-frontend/aliyunCaptcha/AliyunCaptcha.js" defer=""></script>'
+        '</head><body>' + body + '</body></html>'
+    )
+    stcn_like = (
+        '<html><head><title>“双减”之后，又一项中小学生减负举措要来了</title></head><body>'
+        + body +
+        '<script type="text/javascript" src="https://o.alicdn.com/captcha-frontend/aliyunCaptcha/AliyunCaptcha.js"></script>'
+        '</body></html>'
+    )
+    for html in (yicai_like, paper_like, stcn_like):
+        assert looks_like_waf_response(200, {}, html) is False
+
+
+def test_waf_structured_evidence_excludes_external_script_src():
+    long_article = "<p>" + "正文" * 100 + "</p>"
+    # 外链开标签带 src，即使标签内容/URL 出现弱标志也不作为结构化证据
+    html = ('<html><head><script src="https://cdn.example/滑动验证.js">滑动验证</script>'
+            '<title>正常标题</title></head><body>' + long_article + '</body></html>')
+    assert looks_like_waf_challenge(html) is False
+
+
+def test_waf_positive_inline_script_still_detected():
+    long_article = "<p>" + "正文" * 100 + "</p>"
+    html = ('<html><head><script>var x = "aliyun_waf_aa";</script></head><body>'
+            + long_article + '</body></html>')
+    assert looks_like_waf_challenge(html) is True
