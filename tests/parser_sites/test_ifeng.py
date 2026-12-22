@@ -174,11 +174,36 @@ class TestIfengParserVideoPage:
 
 NEW_ARTICLE_HTML = """<html><head><title>新版文章_凤凰网</title>
 <meta name="description" content="摘要"></head>
-<body><nav><a href="//www.ifeng.com/">首页</a><a href="//news.ifeng.com/">资讯</a></nav>
-<main><article><h1 class="index_topic_x">新版文章标题</h1>
-<section><p>第一段正文，内容足够长，用于验证只提取 article 容器。</p>
-<p>第二段正文，内容也足够长。</p></section></article></main>
-<footer>凤凰新媒体介绍 版权所有</footer></body></html>"""
+<body><div id="root"><div data-reactroot="">
+<header><nav>
+<a href="//www.ifeng.com/">首页</a>
+<a href="//news.ifeng.com/">资讯</a>
+<a href="//v.ifeng.com/">视频</a>
+<a href="//finance.ifeng.com/">财经</a>
+<a href="//auto.ifeng.com/">汽车</a>
+<a href="//house.ifeng.com/">房产</a>
+<a href="//tech.ifeng.com/">科技</a>
+<a href="//ent.ifeng.com/">娱乐</a>
+<a href="//sports.ifeng.com/">体育</a>
+<a href="//fashion.ifeng.com/">时尚</a>
+<a href="//travel.ifeng.com/">旅游</a>
+<a href="//health.ifeng.com/">健康</a>
+<a href="//edu.ifeng.com/">教育</a>
+<a href="//culture.ifeng.com/">文化</a>
+<a href="//history.ifeng.com/">历史</a>
+<a href="//military.ifeng.com/">军事</a>
+<a href="//games.ifeng.com/">游戏</a>
+<a href="//books.ifeng.com/">读书</a>
+<a href="//blogs.ifeng.com/">博客</a>
+<a href="//weibo.ifeng.com/">微博</a>
+</nav></header>
+<main><div><div><article><header><h1 class="index_topic_x">新版文章标题</h1></header>
+<section class="index_main_content_x"><div><div class="index_text_x">
+<p>第一段正文，内容足够长，用于验证只提取 article 容器。新华社记者6日就中国公民梁杰财日前在纽约遇袭身亡案件向中国驻纽约总领事馆问询。驻纽约总领事馆表示，高度重视维护领区中国公民安全与合法权益，密切关注中国公民梁杰财遇袭身亡案。</p>
+<p><a href="https://news.ifeng.com/c/a"><strong>一名华人厨师之死，暴露美国治安顽疾</strong></a></p>
+<p><a href="https://news.ifeng.com/c/b"><strong>纽约市长与特朗普通话，请求为遇害华人厨师家属发放签证</strong></a></p>
+</div></div></section></article></div></div></main>
+<footer><p>凤凰新媒体介绍 版权所有</p></footer></div></div></body></html>"""
 
 
 class TestIfengParserArticleContainer:
