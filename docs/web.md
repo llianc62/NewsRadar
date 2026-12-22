@@ -22,7 +22,7 @@ Web 层在 Phase 0 重构中从单文件拆分为多文件结构，按职责分�
 |------|------|
 | `/` | 市场概览：tier 统计 + 来源排名 |
 | `/hot-news` | 分页卡片流，支持 URL-as-state 筛选 |
-| `/news/{id}` | 单篇文章详情，Markdown 渲染 |
+| `/news/{id}` | 单篇文章详情，Markdown 渲染（渲染前按 `image_origins` 把远程图替换为 `/media/{storage_key}`） |
 | `/agent` | Agent 聊天页面 |
 
 ### /hot-news 筛选参数
@@ -89,6 +89,7 @@ Web 层在 Phase 0 重构中从单文件拆分为多文件结构，按职责分�
 - **插件**：`strikethrough`、`footnotes`、`table`、`task_lists`
 - **Jinja2 过滤器**：`|markdown`
 - **H1 处理**：详情页去掉第一个 H1（避免标题重复）
+- **详情页图片替换**：`GET /news/{id}` 在 `_resolve_image_paths` 之前调用 `_apply_image_origin_map(content, db)`：只从图片目标位置（Markdown `![]()` / HTML `<img src>`，跳过围栏代码块）提取远程图片 URL，`normalize_image_url` + sha256 后批量 `get_image_local_keys`；命中映射把原 URL 替换为 `/media/{storage_key}`，未命中保留远程 URL 直连；正文无远程图片 URL 不发查询；查表异常记 warning 并原样渲染（远程直连），不让详情页 500。随后 `_resolve_image_paths` 按原逻辑处理正文里已有的本地路径（`news/...` / 旧裸 `images/...`）。
 
 ## 通知系统
 
