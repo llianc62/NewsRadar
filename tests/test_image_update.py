@@ -1,5 +1,5 @@
 # coding=utf-8
-"""image_origins queue consumption: reconcile, download, storage_key, scope."""
+"""image_origins queue consumption: download, storage_key, scope."""
 
 import re
 import threading
@@ -458,70 +458,33 @@ def test_update_images_set_storage_key_failure_not_applied(monkeypatch):
     c.stop()
 
 
-def test_update_images_reconcile_missing_then_redownload(monkeypatch):
-    url = "https://cdn/old.jpg"
-    h = image_url_hash(url)
-    old_key = "news/2026-12-20/images/old.jpg"
-    pg = FakeImagePg(
-        pending=[{"original_url_hash": h, "original_url": url,
-                  "referer": "https://e/1"}],
-        mapped=[(h, old_key)],
-    )
-    storage = RecordingStorage(keys=["news/2026-12-20/images/other.jpg"])
-    fake = FakeImageDownloader({url: _ok()})
-    c = _crawler(pg)
-    monkeypatch.setattr(c, "_get_image_downloader", lambda: fake)
-    res = c.update_images(image_storage=storage)
-
-    assert storage.list_calls == ["news/"]
-    assert pg.cleared == [[h]]
-    assert len(fake.requests) == 1 and fake.requests[0].url == url
-    saved = next(iter(storage.saved))
-    assert pg.storage_key_updates == [(h, saved)]
-    assert saved != old_key
-    assert res == {"scanned": 1, "downloaded": 1, "failed": 0, "applied": 1}
-    c.stop()
-
-
-def test_update_images_reconcile_healthy_not_cleared_or_redownloaded(monkeypatch):
+def test_update_images_full_round_never_lists_s3(monkeypatch):
     url = "https://cdn/x.jpg"
     h = image_url_hash(url)
-    key = "news/2026-12-22/images/x.jpg"
-    pg = FakeImagePg(pending=[], mapped=[(h, key)])
-    storage = RecordingStorage(keys=[key])
+    pg = FakeImagePg(pending=[{"original_url_hash": h, "original_url": url,
+                               "referer": "https://e/1"}],
+                     mapped=[(h, "news/2026-12-22/images/x.jpg")])
+    storage = RecordingStorage(keys=["news/2026-12-22/images/x.jpg"])
     fake = FakeImageDownloader({url: _ok()})
     c = _crawler(pg)
     monkeypatch.setattr(c, "_get_image_downloader", lambda: fake)
     res = c.update_images(image_storage=storage)
-    assert pg.cleared == [] and fake.requests == []
-    assert res == {"scanned": 0, "downloaded": 0, "failed": 0, "applied": 0}
+    assert storage.list_calls == []
+    assert pg.cleared == []
+    assert res["downloaded"] == 1 and res["applied"] == 1
     c.stop()
 
 
-def test_update_images_reconcile_list_failure_does_not_clear(monkeypatch):
-    key = "news/2026-12-22/images/x.jpg"
-    pg = FakeImagePg(pending=[], mapped=[("h1", key)])
-    storage = RecordingStorage(list_returns_none=True)
-    fake = FakeImageDownloader()
-    c = _crawler(pg)
-    monkeypatch.setattr(c, "_get_image_downloader", lambda: fake)
-    res = c.update_images(image_storage=storage)
-    assert storage.list_calls == ["news/"]
-    assert pg.cleared == [] and pg.storage_key_updates == []
-    assert res == {"scanned": 0, "downloaded": 0, "failed": 0, "applied": 0}
-    c.stop()
-
-
-def test_update_images_reconcile_skipped_without_list_all_keys(monkeypatch):
-    key = "news/2026-12-22/images/x.jpg"
-    pg = FakeImagePg(pending=[], mapped=[("h1", key)])
+def test_update_images_full_round_works_without_list_all_keys(monkeypatch):
+    url = "https://cdn/y.jpg"
+    pg = FakeImagePg(pending=[{"original_url_hash": image_url_hash(url),
+                               "original_url": url, "referer": "https://e/1"}])
     storage = NoListStorage()
-    fake = FakeImageDownloader()
+    fake = FakeImageDownloader({url: _ok()})
     c = _crawler(pg)
     monkeypatch.setattr(c, "_get_image_downloader", lambda: fake)
     res = c.update_images(image_storage=storage)
-    assert pg.cleared == [] and pg.mapped_calls == 0
-    assert res == {"scanned": 0, "downloaded": 0, "failed": 0, "applied": 0}
+    assert res["downloaded"] == 1 and res["applied"] == 1
     c.stop()
 
 
