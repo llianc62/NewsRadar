@@ -26,6 +26,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from concurrent.futures import Future
 
 from news.parser import registry as parser
+from news.parser.quality import is_valid_media_url, strip_fenced_blocks
 from news.models import NewsData, NewsItem
 from news.downloader import (
     DownloadRequest, DownloadResponse, Downloader,
@@ -1306,19 +1307,26 @@ class Crawler:
             )
         return filtered
 
-    def _extract_image_urls(self, markdown: str) -> List[str]:
-        """Extract image URLs from Markdown text.
+    @staticmethod
+    def _extract_image_urls(markdown: str) -> List[str]:
+        """Extract image URLs from Markdown text (fenced code blocks skipped).
 
         Matches both Markdown image syntax (``![alt](url)``) and inline
-        HTML ``<img src="url">`` tags.
+        HTML ``<img src="url">`` tags; invalid URLs are filtered out.
         """
+        markdown = strip_fenced_blocks(markdown or "")
         urls: List[str] = []
         # Markdown image: ![alt](url) or ![alt](url "title").
         # Also matches protocol-relative URLs (//i2.chinanews.com.cn/…)
         # which chinanews/huanqiu use for content images.
         urls.extend(re.findall(r'!\[.*?\]\(((?:https?:)?//[^\s)]+)(?:\s+"[^"]*")?\)', markdown))
-        # HTML img: <img src="url">
-        urls.extend(re.findall(r'<img[^>]+src=["\']([^"\']+)["\']', markdown, re.IGNORECASE))
+        # HTML img: <img src="url">（跳过 data-src 等；仅保留合法媒体 URL）
+        for src in re.findall(
+            r'<img[^>]+(?<![-\w])src=["\']([^"\']+)["\']',
+            markdown, re.IGNORECASE,
+        ):
+            if is_valid_media_url(src):
+                urls.append(src)
         return urls
 
     # ═══════════════════════════════════════════════════════════════════
@@ -1408,16 +1416,14 @@ class Crawler:
 
     @staticmethod
     def _is_candidate_image_url(url: str) -> bool:
-        """Remote/protocol-relative URLs or invalid placeholders (not local)."""
+        """Only valid remote/protocol-relative URLs are downloadable."""
         url = (url or "").strip()
         if not url:
             return False
         low = url.lower()
-        if low.startswith(("http://", "https://", "//")):
-            return True
         if low.startswith(("images/", "/media/", "news/", "data:", "mailto:")):
             return False
-        return True  # placeholder/relative → submitted → invalid url failure
+        return is_valid_media_url(url)
 
     def _scan_image_articles(
         self, pg: Any, article_urls: Optional[List[str]] = None,
@@ -1556,7 +1562,7 @@ class Crawler:
             for task in due_tasks:
                 ctx = task.get("context") or {}
                 url = ctx.get("url", "") or ""
-                if not url:
+                if not url or not self._is_candidate_image_url(url):
                     try:
                         pg.mark_failure_completed(task["id"])
                     except Exception:

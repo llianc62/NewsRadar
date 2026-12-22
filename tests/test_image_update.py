@@ -349,42 +349,31 @@ def test_update_images_apply_failure_keeps_due_task_pending(monkeypatch):
     c.stop()
 
 
-def test_update_images_invalid_placeholder_url_records_failure(monkeypatch):
-    pg = FakePg(scan_rows=[
-        (1, "https://e/a", '<img src="article.coverUrl">', None)])
-    c = _crawler(pg)
-    storage = FakeStorage()
-    # Use the real image Downloader: invalid URL fails fast without threads
-    res = c.update_images(image_storage=storage)
-
-    assert res == {"scanned": 1, "downloaded": 0, "failed": 1, "applied": 0}
-    assert pg.recorded and pg.recorded[0][0] == "image_download"
-    ctx = pg.recorded[0][1]
-    assert ctx["url"] == "article.coverUrl"
-    assert re.match(r"^news/\d{4}-\d{2}-\d{2}/images$", ctx["target_dir"])
-    assert ctx["article_url"] == "https://e/a"
-    c.stop()
-
-
-def test_update_images_due_task_invalid_url_marks_retried_with_error(monkeypatch):
-    pg = FakePg(
-        scan_rows=[],
-        due=[{"id": 50, "context": {
-            "url": "article.coverUrl", "target_dir": "news/2026-12-12/images",
-            "article_url": "https://e/a"}}],
-    )
-    c = _crawler(pg)
-    fake = FakeImageDownloader({
-        "article.coverUrl": DownloadResponse(
-            ok=False, error="invalid url: article.coverUrl",
-            error_kind="invalid_url"),
-    })
+def test_update_images_invalid_placeholder_url_skipped(monkeypatch):
+    pg = FakePg(scan_rows=[(1, "https://e/a", '<img src="article.coverUrl">', None)])
+    c = _crawler(pg); fake = FakeImageDownloader({})
     monkeypatch.setattr(c, "_get_image_downloader", lambda: fake)
     res = c.update_images(image_storage=FakeStorage())
-    assert res["failed"] == 1 and res["applied"] == 0
-    assert fake.requests[0].url == "article.coverUrl"
-    assert pg.retried == [(50, "invalid url: article.coverUrl", "invalid_url")]
+    assert res == {"scanned": 0, "downloaded": 0, "failed": 0, "applied": 0}
+    assert pg.recorded == [] and fake.requests == []
     c.stop()
+
+
+def test_update_images_due_task_invalid_url_marks_completed(monkeypatch):
+    pg = FakePg(scan_rows=[], due=[{"id": 50, "context": {
+        "url": "article.coverUrl", "target_dir": "news/2026-12-12/images",
+        "article_url": "https://e/a"}}])
+    c = _crawler(pg); fake = FakeImageDownloader({})
+    monkeypatch.setattr(c, "_get_image_downloader", lambda: fake)
+    res = c.update_images(image_storage=FakeStorage())
+    assert res["failed"] == 0 and fake.requests == []
+    assert pg.completed == [50] and pg.retried == []
+    c.stop()
+
+
+def test_extract_image_urls_skips_fenced_code_and_invalid():
+    md = "![](https://x/b.jpg)\n\n```html\n<img src=\"https://x/a.jpg\">\n```\n\n<img src=\"article.coverUrl\">"
+    assert Crawler._extract_image_urls(md) == ["https://x/b.jpg"]
 
 
 def test_update_images_save_failure_records_failure(monkeypatch):
