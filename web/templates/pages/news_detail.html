@@ -205,18 +205,93 @@
 /* Images in content */
 .article-body img {
   max-width: 100%;
-  border-radius: var(--radius);
   height: auto;
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-sm);
+  background: var(--bg-warm);
+  cursor: zoom-in;
 }
 .article-body figure {
   margin: 20px 0;
   text-align: center;
 }
+.article-body figure.article-figure {
+  margin: 1.6em auto;
+}
+.article-body figure.article-figure img {
+  display: block;
+  margin: 0 auto;
+  max-width: 100%;
+  max-height: 70vh;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  border: 1px solid var(--border-light);
+}
 .article-body figcaption {
   font-size: 13px;
   color: var(--text-muted);
   margin-top: 8px;
+  font-family: 'DM Sans', sans-serif;
 }
+
+/* Broken image placeholder */
+.article-img-failed {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 160px;
+  margin: 1.6em 0;
+  border-radius: var(--radius);
+  border: 1px dashed var(--border);
+  background: var(--bg-warm);
+  color: var(--text-muted);
+  font-size: 13px;
+  font-family: 'DM Sans', sans-serif;
+}
+.article-figure .article-img-failed { margin: 0 auto; max-width: 100%; }
+
+/* Lightbox */
+.lightbox-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 900;
+  background: var(--overlay);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  display: none;
+  align-items: center;
+  justify-content: center;
+}
+.lightbox-overlay.is-open { display: flex; }
+.lightbox-overlay img {
+  max-width: 92vw;
+  max-height: 90vh;
+  object-fit: contain;
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow-xl);
+  background: var(--bg);
+}
+.lightbox-close {
+  position: absolute;
+  top: 16px;
+  right: 20px;
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  border: 1px solid var(--border-light);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 22px;
+  line-height: 1;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: var(--shadow);
+}
+.lightbox-close:hover { background: var(--bg-warm); }
+.lightbox-close:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 /* ── Delete: tool-bar danger treatment ── */
 .tool-sep { height: 1px; background: var(--border-light); margin: 2px 4px; }
@@ -351,6 +426,12 @@
     </button>
   </div>
 
+  <!-- Image Lightbox -->
+  <div class="lightbox-overlay" id="lightbox" role="dialog" aria-modal="true" aria-label="查看大图" aria-hidden="true">
+    <button type="button" class="lightbox-close" id="lightbox-close" aria-label="关闭大图">×</button>
+    <img id="lightbox-img" alt="">
+  </div>
+
   <!-- Delete Confirm Modal -->
   <div class="modal-overlay" id="delete-modal" onclick="if(event.target===this)closeDeleteModal()">
     <div class="modal" role="dialog" aria-modal="true" aria-labelledby="delete-modal-headline">
@@ -453,6 +534,64 @@ function refetchArticle() {
     })
     .catch(function() { showAppToast('网络错误', '请稍后重试', 'fail'); });
 }
+
+// ── Article images: broken-image fallback + lightbox ──
+(function() {
+  var body = document.querySelector('.article-body');
+  if (!body) return;
+
+  function replaceWithPlaceholder(img) {
+    var box = document.createElement('div');
+    box.className = 'article-img-failed';
+    box.setAttribute('role', 'img');
+    box.setAttribute('aria-label', '图片加载失败');
+    box.textContent = '图片加载失败';
+    img.replaceWith(box);
+  }
+  body.addEventListener('error', function(e) {
+    if (e.target && e.target.tagName === 'IMG') replaceWithPlaceholder(e.target);
+  }, true);
+  body.querySelectorAll('img').forEach(function(img) {
+    if (img.complete && img.naturalWidth === 0) replaceWithPlaceholder(img);
+  });
+
+  var overlay = document.getElementById('lightbox');
+  var overlayImg = document.getElementById('lightbox-img');
+  var closeBtn = document.getElementById('lightbox-close');
+  var lastFocus = null;
+
+  function openLightbox(img) {
+    lastFocus = img;
+    overlayImg.src = img.currentSrc || img.src;
+    overlayImg.alt = img.alt || '';
+    overlay.classList.add('is-open');
+    overlay.setAttribute('aria-hidden', 'false');
+    document.body.style.overflow = 'hidden';
+    closeBtn.focus();
+  }
+  function closeLightbox() {
+    overlay.classList.remove('is-open');
+    overlay.setAttribute('aria-hidden', 'true');
+    overlayImg.removeAttribute('src');
+    document.body.style.overflow = '';
+    if (lastFocus && lastFocus.focus) lastFocus.focus();
+    lastFocus = null;
+  }
+  body.addEventListener('click', function(e) {
+    var img = e.target;
+    if (!img || img.tagName !== 'IMG') return;
+    if (img.closest('a')) return;
+    if (!img.complete || img.naturalWidth === 0) return;
+    e.preventDefault();
+    openLightbox(img);
+  });
+  overlay.addEventListener('click', function(e) {
+    if (e.target === overlay || e.target === closeBtn) closeLightbox();
+  });
+  document.addEventListener('keydown', function(e) {
+    if (e.key === 'Escape' && overlay.classList.contains('is-open')) closeLightbox();
+  });
+})();
 
 // ── Delete flow ──
 function openDeleteModal() {

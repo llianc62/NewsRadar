@@ -4,6 +4,7 @@
 Leaf module with no dependencies on other web.* modules.
 """
 
+import re
 from pathlib import Path
 
 import mistune
@@ -55,11 +56,40 @@ _md_renderer = mistune.create_markdown(
 )
 
 
+_IMG_TAG_RE = re.compile(r"<img\b[^>]*>")
+_STANDALONE_IMG_P_RE = re.compile(r"<p>\s*(<img\b[^>]*>)\s*</p>")
+_IMG_ALT_RE = re.compile(r'\balt="([^"]*)"')
+
+
+def _add_lazy_loading(html: str) -> str:
+    """Add loading="lazy" to every <img> tag that lacks it."""
+    def _lazy(tag: str) -> str:
+        if re.search(r"\sloading=", tag):
+            return tag
+        if tag.endswith("/>"):
+            return tag[:-2].rstrip() + ' loading="lazy" />'
+        return tag[:-1].rstrip() + ' loading="lazy">'
+    return _IMG_TAG_RE.sub(lambda m: _lazy(m.group(0)), html)
+
+
+def _figure_standalone_images(html: str) -> str:
+    """Turn <p><img ...></p> into <figure> + <figcaption> (alt is already HTML-escaped)."""
+    def _figure(m: re.Match) -> str:
+        tag = m.group(1)
+        alt = _IMG_ALT_RE.search(tag)
+        caption = ""
+        if alt and alt.group(1).strip():
+            caption = f"<figcaption>{alt.group(1)}</figcaption>"
+        return f'<figure class="article-figure">{tag}{caption}</figure>'
+    return _STANDALONE_IMG_P_RE.sub(_figure, html)
+
+
 def _markdown_filter(text: str) -> Markup:
     """Jinja2 filter: convert Markdown text to safe HTML."""
     if not text:
         return Markup("")
-    return Markup(_md_renderer(text))
+    html = _add_lazy_loading(_md_renderer(text))
+    return Markup(_figure_standalone_images(html))
 
 
 # Jinja2 Environment
