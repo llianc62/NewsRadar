@@ -32,7 +32,7 @@ from requests.adapters import HTTPAdapter
 _WAF_DOMAINS: frozenset[str] = frozenset(
     {"xueqiu.com", "huxiu.com", "juejin.cn", "36kr.com"})
 _WAF_CHALLENGE_SIGNS = (
-    "aliyun_waf_aa", "aliyunCaptcha", "滑动验证",
+    "aliyun_waf_aa", "滑动验证",
     "Access Verification", "slide to complete",
     "__waf_verification_challenge", "正在进行安全检测",
 )
@@ -41,7 +41,8 @@ _WAF_STRONG_COOKIE_SIGNS = ("acw_sc__v2", "__jsluid_s", "__jsl_clearance")
 _SCRIPT_STYLE_RE = re.compile(r"<script\b.*?</script>|<style\b.*?</style>", re.I | re.S)
 _TAG_RE = re.compile(r"<[^>]+>")
 _TITLE_META_SCRIPT_RE = re.compile(
-    r"<title\b.*?</title>|<meta\b[^>]*>|<script\b.*?</script>", re.I | re.S)
+    r"<title\b.*?</title>|<meta\b[^>]*>|<script\b(?![^>]*\bsrc\s*=)[^>]*>.*?</script>",
+    re.I | re.S)
 MAX_IMMEDIATE_RETRIES = 3
 # Task priorities (higher runs first): HTML content high, images low
 PRIORITY_HIGH = 10
