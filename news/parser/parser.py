@@ -15,6 +15,30 @@ import trafilatura
 from readability import Document
 from markdownify import markdownify
 
+from news.parser.quality import is_valid_media_url, is_video_embed_url
+
+_LAZY_IMG_ATTRS = (
+    "data-src", "data-original", "data-srcset", "data-lazy-src", "data-url",
+)
+_IMG_TAG_RE = re.compile(r"<img\b[^>]*>", re.IGNORECASE)
+_TAG_SRC_ATTR_RE = re.compile(
+    r"""(?<![-\w])src\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""",
+    re.IGNORECASE,
+)
+_VIDEO_BLOCK_RE = re.compile(
+    r"<video\b([^>]*)>(.*?)</video>", re.IGNORECASE | re.DOTALL,
+)
+_VIDEO_SELF_CLOSE_RE = re.compile(r"<video\b([^>]*?)/>", re.IGNORECASE)
+_IFRAME_BLOCK_RE = re.compile(
+    r"<iframe\b([^>]*)>(.*?)</iframe>", re.IGNORECASE | re.DOTALL,
+)
+_IFRAME_SELF_CLOSE_RE = re.compile(r"<iframe\b([^>]*?)/>", re.IGNORECASE)
+_IFRAME_OPEN_RE = re.compile(r"<iframe\b[^>]*>", re.IGNORECASE)
+_IFRAME_CLOSE_RE = re.compile(r"</iframe>", re.IGNORECASE)
+_SOURCE_TAG_RE = re.compile(r"<source\b[^>]*>", re.IGNORECASE)
+_MD_IMAGE_SANITIZE_RE = re.compile(r"!\[([^\]]*)\]\(([^)]*)\)")
+_HTML_IMG_SANITIZE_RE = re.compile(r"<img\b[^>]*>", re.IGNORECASE)
+
 
 def split_keyword_tags(tags: List[str]) -> List[str]:
     """Normalise keyword tags: split on common separators into individual
@@ -142,20 +166,124 @@ class HtmlParser:
         )
 
     @staticmethod
+    def _tag_attr(tag: str, name: str) -> Optional[str]:
+        """取标签属性值（None = 属性不存在）。"""
+        m = re.search(
+            rf"""(?<![-\w]){re.escape(name)}\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""",
+            tag,
+            re.IGNORECASE,
+        )
+        if not m:
+            return None
+        for g in m.groups():
+            if g is not None:
+                return g.strip()
+        return ""
+
+    @staticmethod
     def _resolve_lazy_images(html: str) -> str:
-        """把懒加载属性（``data-src`` 等）转为 ``src``。"""
-        for data_attr in ("data-src", "data-original", "data-srcset"):
+        """把懒加载属性（``data-src`` 等）转为 ``src``；幂等。"""
+        for data_attr in _LAZY_IMG_ATTRS:
             html = re.sub(
                 rf"<img([^>]*)\s+{data_attr}=[\"']([^\"']+)[\"']([^>]*)\s+src=[\"'][^\"']*[\"']",
-                rf"<img\1 src=\"\2\"\3",
+                rf'<img\1 src="\2"\3',
                 html,
             )
             html = re.sub(
                 rf"<img([^>]*)\s+src=[\"'][^\"']*[\"']([^>]*)\s+{data_attr}=[\"']([^\"']+)[\"']",
-                rf"<img\1 src=\"\3\"\2",
+                rf'<img\1 src="\3"\2',
                 html,
             )
+
+        # 无 src / src 为空的懒加载图：插入 src，并消费 data-* 属性保证幂等
+        def _insert_src(m: re.Match) -> str:
+            tag = m.group(0)
+            if HtmlParser._tag_attr(tag, "src") is not None:
+                return tag
+            for data_attr in _LAZY_IMG_ATTRS:
+                am = re.search(
+                    rf"""\s+{re.escape(data_attr)}\s*=\s*(?:"([^"]+)"|'([^']+)')""",
+                    tag,
+                    re.IGNORECASE,
+                )
+                if not am:
+                    continue
+                value = am.group(1) or am.group(2)
+                new_tag = tag[:am.start()] + tag[am.end():]
+                return new_tag.replace("<img", f'<img src="{value}"', 1)
+            return tag
+
+        return _IMG_TAG_RE.sub(_insert_src, html)
+
+    @staticmethod
+    def _normalize_media_tags(html: str) -> str:
+        """视频/白名单 iframe → ``<a href>视频</a>`` 形态，其余 iframe 移除。"""
+        def _video_html(attrs: str, inner: str) -> str:
+            open_tag = f"<video{attrs}>"
+            src = HtmlParser._tag_attr(open_tag, "src") or ""
+            if not src:
+                sm = _SOURCE_TAG_RE.search(inner)
+                if sm:
+                    src = HtmlParser._tag_attr(sm.group(0), "src") or ""
+            if not src:
+                return ""
+            out = f'<a href="{src}">视频</a>'
+            poster = HtmlParser._tag_attr(open_tag, "poster")
+            if poster:
+                out += f'<br><img src="{poster}">'
+            return out
+
+        def _iframe_html(attrs: str) -> str:
+            src = HtmlParser._tag_attr(f"<iframe{attrs}>", "src") or ""
+            if src and is_video_embed_url(src):
+                return f'<a href="{src}">视频</a>'
+            return ""
+
+        html = _VIDEO_BLOCK_RE.sub(
+            lambda m: _video_html(m.group(1), m.group(2)), html,
+        )
+        html = _VIDEO_SELF_CLOSE_RE.sub(
+            lambda m: _video_html(m.group(1), ""), html,
+        )
+        html = _IFRAME_BLOCK_RE.sub(
+            lambda m: _iframe_html(m.group(1)), html,
+        )
+        html = _IFRAME_SELF_CLOSE_RE.sub(
+            lambda m: _iframe_html(m.group(1)), html,
+        )
+        html = _IFRAME_OPEN_RE.sub(lambda m: _iframe_html(m.group(0)[7:]), html)
+        html = _IFRAME_CLOSE_RE.sub("", html)
         return html
+
+    @staticmethod
+    def _sanitize_markdown_media(markdown: str) -> str:
+        """剔除非法图片引用（fenced code block 内原样保留），alt 非空保留为文本。"""
+        def _md_repl(m: re.Match) -> str:
+            alt, target = m.group(1), m.group(2).strip()
+            url = target.split()[0] if target else ""
+            if is_valid_media_url(url):
+                return m.group(0)
+            return alt
+
+        def _html_repl(m: re.Match) -> str:
+            tag = m.group(0)
+            src = HtmlParser._tag_attr(tag, "src")
+            if src is not None and is_valid_media_url(src):
+                return tag
+            return HtmlParser._tag_attr(tag, "alt") or ""
+
+        out_lines: List[str] = []
+        in_fence = False
+        for line in (markdown or "").splitlines():
+            if line.strip().startswith("```"):
+                in_fence = not in_fence
+                out_lines.append(line)
+                continue
+            if not in_fence:
+                line = _MD_IMAGE_SANITIZE_RE.sub(_md_repl, line)
+                line = _HTML_IMG_SANITIZE_RE.sub(_html_repl, line)
+            out_lines.append(line)
+        return "\n".join(out_lines)
 
     # ── Pipeline steps ─────────────────────────────────────────────
 
