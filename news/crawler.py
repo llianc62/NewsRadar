@@ -27,6 +27,7 @@ from concurrent.futures import Future
 
 from news.parser import registry as parser
 from news.parser.quality import is_valid_media_url, strip_fenced_blocks
+from news.image_urls import extract_remote_image_urls
 from news.models import NewsData, NewsItem
 from news.downloader import (
     DownloadRequest, DownloadResponse, Downloader,
@@ -1309,25 +1310,8 @@ class Crawler:
 
     @staticmethod
     def _extract_image_urls(markdown: str) -> List[str]:
-        """Extract image URLs from Markdown text (fenced code blocks skipped).
-
-        Matches both Markdown image syntax (``![alt](url)``) and inline
-        HTML ``<img src="url">`` tags; invalid URLs are filtered out.
-        """
-        markdown = strip_fenced_blocks(markdown or "")
-        urls: List[str] = []
-        # Markdown image: ![alt](url) or ![alt](url "title").
-        # Also matches protocol-relative URLs (//i2.chinanews.com.cn/…)
-        # which chinanews/huanqiu use for content images.
-        urls.extend(re.findall(r'!\[.*?\]\(((?:https?:)?//[^\s)]+)(?:\s+"[^"]*")?\)', markdown))
-        # HTML img: <img src="url">（跳过 data-src 等；仅保留合法媒体 URL）
-        for src in re.findall(
-            r'<img[^>]+(?<![-\w])src=["\']([^"\']+)["\']',
-            markdown, re.IGNORECASE,
-        ):
-            if is_valid_media_url(src):
-                urls.append(src)
-        return urls
+        """Extract image URLs from Markdown text (fenced code blocks skipped)."""
+        return extract_remote_image_urls(markdown)
 
     # ═══════════════════════════════════════════════════════════════════
     # Failure Task Recorder
