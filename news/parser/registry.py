@@ -5,6 +5,8 @@ from __future__ import annotations
 from typing import Optional, Dict, Any
 from urllib.parse import urlparse
 
+from news.parser.parser import HtmlParser
+
 
 class Registry:
     """source_id → Parser 实例的路由表。
@@ -66,6 +68,14 @@ class Registry:
 
         # 3. Default fallback
         return self._default
+
+    def describe(self, source_id: str, url: str = "") -> Dict[str, Any]:
+        """Public read-only query: parser class name + whether it is default."""
+        parser = self._resolve(source_id, url)
+        return {
+            "parser": type(parser).__name__ if parser is not None else "",
+            "is_default": type(parser) is HtmlParser,
+        }
 
     def parse(
         self, source_id: str, html: str, url: str = ""

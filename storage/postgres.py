@@ -3145,6 +3145,26 @@ class PostgreSQL:
             for r in rows
         ]
 
+    def list_articles_for_audit(self, days: int) -> List[dict]:
+        """Read-only article rows within the recent *days* window for parser-audit.
+
+        Excludes rows with empty URL: RSS inline articles bypass the parser
+        registry (spec §7), so audit does not count that path.
+        """
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """SELECT source_id, content, created_at FROM news_articles
+                       WHERE created_at >= NOW() - make_interval(days => %s)
+                         AND COALESCE(url, '') <> ''""",
+                    (days,),
+                )
+                rows = cur.fetchall() or []
+        return [
+            {"source_id": r[0], "content": r[1], "created_at": r[2]}
+            for r in rows
+        ]
+
     def list_failure_urls(
         self,
         task_type: str,

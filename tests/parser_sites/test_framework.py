@@ -58,6 +58,7 @@ class TestHtmlParserBase:
         assert result["title"] == "测试标题"
         assert result["author"] == "作者"
         assert result["tags"] == ["科技", "AI"]
+        assert result["quality"] == {"hard_fail": False, "kind": "", "flags": []}
 
     def test_build_result_strips_tag_hash_prefix(self):
         result = HtmlParser._build_result(
