@@ -222,6 +222,8 @@ def _load_storage_config(raw: Dict) -> Dict:
         "resource": {
             "endpoint_url": _get_env_str("RESOURCE_S3_ENDPOINT_URL")
             or resource.get("endpoint_url", ""),
+            "public_endpoint_url": _get_env_str("RESOURCE_S3_PUBLIC_ENDPOINT_URL")
+            or resource.get("public_endpoint_url", ""),
             "bucket_name": _get_env_str("RESOURCE_S3_BUCKET_NAME")
             or resource.get("bucket_name", ""),
             "access_key_id": _get_env_str("RESOURCE_S3_ACCESS_KEY_ID")
