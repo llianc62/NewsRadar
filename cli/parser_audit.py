@@ -41,6 +41,14 @@ FIXTURE_TEST_MAP: Dict[str, str] = {
     "xinhua-world": "test_xinhua",
     "xueqiu-hot": "test_xueqiu",
     "zaobao": "test_zaobao",
+    "jiemian-finance": "test_coverage_fixtures",
+    "yicai-news": "test_coverage_fixtures",
+    "people": "test_coverage_fixtures",
+    "chinacdc": "test_coverage_fixtures",
+    "csrc-news": "test_coverage_fixtures",
+    "gelonghui-hot": "test_coverage_fixtures",
+    "huanqiu": "test_coverage_fixtures",
+    "ifanr": "test_coverage_fixtures",
 }
 
 FLAG_KEYS = (
