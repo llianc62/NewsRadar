@@ -170,3 +170,38 @@ class TestIfengParserVideoPage:
         assert result is not None
         assert "# 测试视频" in result["markdown"]
         assert "video19.ifeng.com" not in result["markdown"]
+
+
+NEW_ARTICLE_HTML = """<html><head><title>新版文章_凤凰网</title>
+<meta name="description" content="摘要"></head>
+<body><nav><a href="//www.ifeng.com/">首页</a><a href="//news.ifeng.com/">资讯</a></nav>
+<main><article><h1 class="index_topic_x">新版文章标题</h1>
+<section><p>第一段正文，内容足够长，用于验证只提取 article 容器。</p>
+<p>第二段正文，内容也足够长。</p></section></article></main>
+<footer>凤凰新媒体介绍 版权所有</footer></body></html>"""
+
+
+class TestIfengParserArticleContainer:
+    """New-style ifeng pages extract only the <article> node."""
+
+    def test_extracts_article_without_nav_or_footer(self):
+        result = IfengParser().parse(
+            NEW_ARTICLE_HTML, url="https://news.ifeng.com/c/8yeurMwjtdd"
+        )
+        assert result is not None
+        md = result["markdown"]
+        assert "新版文章标题" in md
+        assert "第一段正文" in md
+        assert "首页" not in md
+        assert "凤凰新媒体介绍" not in md
+
+    def test_empty_article_falls_back_to_full_page(self):
+        html = (
+            "<html><head><title>空容器</title></head><body>"
+            "<nav>导航栏</nav><article>   </article>"
+            "<div id='body'><p>" + "正文段落内容。" * 20 + "</p></div>"
+            "</body></html>"
+        )
+        result = IfengParser().parse(html, url="https://news.ifeng.com/c/x")
+        assert result is not None
+        assert "正文段落内容" in result["markdown"]
