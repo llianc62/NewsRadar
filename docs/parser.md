@@ -18,7 +18,7 @@ news/parser/
     ├── cls.py           # 财联社（~206 行）
     ├── ithome.py        # IT之家（~118 行）
     ├── cankaoxiaoxi.py  # 参考消息（~88 行）
-    ├── ifeng.py         # 凤凰网（~79 行）
+    ├── ifeng.py         # 凤凰网
     ├── fastbull.py      # Fastbull（~32 行）
     ├── sspai.py         # 少数派（~9 行）
     └── juejin.py        # 掘金（~9 行）
@@ -58,6 +58,7 @@ _sanitize_markdown_media(markdown)     # 7. 输出净化（非法图片引用剔
 - `<video src poster>` → `<a href="src">视频</a><br><img src="poster">`；`<video><source src>` → `<a href="src">视频</a>`；白名单 iframe（纯 host `v.qq.com`/`youku.com`/`bilibili.com`/`ixigua.com`/`youtube.com`，youtube 需 `/embed` 路径）→ `<a href="src">视频</a>`，其余 iframe 整体移除；不下载视频文件。
 - `_sanitize_markdown_media`：fenced code block 内原样保留；非法目标（空、`data:`、占位符、根相对）的 markdown 图片与 HTML `<img>` 剔除，alt 非空保留为纯文本；合法目标仅 `http(s)://`、`//`。
 - 质量门（`quality.py`）：`is_valid_media_url` / `visible_text_len` / `count_valid_media` / `strip_fenced_blocks` / `fragment_has_valid_media` / `assess_parse_quality`。
+- IfengParser：v.ifeng.com 视频页从 JSON-LD VideoObject 生成「标题 + [视频](contentUrl) + 缩略图」（keywords 作 tags）；含 `<article>` 的新版页面只取第一个 `<article>` 节点；无 `<article>` 回落整页。
 
 ### 质量门（保守版）
 
@@ -91,7 +92,7 @@ _sanitize_markdown_media(markdown)     # 7. 输出净化（非法图片引用剔
 `_readability_extract(content_html, url)`:
 1. `readability-lxml` 提取正文 HTML（`Document.summary()`）
 2. 若原片段含合法媒体而 readable markdown 合法媒体为 0 且可见文本 <100（纯图/视频主导页），改走 `content_html` 直转
-3. `markdownify` 转 Markdown（ATX 标题，strip script/style），转换前先过 `_normalize_media_tags`
+3. `markdownify` 转 Markdown（ATX 标题，script/style 由 converter 整块丢弃），转换前先过 `_normalize_media_tags`
 4. `trafilatura.extract_metadata()` 提取作者/日期/摘要/分类/tags（标量仅非空覆盖；`tags` 站点返回即覆盖）
 5. `_beautify_markdown_formatting()` — 规范化 `**bold**` 标记 + 去除澎湃新闻 `- +1` 点赞噪音
 
