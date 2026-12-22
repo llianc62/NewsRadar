@@ -14,7 +14,7 @@ import time
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 from uuid import uuid4
 
 import psycopg2
@@ -22,6 +22,8 @@ import psycopg2.extras
 from psycopg2.pool import ThreadedConnectionPool
 
 from agent.data import AgentDefinition, AgentKnowledge
+from news.image_urls import normalize_image_url, image_url_hash
+from news.parser.quality import is_valid_media_url
 
 logger = logging.getLogger(__name__)
 
@@ -593,6 +595,34 @@ class PostgreSQL:
                     )
                     conn.commit()
                     print("[DB] Migration complete: memory_extract_cursor seeded.")
+
+                # Migration 012: image_origins table (remote image URL -> local key)
+                cur.execute(
+                    """SELECT EXISTS (SELECT 1 FROM information_schema.tables
+                       WHERE table_schema='public' AND table_name='image_origins')"""
+                )
+                if not cur.fetchone()[0]:
+                    print("[DB] Migrating: creating image_origins table...")
+                    cur.execute(
+                        """CREATE TABLE IF NOT EXISTS image_origins (
+                            original_url_hash CHAR(64) PRIMARY KEY,
+                            original_url      TEXT NOT NULL,
+                            storage_key       TEXT NULL,
+                            referer           TEXT NOT NULL DEFAULT '',
+                            created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                            updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                        )"""
+                    )
+                    cur.execute(
+                        """CREATE INDEX IF NOT EXISTS idx_image_origins_pending
+                           ON image_origins (created_at) WHERE storage_key IS NULL"""
+                    )
+                    cur.execute(
+                        """CREATE INDEX IF NOT EXISTS idx_image_origins_storage_key
+                           ON image_origins (storage_key)"""
+                    )
+                    conn.commit()
+                    print("[DB] Migration complete: image_origins table created.")
 
         finally:
             self._pool.putconn(conn)
@@ -3182,6 +3212,225 @@ class PostgreSQL:
                     (task_type, list(statuses)),
                 )
                 return {r[0] for r in cur.fetchall() if r[0]}
+
+    # ── Image origins (remote image URL -> local storage key) ──────
+
+    @staticmethod
+    def _insert_image_origins(
+        cur, items: Sequence[Tuple[str, str]],
+    ) -> int:
+        """Normalize/dedupe ``(raw_url, referer)`` and insert pending rows.
+
+        Empty or non-remote items are skipped. Returns inserted row count.
+        """
+        rows: List[Tuple[str, str, str]] = []
+        seen: set = set()
+        for raw_url, referer in items:
+            canonical = normalize_image_url(raw_url)
+            if not canonical or not is_valid_media_url(canonical):
+                continue
+            url_hash = image_url_hash(canonical)
+            if url_hash in seen:
+                continue
+            seen.add(url_hash)
+            rows.append((url_hash, canonical, referer or ""))
+        if not rows:
+            return 0
+        returned = psycopg2.extras.execute_values(
+            cur,
+            """INSERT INTO image_origins
+                   (original_url_hash, original_url, referer)
+               VALUES %s
+               ON CONFLICT (original_url_hash) DO NOTHING
+               RETURNING original_url_hash""",
+            rows,
+            fetch=True,
+        )
+        return len(returned or [])
+
+    def record_image_urls(
+        self, items: Sequence[Tuple[str, str]],
+    ) -> int:
+        """Register remote image URLs as pending (``storage_key IS NULL``)."""
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                return self._insert_image_origins(cur, items)
+
+    def get_image_local_keys(
+        self, url_hashes: Sequence[str],
+    ) -> Dict[str, str]:
+        """Return ``{original_url_hash: storage_key}`` for mapped hashes."""
+        if not url_hashes:
+            return {}
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """SELECT original_url_hash, storage_key FROM image_origins
+                       WHERE original_url_hash = ANY(%s)
+                         AND storage_key IS NOT NULL""",
+                    (list(url_hashes),),
+                )
+                return {r[0]: r[1] for r in cur.fetchall() or []}
+
+    def get_pending_image_origins(self) -> List[Dict[str, Any]]:
+        """Return rows awaiting download (``storage_key IS NULL``)."""
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """SELECT original_url_hash, original_url, referer
+                       FROM image_origins
+                       WHERE storage_key IS NULL
+                       ORDER BY created_at"""
+                )
+                return [
+                    {
+                        "original_url_hash": r[0],
+                        "original_url": r[1],
+                        "referer": r[2],
+                    }
+                    for r in cur.fetchall() or []
+                ]
+
+    def get_image_origins_by_hashes(
+        self, url_hashes: Sequence[str],
+    ) -> List[Dict[str, Any]]:
+        """Return image_origins rows for the given hashes."""
+        if not url_hashes:
+            return []
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """SELECT original_url_hash, original_url, referer,
+                              storage_key
+                       FROM image_origins
+                       WHERE original_url_hash = ANY(%s)""",
+                    (list(url_hashes),),
+                )
+                return [
+                    {
+                        "original_url_hash": r[0],
+                        "original_url": r[1],
+                        "referer": r[2],
+                        "storage_key": r[3],
+                    }
+                    for r in cur.fetchall() or []
+                ]
+
+    def set_image_origin_storage_key(
+        self, url_hash: str, storage_key: str,
+    ) -> bool:
+        """Set storage_key for one origin row; warn on key collision."""
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """SELECT original_url_hash FROM image_origins
+                       WHERE storage_key = %s AND original_url_hash <> %s
+                       LIMIT 1""",
+                    (storage_key, url_hash),
+                )
+                other = cur.fetchone()
+                if other:
+                    logger.warning(
+                        "image_origins storage_key collision: %s already "
+                        "belongs to %s, reassigning to %s",
+                        storage_key, other[0], url_hash,
+                    )
+                cur.execute(
+                    """UPDATE image_origins
+                       SET storage_key = %s, updated_at = NOW()
+                       WHERE original_url_hash = %s""",
+                    (storage_key, url_hash),
+                )
+                return cur.rowcount > 0
+
+    def clear_missing_image_origins(
+        self, url_hashes: Sequence[str],
+    ) -> int:
+        """Reset storage_key to NULL for rows whose S3 object is missing."""
+        if not url_hashes:
+            return 0
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """UPDATE image_origins
+                       SET storage_key=NULL, updated_at=NOW()
+                       WHERE original_url_hash = ANY(%s)
+                         AND storage_key IS NOT NULL""",
+                    (list(url_hashes),),
+                )
+                return cur.rowcount
+
+    def list_mapped_image_origins(self) -> List[Tuple[str, str]]:
+        """Return ``(hash, storage_key)`` for all mapped rows."""
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """SELECT original_url_hash, storage_key
+                       FROM image_origins
+                       WHERE storage_key IS NOT NULL"""
+                )
+                return [(r[0], r[1]) for r in cur.fetchall() or []]
+
+    def get_article_contents_by_urls(
+        self, urls: Sequence[str],
+    ) -> List[Tuple[str, str]]:
+        """Return ``(url, content)`` for articles matching *urls*."""
+        if not urls:
+            return []
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """SELECT url, content FROM news_articles
+                       WHERE url = ANY(%s)""",
+                    (list(urls),),
+                )
+                return [(r[0], r[1]) for r in cur.fetchall() or []]
+
+    def get_article_contents_for_image_seed(
+        self, days: int,
+    ) -> List[Tuple[str, str]]:
+        """Return ``(url, content)`` for recent non-empty articles."""
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """SELECT url, content FROM news_articles
+                       WHERE updated_at >= NOW() - make_interval(days => %s)
+                         AND content IS NOT NULL AND content <> ''""",
+                    (days,),
+                )
+                return [(r[0], r[1]) for r in cur.fetchall() or []]
+
+    def list_failure_contexts(
+        self,
+        task_type: str,
+        statuses: Tuple[str, ...] = ("pending", "failed"),
+    ) -> List[Dict[str, Any]]:
+        """Return ``[{"id", "context"}]`` for failed_tasks of *task_type*."""
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """SELECT id, context FROM failed_tasks
+                       WHERE task_type = %s AND status = ANY(%s)""",
+                    (task_type, list(statuses)),
+                )
+                return [
+                    {"id": r[0], "context": r[1] or {}}
+                    for r in cur.fetchall() or []
+                ]
+
+    def mark_failures_completed(self, task_ids: Sequence[int]) -> None:
+        """Mark pending/failed tasks as completed."""
+        if not task_ids:
+            return
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """UPDATE failed_tasks
+                       SET status = 'completed', updated_at = NOW()
+                       WHERE id = ANY(%s)
+                         AND status IN ('pending','failed')""",
+                    (list(task_ids),),
+                )
 
     def find_articles_by_image_urls(self, urls: List[str]) -> List[int]:
         """Batch variant of :meth:`find_articles_by_image_url`.

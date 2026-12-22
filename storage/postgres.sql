@@ -31,6 +31,20 @@ CREATE TABLE IF NOT EXISTS news_articles (
     crawled_at       TIMESTAMPTZ DEFAULT NULL
 );
 
+-- Image origins: remote image URL -> local storage key mapping
+CREATE TABLE IF NOT EXISTS image_origins (
+    original_url_hash CHAR(64) PRIMARY KEY,
+    original_url      TEXT NOT NULL,
+    storage_key       TEXT NULL,
+    referer           TEXT NOT NULL DEFAULT '',
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_image_origins_pending
+    ON image_origins (created_at) WHERE storage_key IS NULL;
+CREATE INDEX IF NOT EXISTS idx_image_origins_storage_key
+    ON image_origins (storage_key);
+
 -- News images table
 CREATE TABLE IF NOT EXISTS news_images (
     id           BIGSERIAL PRIMARY KEY,
