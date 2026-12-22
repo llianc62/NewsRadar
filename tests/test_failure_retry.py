@@ -530,6 +530,7 @@ class TestFailedTasksDedupIndex:
             [True],    # migration 011 embedding
             [True],    # migration 011 unique
             [True],    # migration 011 extract cursor
+            [True],    # migration 012 image_origins table exists
         ]
         pg_db.init_schema()
 
@@ -1331,16 +1332,25 @@ class TestRetryFailedTasksIntegration:
             self._cleanup_test_data(integration_pg_db, [test_url])
 
     def test_update_images_flow(self, integration_pg_db, integration_crawler, tmp_path):
-        """update_images(article_urls=..., force=True) downloads, saves and applies."""
+        """update_images(article_urls=..., force=True) downloads into image_origins
+        and leaves news_articles.content untouched."""
         import tempfile
+        from pathlib import Path
+        from news.image_urls import image_url_hash
         from storage.files import LocalStorage
 
         article_url = "https://example.com/test-image-article"
         image_url = "https://www.python.org/static/img/python-logo.png"
+        image_hash = image_url_hash(image_url)
 
         try:
             with integration_pg_db.get_conn() as conn:
                 with conn.cursor() as cur:
+                    cur.execute(
+                        "DELETE FROM news_articles WHERE url = %s", (article_url,))
+                    cur.execute(
+                        "DELETE FROM image_origins WHERE original_url_hash = %s",
+                        (image_hash,))
                     cur.execute(
                         """INSERT INTO news_articles
                            (source_id, source_name, source_type, tier, url,
@@ -1359,22 +1369,31 @@ class TestRetryFailedTasksIntegration:
                 result = integration_crawler.update_images(
                     article_urls=[article_url], force=True,
                     image_storage=LocalStorage(td))
-            assert result["downloaded"] >= 1 and result["applied"] >= 1, result
+                assert result["downloaded"] >= 1 and result["applied"] >= 1, result
 
+                with integration_pg_db.get_conn() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "SELECT content FROM news_articles WHERE url = %s",
+                            (article_url,),
+                        )
+                        row = cur.fetchone()
+                        cur.execute(
+                            "SELECT storage_key FROM image_origins "
+                            "WHERE original_url_hash = %s",
+                            (image_hash,),
+                        )
+                        origin = cur.fetchone()
+                assert row is not None, "Article should exist"
+                assert row[0] == f"![img]({image_url})", (
+                    "Image download must not rewrite article content")
+                assert origin is not None and origin[0], (
+                    "image_origins.storage_key should be populated")
+                assert (Path(td) / origin[0]).is_file()
+        finally:
             with integration_pg_db.get_conn() as conn:
                 with conn.cursor() as cur:
                     cur.execute(
-                        "SELECT content FROM news_articles WHERE url = %s",
-                        (article_url,),
-                    )
-                    row = cur.fetchone()
-            assert row is not None, "Article should exist"
-            updated_content = row[0]
-            assert "images/" in updated_content, (
-                "Content should contain local image path after update"
-            )
-            assert image_url not in updated_content, (
-                "Original image URL should have been replaced"
-            )
-        finally:
+                        "DELETE FROM image_origins WHERE original_url_hash = %s",
+                        (image_hash,))
             self._cleanup_test_data(integration_pg_db, [article_url, image_url])

@@ -185,6 +185,7 @@ def test_update_images_stopped_before_start_is_noop(monkeypatch):
     assert res == {"scanned": 0, "downloaded": 0, "failed": 0, "applied": 0}
     assert fake.requests == []
     pg.get_pending_failures.assert_not_called()
+    pg.get_pending_image_origins.assert_not_called()
     pg.get_conn.assert_not_called()
 
 

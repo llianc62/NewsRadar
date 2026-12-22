@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import queue
 import re
@@ -27,7 +28,9 @@ from concurrent.futures import Future
 
 from news.parser import registry as parser
 from news.parser.quality import is_valid_media_url, strip_fenced_blocks
-from news.image_urls import extract_remote_image_urls
+from news.image_urls import (
+    extract_remote_image_urls, normalize_image_url, image_url_hash,
+)
 from news.models import NewsData, NewsItem
 from news.downloader import (
     DownloadRequest, DownloadResponse, Downloader,
@@ -38,6 +41,8 @@ from utils import (
     format_date_today, format_datetime_now, format_time_now, sanitize_filename,
     get_configured_time, clean_url,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def _item_get(item: Any, key: str, default: Any = None) -> Any:
@@ -1501,15 +1506,49 @@ class Crawler:
                 state["pending"] -= 1
                 cond.notify_all()
 
+    def _reconcile_image_origins(self, pg: Any, storage: FileStorage) -> int:
+        """Reset storage_key to NULL for mapped rows whose object is gone."""
+        list_keys = getattr(storage, "list_all_keys", None)
+        if not callable(list_keys):
+            logger.warning(
+                "Image reconcile skipped: storage %s has no list_all_keys",
+                type(storage).__name__)
+            return 0
+        try:
+            keys = list_keys("news/")
+        except Exception as e:
+            logger.warning("Image reconcile skipped: listing failed: %s", e)
+            return 0
+        if keys is None:
+            logger.warning("Image reconcile skipped: S3 listing failed")
+            return 0
+        existing = {k for k in keys if "/images/" in k}
+        try:
+            mapped = pg.list_mapped_image_origins() or []
+        except Exception as e:
+            logger.warning("Image reconcile skipped: mapped lookup failed: %s", e)
+            return 0
+        missing = [h for h, key in mapped if key not in existing]
+        if not missing:
+            return 0
+        try:
+            cleared = pg.clear_missing_image_origins(missing)
+        except Exception as e:
+            logger.warning("Image reconcile failed: clear error: %s", e)
+            return 0
+        logger.warning(
+            "Image reconcile: reset %d image_origins row(s) with missing objects",
+            cleared)
+        return cleared
+
     def update_images(
         self,
         article_urls: Optional[Sequence[str]] = None,
         force: bool = False,
         image_storage: Optional[FileStorage] = None,
     ) -> dict:
-        """Lazy image update pipeline: scan recent articles' remote image URLs,
-        download each URL once per (storage, target_dir, url), save it under
-        ``news/{D}/images/``, then apply per-article replacements at batch end."""
+        """Consume the ``image_origins`` queue: reconcile S3, download pending
+        rows, update ``storage_key``. Never modifies ``news_articles``."""
         empty = {"scanned": 0, "downloaded": 0, "failed": 0, "applied": 0}
         if not self.download_images or self._stopping():
             return empty
@@ -1517,124 +1556,204 @@ class Crawler:
         try:
             pg = self._get_pg_db()
         except Exception as e:
-            print(f"[Crawler] Image update: PG unavailable: {e}")
+            logger.warning("Image update: PG unavailable: %s", e)
             return empty
 
         tz = self._config.get("app", {}).get("timezone", "Asia/Shanghai")
         now = get_configured_time(tz)
-        today_target_dir = f"news/{now.strftime('%Y-%m-%d')}/images"
+        target_dir = f"news/{now.strftime('%Y-%m-%d')}/images"
         storage = (
             image_storage if image_storage is not None
             else self._resource_storage
         )
-        filter_urls: Optional[List[str]] = None
-        if article_urls is not None:
-            filter_urls = [clean_url(u) for u in article_urls if u]
+        scoped = article_urls is not None
+        candidates: Dict[str, dict] = {}
 
-        jobs_by_url: Dict[str, dict] = {}
-        failure_urls: set = set()
-        if not (filter_urls is not None and force):
+        if scoped:
+            filter_urls = [clean_url(u) for u in article_urls if u]
+            try:
+                article_rows = pg.get_article_contents_by_urls(filter_urls) or []
+            except Exception as e:
+                logger.warning("Image update: article lookup failed: %s", e)
+                return empty
+            items: List[Tuple[str, str]] = []
+            hashes: List[str] = []
+            seen_hashes: set = set()
+            for article_url, content in article_rows:
+                for raw in extract_remote_image_urls(content or ""):
+                    items.append((raw, article_url or ""))
+                    canonical = normalize_image_url(raw)
+                    if not canonical:
+                        continue
+                    h = image_url_hash(canonical)
+                    if h not in seen_hashes:
+                        seen_hashes.add(h)
+                        hashes.append(h)
+            if items:
+                try:
+                    pg.record_image_urls(items)
+                except Exception as e:
+                    logger.warning("Image update: register failed: %s", e)
+                    return empty
+            if not hashes:
+                return empty
+            try:
+                origin_rows = pg.get_image_origins_by_hashes(sorted(hashes)) or []
+            except Exception as e:
+                logger.warning("Image update: origin lookup failed: %s", e)
+                return empty
+            for row in origin_rows:
+                if not force and row.get("storage_key"):
+                    continue
+                h = row.get("original_url_hash") or ""
+                url = row.get("original_url") or ""
+                if not h or not url:
+                    continue
+                candidates[h] = {
+                    "hash": h,
+                    "original_url": url,
+                    "referer": row.get("referer") or "",
+                    "due_ids": set(),
+                    "failure_ids": set(),
+                    "url": url,
+                    "target_dir": target_dir,
+                }
+        else:
+            if force:
+                logger.warning(
+                    "Image update: force is ignored on full cycles")
+            self._reconcile_image_origins(pg, storage)
+
             try:
                 due_tasks = pg.get_pending_failures(
-                    task_type="image_download",
+                    "image_download",
                     limit=self.retry_batch_size,
                     backoff_base_minutes=self.retry_backoff_base_minutes,
                 ) or []
             except Exception as e:
-                print(f"[Crawler] Image update: claim failures error: {e}")
+                logger.warning("Image update: claim failures error: %s", e)
                 due_tasks = []
+            try:
+                failure_rows = pg.list_failure_contexts("image_download") or []
+            except Exception as e:
+                logger.warning("Image update: list failure contexts error: %s", e)
+                failure_rows = []
+
+            failure_ids_by_norm: Dict[str, set] = {}
+            valid_failure_norms: set = set()
+            for fr in failure_rows:
+                ctx = fr.get("context") or {}
+                norm = normalize_image_url(ctx.get("url") or "")
+                if not norm or not is_valid_media_url(norm):
+                    continue
+                failure_ids_by_norm.setdefault(norm, set()).add(fr["id"])
+                valid_failure_norms.add(norm)
+
+            due_ids_by_norm: Dict[str, set] = {}
             for task in due_tasks:
                 ctx = task.get("context") or {}
-                url = ctx.get("url", "") or ""
-                if not url or not self._is_candidate_image_url(url):
+                norm = normalize_image_url(ctx.get("url") or "")
+                if not norm or not is_valid_media_url(norm):
                     try:
                         pg.mark_failure_completed(task["id"])
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        logger.warning(
+                            "Image update: mark invalid failure completed error: %s", e)
                     continue
-                jobs_by_url[url] = {
-                    "task_id": task["id"],
-                    "target_dir": ctx.get("target_dir", "") or "",
-                    "article_url": ctx.get("article_url", "") or "",
-                }
+                due_ids_by_norm.setdefault(norm, set()).add(task["id"])
+
             try:
-                failure_urls = set(pg.list_failure_urls("image_download"))
+                pending_rows = pg.get_pending_image_origins() or []
             except Exception as e:
-                print(f"[Crawler] Image update: list failures error: {e}")
-        blocked_urls = failure_urls - set(jobs_by_url.keys())
+                logger.warning("Image update: pending lookup error: %s", e)
+                pending_rows = []
+            pending_by_url: Dict[str, dict] = {}
+            for row in pending_rows:
+                url = row.get("original_url") or ""
+                if not url or not is_valid_media_url(url):
+                    continue
+                pending_by_url[url] = row
 
-        try:
-            rows = self._scan_image_articles(pg, filter_urls)
-        except Exception as e:
-            print(f"[Crawler] Image update scan error (non-fatal): {e}")
-            return empty
+            due_hashes = sorted({image_url_hash(n) for n in due_ids_by_norm})
+            row_by_hash: Dict[str, dict] = {}
+            if due_hashes:
+                try:
+                    origin_rows = pg.get_image_origins_by_hashes(due_hashes) or []
+                except Exception as e:
+                    logger.warning("Image update: origin lookup error: %s", e)
+                    origin_rows = []
+                row_by_hash = {
+                    r.get("original_url_hash"): r for r in origin_rows
+                    if r.get("original_url_hash")
+                }
 
-        all_urls_seen: set = set()
-        candidates: Dict[str, dict] = {}
-
-        def _entry(url: str) -> dict:
-            entry = candidates.get(url)
-            if entry is None:
-                job = jobs_by_url.get(url)
-                if job is not None:
-                    target_dir = job["target_dir"] or today_target_dir
-                    task_id = job["task_id"]
-                    referer = job["article_url"]
-                else:
-                    target_dir = today_target_dir
-                    task_id = None
-                    referer = ""
-                entry = {
+            def _make_entry(h: str, url: str, referer: str) -> dict:
+                return {
+                    "hash": h,
+                    "original_url": url,
+                    "referer": referer or "",
+                    "due_ids": set(),
+                    "failure_ids": set(),
                     "url": url,
                     "target_dir": target_dir,
-                    "task_id": task_id,
-                    "referer": referer,
-                    "article_ids": set(),
                 }
-                candidates[url] = entry
-            return entry
 
-        for row in rows:
-            try:
-                article_id, article_url, content = row[0], row[1], row[2]
-            except Exception:
-                continue
-            for image_url in self._extract_image_urls(content or ""):
-                image_url = (image_url or "").strip()
-                if not self._is_candidate_image_url(image_url):
-                    continue
-                all_urls_seen.add(image_url)
-                if not force and image_url in blocked_urls:
-                    continue
-                entry = _entry(image_url)
-                entry["article_ids"].add(article_id)
-                if not entry["referer"] and article_url:
-                    entry["referer"] = article_url
+            for norm, ids in due_ids_by_norm.items():
+                norm_hash = image_url_hash(norm)
+                pending_row = pending_by_url.get(norm)
+                if (pending_row is not None
+                        and pending_row.get("storage_key") is None):
+                    entry_hash = (
+                        pending_row.get("original_url_hash") or norm_hash)
+                    entry = _make_entry(
+                        entry_hash, norm, pending_row.get("referer") or "")
+                else:
+                    row = row_by_hash.get(norm_hash)
+                    if row is None:
+                        continue  # no origin row: leave for 7-day cleanup
+                    if row.get("storage_key"):
+                        for tid in sorted(ids):
+                            try:
+                                pg.mark_failure_completed(tid)
+                            except Exception as e:
+                                logger.warning(
+                                    "Image update: mark failure completed error: %s", e)
+                        continue
+                    entry_hash = row.get("original_url_hash") or norm_hash
+                    entry = _make_entry(
+                        entry_hash, norm, row.get("referer") or "")
+                entry["due_ids"] = set(ids)
+                entry["failure_ids"] = set(failure_ids_by_norm.get(norm, set()))
+                candidates[entry_hash] = entry
 
-        if filter_urls is None:
-            for url, job in jobs_by_url.items():
-                all_urls_seen.add(url)
-                entry = _entry(url)
-                if not entry["referer"] and job.get("article_url"):
-                    entry["referer"] = job["article_url"]
+            blocked = valid_failure_norms - set(due_ids_by_norm.keys())
+            for norm, row in pending_by_url.items():
+                if norm in blocked:
+                    continue
+                h = row.get("original_url_hash") or image_url_hash(norm)
+                if h in candidates:
+                    continue
+                entry = _make_entry(h, norm, row.get("referer") or "")
+                entry["failure_ids"] = set(failure_ids_by_norm.get(norm, set()))
+                candidates[h] = entry
 
         if not candidates or self._stopping():
-            return {"scanned": len(all_urls_seen), "downloaded": 0,
+            return {"scanned": len(candidates), "downloaded": 0,
                     "failed": 0, "applied": 0}
 
         try:
             downloader = self._get_image_downloader()
         except Exception as e:
-            print(f"[Crawler] Image update: downloader unavailable: {e}")
-            return {"scanned": len(all_urls_seen), "downloaded": 0,
+            logger.warning("Image update: downloader unavailable: %s", e)
+            return {"scanned": len(candidates), "downloaded": 0,
                     "failed": 0, "applied": 0}
 
         cond = threading.Condition()
         state = {"pending": 0, "cancelled": False}
         key_results: Dict[tuple, dict] = {}
         key_entries: Dict[tuple, dict] = {}
-        for url, entry in candidates.items():
-            key = (id(storage), entry["target_dir"], url)
+        for h, entry in candidates.items():
+            key = (id(storage), entry["target_dir"], entry["original_url"])
             key_entries.setdefault(key, entry)
 
         for key, entry in key_entries.items():
@@ -1646,7 +1765,7 @@ class Crawler:
                 state["pending"] += 1
             try:
                 dl_fut = downloader.submit(DownloadRequest(
-                    url=entry["url"], kind="image",
+                    url=entry["original_url"], kind="image",
                     referer=entry["referer"] or "",
                     priority=PRIORITY_LOW))
             except Exception as e:
@@ -1668,98 +1787,73 @@ class Crawler:
         if cancelled:
             downloaded = sum(
                 1 for r in key_results.values() if r.get("saved_path"))
-            return {"scanned": len(all_urls_seen), "downloaded": downloaded,
+            return {"scanned": len(candidates), "downloaded": downloaded,
                     "failed": 0, "applied": 0}
 
-        saved_by_url: Dict[str, str] = {}
-        failed_error_by_url: Dict[str, str] = {}
-        failed_kind_by_url: Dict[str, str] = {}
+        saved_by_hash: Dict[str, str] = {}
+        failed_by_hash: Dict[str, Tuple[str, str]] = {}
         for key, entry in key_entries.items():
             res = key_results.get(key) or {
                 "saved_path": "", "error": "no result", "stopped": False,
                 "error_kind": "unknown"}
+            h = entry["hash"]
             if res.get("saved_path"):
-                saved_by_url[entry["url"]] = res["saved_path"]
+                saved_by_hash[h] = res["saved_path"]
             else:
-                failed_error_by_url[entry["url"]] = (
-                    res.get("error") or "Image download failed")
-                failed_kind_by_url[entry["url"]] = (
-                    res.get("error_kind") or "unknown")
-        downloaded = len(saved_by_url)
-        failed = len(failed_error_by_url)
-
-        article_mappings: Dict[int, Dict[str, str]] = {}
-        for url, saved_path in saved_by_url.items():
-            entry = candidates.get(url)
-            if entry is None:
-                continue
-            for aid in entry["article_ids"]:
-                article_mappings.setdefault(aid, {})[url] = saved_path
-
-        due_success_urls = [u for u in jobs_by_url if u in saved_by_url]
-        if due_success_urls:
-            due_mapping = {u: saved_by_url[u] for u in due_success_urls}
-            try:
-                ref_ids = pg.find_articles_by_image_urls(due_success_urls)
-            except Exception as e:
-                print(f"[Crawler] find_articles_by_image_urls error: {e}")
-                ref_ids = []
-            for aid in ref_ids or []:
-                mapping = article_mappings.setdefault(aid, {})
-                for u, p in due_mapping.items():
-                    mapping.setdefault(u, p)
+                failed_by_hash[h] = (
+                    res.get("error") or "Image download failed",
+                    res.get("error_kind") or "unknown",
+                )
 
         applied = 0
-        apply_failed_urls: set = set()
-        for article_id, mapping in article_mappings.items():
-            if not mapping:
-                continue
+        for h, saved_path in saved_by_hash.items():
+            entry = candidates[h]
             try:
-                changed = pg.apply_image_updates(article_id, mapping, storage)
-                if changed:
-                    applied += 1
+                ok = pg.set_image_origin_storage_key(h, saved_path)
             except Exception as e:
-                print(f"[Crawler] apply_image_updates error "
-                      f"(article={article_id}): {e}")
-                for u in mapping:
-                    if u in jobs_by_url:
-                        apply_failed_urls.add(u)
+                logger.warning(
+                    "Image update: set storage_key error (%s): %s", h, e)
+                ok = False
+            if not ok:
+                logger.warning(
+                    "Image update: storage_key not written for %s", h)
+                continue
+            applied += 1
+            ids = sorted(entry["due_ids"] | entry["failure_ids"])
+            if ids:
+                try:
+                    pg.mark_failures_completed(ids)
+                except Exception as e:
+                    logger.warning(
+                        "Image update: mark failures completed error: %s", e)
 
-        for url, entry in candidates.items():
-            task_id = entry.get("task_id")
-            if task_id is not None:
-                if url in saved_by_url:
-                    if url in apply_failed_urls:
-                        continue
-                    try:
-                        pg.mark_failure_completed(task_id)
-                    except Exception as e:
-                        print(f"[Crawler] mark_failure_completed error: {e}")
-                else:
+        for h, (error, kind) in failed_by_hash.items():
+            entry = candidates[h]
+            if entry["due_ids"]:
+                for tid in sorted(entry["due_ids"]):
                     try:
                         pg.mark_failure_retried(
-                            task_id,
-                            error=failed_error_by_url.get(
-                                url, "Image download failed"),
-                            error_kind=failed_kind_by_url.get(url, "unknown"))
+                            tid, error=error, error_kind=kind)
                     except Exception as e:
-                        print(f"[Crawler] mark_failure_retried error: {e}")
-            elif url not in saved_by_url:
+                        logger.warning(
+                            "Image update: mark failure retried error: %s", e)
+            elif not entry["failure_ids"]:
                 context = {
-                    "url": url,
-                    "target_dir": entry["target_dir"],
+                    "url": entry["original_url"],
                     "article_url": entry["referer"],
-                    "error": failed_error_by_url.get(
-                        url, "Image download failed"),
-                    "error_kind": failed_kind_by_url.get(url, "unknown"),
+                    "target_dir": entry["target_dir"],
+                    "error": error,
+                    "error_kind": kind,
                 }
                 try:
-                    pg.record_failure("image_download", context, self.max_retry)
+                    pg.record_failure(
+                        "image_download", context, self.max_retry)
                 except Exception as e:
-                    print(f"[Crawler] record image failure error: {e}")
+                    logger.warning(
+                        "Image update: record image failure error: %s", e)
 
-        return {"scanned": len(all_urls_seen), "downloaded": downloaded,
-                "failed": failed, "applied": applied}
+        return {"scanned": len(candidates), "downloaded": len(saved_by_hash),
+                "failed": len(failed_by_hash), "applied": applied}
 
     def _backfill_missing_content_failures(
         self, pg: Any,
