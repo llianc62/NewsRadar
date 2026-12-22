@@ -758,3 +758,31 @@ def test_fetch_with_local_images_failure_writes_no_failure_record(monkeypatch):
     assert pg.recorded == [] and pg.retried == []
     assert storage.saved == {}
     c.stop()
+
+
+def test_update_images_full_cycle_leaves_article_content_timestamps_hash_unchanged(monkeypatch):
+    url = "https://cdn/x.jpg"
+    h = image_url_hash(url)
+    article = {
+        "content": f"![x]({url})",
+        "updated_at": "2026-12-22T10:00:00+08:00",
+        "content_hash": "a" * 64,
+    }
+    snapshot = dict(article)
+
+    class ArticlePg(FakeImagePg):
+        def _mutate(self, *a, **k):
+            article.update(content="rewritten", updated_at="now", content_hash="b")
+
+        apply_image_updates = update_article_content = update_article_full = _mutate
+
+    pg = ArticlePg(pending=[{
+        "original_url_hash": h, "original_url": url,
+        "referer": "https://e/1"}])
+    c = _crawler(pg)
+    monkeypatch.setattr(c, "_get_image_downloader",
+                        lambda: FakeImageDownloader({url: _ok()}))
+    res = c.update_images(image_storage=RecordingStorage())
+    assert res == {"scanned": 1, "downloaded": 1, "failed": 0, "applied": 1}
+    assert article == snapshot
+    c.stop()
