@@ -314,6 +314,7 @@ storage:
     region: ""
   resource:
     endpoint_url: ""
+    public_endpoint_url: ""
     bucket_name: ""
     access_key_id: ""
     secret_access_key: ""

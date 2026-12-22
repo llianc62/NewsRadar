@@ -48,12 +48,10 @@ class S3Client:
         secret_access_key: str,
         region: str = "",
         max_connections: int = 8,
+        public_endpoint_url: str = "",
     ):
 
-        # Normalize endpoint URL — boto3 requires a scheme
-        endpoint_url = endpoint_url.strip()
-        if not endpoint_url.startswith(("http://", "https://")):
-            endpoint_url = f"https://{endpoint_url}"
+        endpoint_url = self._normalize_endpoint(endpoint_url)
 
         self.endpoint_url = endpoint_url
         self.bucket_name = bucket_name
@@ -66,6 +64,46 @@ class S3Client:
         )
         signature_version = "s3" if use_sigv2 else "s3v4"
 
+        self._client = self._build_client(
+            endpoint_url, access_key_id, secret_access_key, region,
+            max_connections, signature_version,
+        )
+
+        public_endpoint_url = self._normalize_endpoint(public_endpoint_url)
+        # signature_version 按内部 endpoint 判定后复用；内部 http + public https 混合部署是已知边界，本次不改行为。
+        if public_endpoint_url and public_endpoint_url != endpoint_url:
+            self._presign_client = self._build_client(
+                public_endpoint_url, access_key_id, secret_access_key, region,
+                max_connections, signature_version,
+            )
+        else:
+            self._presign_client = self._client
+
+        logger.info(
+            "S3Client ready, bucket=%s, signature=%s",
+            bucket_name, signature_version,
+        )
+        self._ensure_bucket()
+
+    @staticmethod
+    def _normalize_endpoint(endpoint_url: str) -> str:
+        """Strip and ensure a scheme — boto3 requires one."""
+        endpoint_url = endpoint_url.strip()
+        if not endpoint_url:
+            return ""
+        if not endpoint_url.startswith(("http://", "https://")):
+            endpoint_url = f"https://{endpoint_url}"
+        return endpoint_url
+
+    def _build_client(
+        self,
+        endpoint_url: str,
+        access_key_id: str,
+        secret_access_key: str,
+        region: str,
+        max_connections: int,
+        signature_version: str,
+    ):
         # 本地 MinIO 不走 shell 代理：代理会拦走 loopback 请求（head_bucket 500）
         is_local = urlsplit(endpoint_url).hostname in (
             "localhost", "127.0.0.1", "0.0.0.0", "::1",
@@ -86,12 +124,7 @@ class S3Client:
         if region:
             client_kwargs["region_name"] = region
 
-        self._client = boto3.client("s3", **client_kwargs)
-        logger.info(
-            "S3Client ready, bucket=%s, signature=%s",
-            bucket_name, signature_version,
-        )
-        self._ensure_bucket()
+        return boto3.client("s3", **client_kwargs)
 
     # ── Bucket lifecycle ───────────────────────────────────────────────
 
@@ -277,7 +310,7 @@ class S3Client:
             Presigned URL string, or None on failure.
         """
         try:
-            return self._client.generate_presigned_url(
+            return self._presign_client.generate_presigned_url(
                 "get_object",
                 Params={"Bucket": self.bucket_name, "Key": key},
                 ExpiresIn=expires_in,
@@ -315,4 +348,5 @@ class S3Client:
             **vals,
             region=config.get("region", ""),
             max_connections=config.get("max_connections", 8),
+            public_endpoint_url=config.get("public_endpoint_url", ""),
         )
