@@ -599,9 +599,9 @@ function triggerSync() {
     });
 }
 
-// ── Auto refresh：每 5 分钟重载，保留滚动位置（URL query 原样保留，筛选不丢） ──
+// ── Auto refresh：每 30 分钟重载，保留滚动位置（URL query 原样保留，筛选不丢） ──
 (function() {
-  var INTERVAL_MS = 5 * 60 * 1000;
+  var INTERVAL_MS = 30 * 60 * 1000;
   var SCROLL_KEY = 'hot-news-scroll';
   var cards = document.querySelector('.content-cards');
 
