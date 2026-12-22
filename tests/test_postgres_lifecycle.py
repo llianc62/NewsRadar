@@ -89,6 +89,7 @@ class TestInitSchema:
             [False],   # migration 011: embedding column not yet added
             [False],   # migration 011: unique constraint not yet added
             [False],   # migration 011: extract cursor not yet seeded
+            [True],    # migration 012: image_origins table exists
         ]
 
         pg_unconnected.init_schema()
@@ -117,6 +118,7 @@ class TestInitSchema:
             [True],   # migration 011: embedding column already exists
             [True],   # migration 011: unique constraint already exists
             [True],   # migration 011: extract cursor already seeded
+            [True],   # migration 012: image_origins table exists
         ]
 
         pg_unconnected.init_schema()
@@ -161,8 +163,21 @@ class TestRunMigrations:
             [True],   # migration 011: embedding column already exists
             [True],   # migration 011: unique constraint already exists
             [True],   # migration 011: extract cursor already seeded
+            [True],   # migration 012: image_origins table exists
         ]
         return mock_cursor
+
+
+    def test_migration_012_creates_image_origins_when_missing(self, pg_unconnected):
+        mock_cur = self._setup_pg_for_migration(pg_unconnected, True, True)
+        side = list(mock_cur.fetchone.side_effect)
+        side[-1] = [False]
+        mock_cur.fetchone.side_effect = side
+        pg_unconnected._run_migrations()
+        executes = [str(c[0][0]) for c in mock_cur.execute.call_args_list]
+        assert any("CREATE TABLE IF NOT EXISTS image_origins" in s for s in executes)
+        assert any("idx_image_origins_pending" in s for s in executes)
+        assert any("idx_image_origins_storage_key" in s for s in executes)
 
     def test_migration_001_skips_when_content_present(self, pg_unconnected):
         mock_cur = self._setup_pg_for_migration(pg_unconnected, True, True)
@@ -227,7 +242,7 @@ class TestRunMigrations:
         mock_cur2 = MagicMock()
         mock_cur2.fetchone.side_effect = [
             [True], [True], [True], [True], ["jsonb"], [False], [True],
-            [True], [True], [True], [True],
+            [True], [True], [True], [True], [True],
         ]
         pg_unconnected._pool.getconn.return_value.cursor.return_value.__enter__.return_value = mock_cur2
 
