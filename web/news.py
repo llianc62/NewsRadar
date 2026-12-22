@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import time
 from datetime import date as date_type
@@ -28,6 +29,12 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from news.crawler import OutputStyle
+from news.image_urls import (
+    extract_remote_image_urls,
+    image_url_hash,
+    normalize_image_url,
+    replace_remote_image_urls,
+)
 from web.config import render_template
 from news.constants import (
     SENTIMENT_NEGATIVE_THRESHOLD,
@@ -40,6 +47,7 @@ from storage.files import FileStorage, LocalStorage, S3Storage
 from utils import format_date_today, clean_url
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
@@ -87,6 +95,42 @@ def _resolve_image_paths(content: str, updated_at) -> str:
 
     content = _MD_IMG_TARGET_RE.sub(_md_sub, content)
     return _HTML_IMG_SRC_RE.sub(_html_sub, content)
+
+
+def _apply_image_origin_map(content: str, db: Any) -> str:
+    """Replace remote image URLs with ``/media/{storage_key}`` when mapped.
+
+    Only image target positions are touched; unmapped URLs stay remote.
+    Any lookup failure degrades to the original content.
+    """
+    if not content:
+        return content
+    raws = extract_remote_image_urls(content)
+    if not raws:
+        return content
+    hash_by_raw = {}
+    for raw in raws:
+        canonical = normalize_image_url(raw)
+        if canonical:
+            hash_by_raw[raw] = image_url_hash(canonical)
+    if not hash_by_raw:
+        return content
+    hashes = sorted(set(hash_by_raw.values()))
+    try:
+        local_keys = db.get_image_local_keys(hashes)
+    except Exception as e:
+        logger.warning(
+            "image_origins lookup failed, keeping remote image URLs: %s", e)
+        return content
+    if not local_keys:
+        return content
+    replacements = {
+        raw: f"/media/{local_keys[h]}"
+        for raw, h in hash_by_raw.items() if h in local_keys
+    }
+    if not replacements:
+        return content
+    return replace_remote_image_urls(content, replacements)
 
 
 def _remove_filter(request: Request, key: str, value: Optional[str] = None) -> str:
@@ -442,6 +486,7 @@ async def news_detail(request: Request, article_id: int):
         return HTMLResponse("<h1>404 Not Found</h1>", status_code=404)
     if article.get("content"):
         article["content"] = re.sub(r"^# .+?\n\n?", "", article["content"], count=1)
+        article["content"] = _apply_image_origin_map(article["content"], db)
         article["content"] = _resolve_image_paths(
             article["content"], article.get("updated_at"),
         )
