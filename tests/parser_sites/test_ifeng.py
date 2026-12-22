@@ -108,3 +108,65 @@ class TestIfengParserFixtures:
         result = parser.parse(html)
         assert result is not None
         assert result["tags"] == []
+
+
+VIDEO_PAGE_HTML = """<!doctype html><html><head>
+<title>测试视频_凤凰网视频_凤凰网</title>
+<meta name="description" content="测试视频">
+<script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"VideoObject","name":"测试视频","description":"测试视频","contentUrl":"https://video19.ifeng.com/video09/2026/12/22/p1.mp4","thumbnailUrl":"https://x0.ifengimg.com/thumb.jpg","duration":"PT27S","keywords":["法军","视频测试"],"uploadDate":"2026-12-22T20:36:39+08:00"}]}</script>
+<script>var bj_config = {x: 1};</script>
+</head><body><nav><a href="//www.ifeng.com/">首页</a></nav>
+<main><article><h1>测试视频</h1><img src="https://x0.ifengimg.com/thumb.jpg" alt="测试视频"><p>00:27</p></article></main>
+<footer>凤凰新媒体介绍</footer></body></html>"""
+
+
+class TestIfengParserVideoPage:
+    """v.ifeng.com video pages extract JSON-LD VideoObject into clean markdown."""
+
+    def test_video_page_builds_clean_markdown(self):
+        result = IfengParser().parse(
+            VIDEO_PAGE_HTML, url="https://v.ifeng.com/c/8z3eKbkyG6Q"
+        )
+        assert result is not None
+        md = result["markdown"]
+        assert "# 测试视频" in md
+        assert "[视频](https://video19.ifeng.com/video09/2026/12/22/p1.mp4)" in md
+        assert "![测试视频](https://x0.ifengimg.com/thumb.jpg)" in md
+        assert "bj_config" not in md
+        assert "@context" not in md
+        assert "首页" not in md
+        assert "凤凰新媒体介绍" not in md
+        assert result["tags"] == ["法军", "视频测试"]
+        assert result["quality"]["hard_fail"] is False
+
+    def test_video_description_included_when_different_from_name(self):
+        html = VIDEO_PAGE_HTML.replace(
+            '"description":"测试视频"', '"description":"一段视频简介"'
+        )
+        result = IfengParser().parse(html, url="https://v.ifeng.com/c/8z3eKbkyG6Q")
+        assert result is not None
+        assert "一段视频简介" in result["markdown"]
+
+    def test_video_without_content_url_falls_back(self):
+        html = VIDEO_PAGE_HTML.replace(
+            '"contentUrl":"https://video19.ifeng.com/video09/2026/12/22/p1.mp4",', ""
+        )
+        result = IfengParser().parse(html, url="https://v.ifeng.com/c/8z3eKbkyG6Q")
+        assert result is not None
+        assert "测试视频" in result["markdown"]
+        assert "bj_config" not in result["markdown"]
+
+    def test_video_keywords_missing_or_not_list_gives_empty_tags(self):
+        html = VIDEO_PAGE_HTML.replace('"keywords":["法军","视频测试"],', "")
+        result = IfengParser().parse(html, url="https://v.ifeng.com/c/8z3eKbkyG6Q")
+        assert result is not None
+        assert "[视频](https://video19.ifeng.com/video09/2026/12/22/p1.mp4)" in result["markdown"]
+        assert result["tags"] == []
+
+    def test_video_object_ignored_on_non_vifeng_host(self):
+        result = IfengParser().parse(
+            VIDEO_PAGE_HTML, url="https://news.ifeng.com/c/8yeurMwjtdd"
+        )
+        assert result is not None
+        assert "# 测试视频" in result["markdown"]
+        assert "video19.ifeng.com" not in result["markdown"]

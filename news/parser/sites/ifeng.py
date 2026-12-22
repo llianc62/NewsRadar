@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import html as html_lib
+import json
 from typing import Any, Dict, Optional
+from urllib.parse import urlparse
 
 from lxml import html as lxml_html
 
-from news.parser.parser import HtmlParser
+from news.parser.parser import HtmlParser, split_keyword_tags
 
 
 class IfengParser(HtmlParser):
@@ -38,7 +41,63 @@ class IfengParser(HtmlParser):
         # 元数据改从原始 HTML 提取后，tags 仍取剔除 meta keywords 的来源，
         # 否则站点标识会污染 tags（_preprocess 的清理不再影响元数据）。
         tags = self._extract_metadata(self._preprocess(html, url), url)["tags"]
+        try:
+            tree = lxml_html.fromstring(html)
+        except Exception:
+            return html, {"tags": tags}
+
+        host = (urlparse(url).hostname or "").lower()
+        if host == "v.ifeng.com" or host.endswith(".v.ifeng.com"):
+            video = self._video_object(tree)
+            if video is not None:
+                keywords = video.get("keywords")
+                kw_tags = (
+                    split_keyword_tags(keywords)
+                    if isinstance(keywords, list)
+                    else []
+                )
+                return self._video_fragment(video), {"tags": kw_tags}
+
         return html, {"tags": tags}
+
+    @staticmethod
+    def _video_object(tree: lxml_html.HtmlElement) -> Optional[dict]:
+        """返回第一个带 http(s) contentUrl 的 JSON-LD VideoObject 节点。"""
+        for script in tree.xpath("//script"):
+            if "ld+json" not in (script.get("type") or "").lower():
+                continue
+            try:
+                data = json.loads(script.text_content() or "")
+            except Exception:
+                continue
+            nodes = data.get("@graph", [data]) if isinstance(data, dict) else data
+            if isinstance(nodes, dict):
+                nodes = [nodes]
+            if not isinstance(nodes, list):
+                continue
+            for node in nodes:
+                if not isinstance(node, dict) or node.get("@type") != "VideoObject":
+                    continue
+                content_url = node.get("contentUrl")
+                if isinstance(content_url, str) and content_url.strip().lower().startswith(("http://", "https://")):
+                    return node
+        return None
+
+    @staticmethod
+    def _video_fragment(video: dict) -> str:
+        """从 VideoObject 生成干净的 HTML 片段。"""
+        name = (video.get("name") or "").strip()
+        desc = (video.get("description") or "").strip()
+        url = video["contentUrl"].strip()
+        thumb = video.get("thumbnailUrl")
+        thumb = thumb.strip() if isinstance(thumb, str) else ""
+        parts = [f"<h1>{html_lib.escape(name)}</h1>"]
+        if desc and desc != name:
+            parts.append(f"<p>{html_lib.escape(desc)}</p>")
+        parts.append(f'<p><a href="{html_lib.escape(url)}">视频</a></p>')
+        if thumb:
+            parts.append(f'<p><img src="{html_lib.escape(thumb)}" alt="{html_lib.escape(name)}"></p>')
+        return "<article>" + "".join(parts) + "</article>"
 
     # ── _preprocess ─────────────────────────────────────────────────
 
