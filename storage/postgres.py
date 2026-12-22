@@ -14,7 +14,7 @@ import time
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from uuid import uuid4
 
 import psycopg2
@@ -22,8 +22,16 @@ import psycopg2.extras
 from psycopg2.pool import ThreadedConnectionPool
 
 from agent.data import AgentDefinition, AgentKnowledge
+from news.image_urls import (
+    extract_remote_image_urls, normalize_image_url, image_url_hash,
+)
+from news.parser.quality import is_valid_media_url
 
 logger = logging.getLogger(__name__)
+
+
+class ImageOriginRegistrationError(Exception):
+    """Image origin registration failed; rolls back the article write."""
 
 # Detect CJK characters for search routing:
 #   CJK search  → ILIKE + pg_trgm GIN index
@@ -173,12 +181,14 @@ DO UPDATE SET
         updated_at = NOW()
 WHERE (news_articles.content IS NULL OR news_articles.content = '')
   AND EXCLUDED.content IS NOT NULL
-  AND EXCLUDED.content != ''"""
+  AND EXCLUDED.content != ''
+RETURNING url, content"""
 
 _RSS_INSERT_SQL = f"""{_INSERT_PREFIX}
 ON CONFLICT (source_id, guid)
 WHERE source_type = 'rss' AND guid != ''
-DO UPDATE SET {_UPDATE_SET}"""
+DO UPDATE SET {_UPDATE_SET}
+RETURNING source_id, guid, url, content"""
 
 _RSS_INSERT_SKIP_SQL = f"""{_INSERT_PREFIX}
 ON CONFLICT (source_id, guid)
@@ -188,14 +198,15 @@ DO NOTHING"""
 _MANUAL_INSERT_SQL = f"""{_INSERT_PREFIX}
 ON CONFLICT (source_id, url)
 WHERE source_type = 'manual' AND url != ''
-DO UPDATE SET {_UPDATE_SET_OVERWRITE}"""
+DO UPDATE SET {_UPDATE_SET_OVERWRITE}
+RETURNING url, content"""
 
 _MANUAL_INSERT_SKIP_SQL = f"""{_INSERT_PREFIX}
 ON CONFLICT (source_id, url)
 WHERE source_type = 'manual' AND url != ''
 DO NOTHING"""
 
-_FALLBACK_INSERT_SQL = f"{_INSERT_PREFIX}"
+_FALLBACK_INSERT_SQL = f"{_INSERT_PREFIX}\nRETURNING url, content"
 
 # get_recent_news 排序白名单 — ORDER BY 无法参数化，只允许查表取值拼接。
 # 每个子句都以 created_at 收尾作决胜键，保证并列分数时分页顺序确定。
@@ -593,6 +604,34 @@ class PostgreSQL:
                     )
                     conn.commit()
                     print("[DB] Migration complete: memory_extract_cursor seeded.")
+
+                # Migration 012: image_origins table (remote image URL -> local key)
+                cur.execute(
+                    """SELECT EXISTS (SELECT 1 FROM information_schema.tables
+                       WHERE table_schema='public' AND table_name='image_origins')"""
+                )
+                if not cur.fetchone()[0]:
+                    print("[DB] Migrating: creating image_origins table...")
+                    cur.execute(
+                        """CREATE TABLE IF NOT EXISTS image_origins (
+                            original_url_hash CHAR(64) PRIMARY KEY,
+                            original_url      TEXT NOT NULL,
+                            storage_key       TEXT NULL,
+                            referer           TEXT NOT NULL DEFAULT '',
+                            created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                            updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                        )"""
+                    )
+                    cur.execute(
+                        """CREATE INDEX IF NOT EXISTS idx_image_origins_pending
+                           ON image_origins (created_at) WHERE storage_key IS NULL"""
+                    )
+                    cur.execute(
+                        """CREATE INDEX IF NOT EXISTS idx_image_origins_storage_key
+                           ON image_origins (storage_key)"""
+                    )
+                    conn.commit()
+                    print("[DB] Migration complete: image_origins table created.")
 
         finally:
             self._pool.putconn(conn)
@@ -1482,31 +1521,47 @@ class PostgreSQL:
             with conn.cursor() as cur:
                 if hotlist_rows:
                     sql = _HOTLIST_INSERT_SQL  # backfill content only when empty
-                    n, s = self._execute_batch(cur, sql, hotlist_rows)
+                    n, s = self._execute_batch(
+                        cur, sql, hotlist_rows,
+                        on_page_success=lambda c, rows: self._register_rows(
+                            c, "hotlist", rows, {}),
+                    )
                     processed += n
                     skipped += s
 
                 if rss_rows:
-                    sql = (
-                        _RSS_INSERT_SKIP_SQL if skip_existing
-                        else _RSS_INSERT_SQL
-                    )
-                    n, s = self._execute_batch(cur, sql, rss_rows)
+                    if skip_existing:
+                        n, s = self._execute_batch(
+                            cur, _RSS_INSERT_SKIP_SQL, rss_rows)
+                    else:
+                        old_state = self._query_rss_old_content_state(
+                            cur, rss_rows)
+                        n, s = self._execute_batch(
+                            cur, _RSS_INSERT_SQL, rss_rows,
+                            on_page_success=lambda c, rows, st=old_state:
+                                self._register_rows(c, "rss", rows, st),
+                        )
                     processed += n
                     skipped += s
 
                 if manual_rows:
-                    sql = (
-                        _MANUAL_INSERT_SKIP_SQL if skip_existing
-                        else _MANUAL_INSERT_SQL
-                    )
-                    n, s = self._execute_batch(cur, sql, manual_rows)
+                    if skip_existing:
+                        n, s = self._execute_batch(
+                            cur, _MANUAL_INSERT_SKIP_SQL, manual_rows)
+                    else:
+                        n, s = self._execute_batch(
+                            cur, _MANUAL_INSERT_SQL, manual_rows,
+                            on_page_success=lambda c, rows: self._register_rows(
+                                c, "manual", rows, {}),
+                        )
                     processed += n
                     skipped += s
 
                 if fallback_rows:
                     n, s = self._execute_batch(
                         cur, _FALLBACK_INSERT_SQL, fallback_rows,
+                        on_page_success=lambda c, rows: self._register_rows(
+                            c, "fallback", rows, {}),
                     )
                     processed += n
                     skipped += s
@@ -1559,18 +1614,99 @@ class PostgreSQL:
             item.sentiment_score,
         )
 
+    @staticmethod
+    def _query_rss_old_content_state(
+        cur, rows: List[Tuple],
+    ) -> Dict[Tuple[str, str], bool]:
+        """Return ``{(source_id, guid): old_content_is_empty}`` for RSS rows."""
+        source_ids = sorted({r[1] for r in rows if r[1]})
+        guids = sorted({r[9] for r in rows if r[9]})
+        if not source_ids or not guids:
+            return {}
+        cur.execute(
+            """SELECT source_id, guid, content FROM news_articles
+               WHERE source_id = ANY(%s) AND guid = ANY(%s)
+                 AND source_type = 'rss' AND guid != ''""",
+            (source_ids, guids),
+        )
+        return {
+            (r[0], r[1]): (r[2] is None or r[2] == "")
+            for r in cur.fetchall() or []
+        }
+
+    @staticmethod
+    def _origin_registration_contents(
+        partition: str,
+        rows: List[Tuple],
+        old_rss_state: Dict[Tuple[str, str], bool],
+    ) -> List[Tuple[str, str]]:
+        """Return ``(referer, content)`` pairs that wrote content this batch."""
+        if partition == "rss":
+            out: List[Tuple[str, str]] = []
+            for row in rows:
+                source_id, guid, url, content = row[0], row[1], row[2], row[3]
+                old_empty = old_rss_state.get((source_id, guid))
+                if old_empty is False:
+                    continue
+                out.append((url, content))
+            return out
+        if partition in ("hotlist", "manual", "fallback"):
+            return [(row[0], row[1]) for row in rows]
+        return []
+
+    def _register_rows(
+        self,
+        cur,
+        partition: str,
+        rows: List[Tuple],
+        old_rss_state: Dict[Tuple[str, str], bool],
+    ) -> None:
+        """Extract remote image URLs from written rows and register them."""
+        try:
+            items: List[Tuple[str, str]] = []
+            for referer, content in self._origin_registration_contents(
+                partition, rows, old_rss_state,
+            ):
+                for url in extract_remote_image_urls(content or ""):
+                    items.append((url, referer or ""))
+            if not items:
+                return
+            self._insert_image_origins(cur, items)
+        except ImageOriginRegistrationError:
+            raise
+        except Exception as e:
+            raise ImageOriginRegistrationError(str(e)) from e
+
+    def _register_content_urls(
+        self, cur, content: str, referer: str,
+    ) -> None:
+        """Register remote image URLs from one article write."""
+        try:
+            urls = extract_remote_image_urls(content or "")
+            if not urls:
+                return
+            self._insert_image_origins(
+                cur, [(u, referer or "") for u in urls])
+        except ImageOriginRegistrationError:
+            raise
+        except Exception as e:
+            raise ImageOriginRegistrationError(str(e)) from e
+
     def _execute_batch(
         self,
         cur,
         sql: str,
         items: List[Tuple],
         page_size: int = 100,
+        on_page_success: Optional[Callable[[Any, List[Tuple]], None]] = None,
     ) -> Tuple[int, int]:
         """Execute batch INSERT via ``execute_values``.
 
         On batch failure, retries with progressively smaller sub-batches
-        (100 → 10 → 1) with savepoint isolation at the single-row level.
-        This avoids one bad row forcing the entire batch into the slow path.
+        (100 → 10 → 1). Each page is its own transaction (``with conn:``
+        commits on success, rolls back on error). When *on_page_success*
+        is given, the page INSERT uses ``RETURNING`` and the callback runs
+        in the same transaction before commit.
 
         Returns:
             ``(processed, skipped)`` counts.
@@ -1583,6 +1719,7 @@ class PostgreSQL:
             batch = items[i:i + page_size]
             n, s = self._execute_batch_retry(
                 cur, conn, sql, batch, page_size,
+                on_page_success=on_page_success,
             )
             processed += n
             skipped += s
@@ -1596,18 +1733,33 @@ class PostgreSQL:
         sql: str,
         batch: List[Tuple],
         page_size: int,
+        on_page_success: Optional[Callable[[Any, List[Tuple]], None]] = None,
     ) -> Tuple[int, int]:
         """Attempt a batch INSERT; on failure, divide and retry.
 
-        Each attempt wraps the batch in a savepoint (``with conn:``) so
-        a single bad row rolls back only that savepoint — previously
-        inserted rows in the same transaction survive.
+        ``with conn:`` is a whole-transaction commit/rollback (not a
+        savepoint): each successful page commits on exit, and a failed
+        page rolls back entirely before sub-batch retries. A callback
+        error is wrapped as :class:`ImageOriginRegistrationError` and
+        re-raised (never swallowed by the ``psycopg2.Error`` retry path),
+        rolling back the page's article INSERT with it.
         """
         try:
-            with conn:  # savepoint — auto-rolled-back on failure
-                psycopg2.extras.execute_values(
-                    cur, sql, batch, page_size=page_size,
-                )
+            with conn:  # page transaction — commit on exit, rollback on error
+                if on_page_success is not None:
+                    returned = psycopg2.extras.execute_values(
+                        cur, sql, batch, page_size=page_size, fetch=True,
+                    )
+                    try:
+                        on_page_success(cur, returned or [])
+                    except ImageOriginRegistrationError:
+                        raise
+                    except Exception as e:
+                        raise ImageOriginRegistrationError(str(e)) from e
+                else:
+                    psycopg2.extras.execute_values(
+                        cur, sql, batch, page_size=page_size,
+                    )
             return len(batch), 0
         except psycopg2.Error as e:
             if page_size <= 1:
@@ -1615,7 +1767,7 @@ class PostgreSQL:
                 return 0, 1
 
             # Batch failed — divide into smaller sub-batches.
-            # Each sub-batch gets its own savepoint via recursion.
+            # Each sub-batch gets its own page transaction via recursion.
             next_size = max(1, min(10, page_size // 10))
             print(
                 f"[DB] Batch of {len(batch)} failed: {e}"
@@ -1627,6 +1779,7 @@ class PostgreSQL:
                 sub = batch[j:j + next_size]
                 n, s = self._execute_batch_retry(
                     cur, conn, sql, sub, next_size,
+                    on_page_success=on_page_success,
                 )
                 processed += n
                 skipped += s
@@ -2809,10 +2962,18 @@ class PostgreSQL:
         with self.get_conn() as conn:
             with conn.cursor() as cur:
                 cur.execute(
-                    "UPDATE news_articles SET content = %s, updated_at = NOW() WHERE id = %s",
+                    """UPDATE news_articles
+                       SET content = %s, updated_at = NOW()
+                       WHERE id = %s
+                       RETURNING url""",
                     (content, article_id),
                 )
-                return cur.rowcount > 0
+                if cur.rowcount <= 0:
+                    return False
+                row = cur.fetchone()
+                self._register_content_urls(
+                    cur, content, row[0] if row else "")
+                return True
 
     def update_article_full(
         self,
@@ -2858,11 +3019,17 @@ class PostgreSQL:
                            category = COALESCE(NULLIF(%s, ''), category),
                            tags = COALESCE(%s, tags),
                            updated_at = NOW()
-                       WHERE id = %s""",
+                       WHERE id = %s
+                       RETURNING url""",
                     (title, content, published_at, author, summary,
                      category, tags, article_id),
                 )
-                return cur.rowcount > 0
+                if cur.rowcount <= 0:
+                    return False
+                row = cur.fetchone()
+                self._register_content_urls(
+                    cur, content, row[0] if row else "")
+                return True
 
     def delete_news(self, article_id: int) -> bool:
         """Delete an article by ID.
@@ -3182,6 +3349,225 @@ class PostgreSQL:
                     (task_type, list(statuses)),
                 )
                 return {r[0] for r in cur.fetchall() if r[0]}
+
+    # ── Image origins (remote image URL -> local storage key) ──────
+
+    @staticmethod
+    def _insert_image_origins(
+        cur, items: Sequence[Tuple[str, str]],
+    ) -> int:
+        """Normalize/dedupe ``(raw_url, referer)`` and insert pending rows.
+
+        Empty or non-remote items are skipped. Returns inserted row count.
+        """
+        rows: List[Tuple[str, str, str]] = []
+        seen: set = set()
+        for raw_url, referer in items:
+            canonical = normalize_image_url(raw_url)
+            if not canonical or not is_valid_media_url(canonical):
+                continue
+            url_hash = image_url_hash(canonical)
+            if url_hash in seen:
+                continue
+            seen.add(url_hash)
+            rows.append((url_hash, canonical, referer or ""))
+        if not rows:
+            return 0
+        returned = psycopg2.extras.execute_values(
+            cur,
+            """INSERT INTO image_origins
+                   (original_url_hash, original_url, referer)
+               VALUES %s
+               ON CONFLICT (original_url_hash) DO NOTHING
+               RETURNING original_url_hash""",
+            rows,
+            fetch=True,
+        )
+        return len(returned or [])
+
+    def record_image_urls(
+        self, items: Sequence[Tuple[str, str]],
+    ) -> int:
+        """Register remote image URLs as pending (``storage_key IS NULL``)."""
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                return self._insert_image_origins(cur, items)
+
+    def get_image_local_keys(
+        self, url_hashes: Sequence[str],
+    ) -> Dict[str, str]:
+        """Return ``{original_url_hash: storage_key}`` for mapped hashes."""
+        if not url_hashes:
+            return {}
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """SELECT original_url_hash, storage_key FROM image_origins
+                       WHERE original_url_hash = ANY(%s)
+                         AND storage_key IS NOT NULL""",
+                    (list(url_hashes),),
+                )
+                return {r[0]: r[1] for r in cur.fetchall() or []}
+
+    def get_pending_image_origins(self) -> List[Dict[str, Any]]:
+        """Return rows awaiting download (``storage_key IS NULL``)."""
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """SELECT original_url_hash, original_url, referer
+                       FROM image_origins
+                       WHERE storage_key IS NULL
+                       ORDER BY created_at"""
+                )
+                return [
+                    {
+                        "original_url_hash": r[0],
+                        "original_url": r[1],
+                        "referer": r[2],
+                    }
+                    for r in cur.fetchall() or []
+                ]
+
+    def get_image_origins_by_hashes(
+        self, url_hashes: Sequence[str],
+    ) -> List[Dict[str, Any]]:
+        """Return image_origins rows for the given hashes."""
+        if not url_hashes:
+            return []
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """SELECT original_url_hash, original_url, referer,
+                              storage_key
+                       FROM image_origins
+                       WHERE original_url_hash = ANY(%s)""",
+                    (list(url_hashes),),
+                )
+                return [
+                    {
+                        "original_url_hash": r[0],
+                        "original_url": r[1],
+                        "referer": r[2],
+                        "storage_key": r[3],
+                    }
+                    for r in cur.fetchall() or []
+                ]
+
+    def set_image_origin_storage_key(
+        self, url_hash: str, storage_key: str,
+    ) -> bool:
+        """Set storage_key for one origin row; warn on key collision."""
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """SELECT original_url_hash FROM image_origins
+                       WHERE storage_key = %s AND original_url_hash <> %s
+                       LIMIT 1""",
+                    (storage_key, url_hash),
+                )
+                other = cur.fetchone()
+                if other:
+                    logger.warning(
+                        "image_origins storage_key collision: %s already "
+                        "belongs to %s, reassigning to %s",
+                        storage_key, other[0], url_hash,
+                    )
+                cur.execute(
+                    """UPDATE image_origins
+                       SET storage_key = %s, updated_at = NOW()
+                       WHERE original_url_hash = %s""",
+                    (storage_key, url_hash),
+                )
+                return cur.rowcount > 0
+
+    def clear_missing_image_origins(
+        self, url_hashes: Sequence[str],
+    ) -> int:
+        """Reset storage_key to NULL for rows whose S3 object is missing."""
+        if not url_hashes:
+            return 0
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """UPDATE image_origins
+                       SET storage_key=NULL, updated_at=NOW()
+                       WHERE original_url_hash = ANY(%s)
+                         AND storage_key IS NOT NULL""",
+                    (list(url_hashes),),
+                )
+                return cur.rowcount
+
+    def list_mapped_image_origins(self) -> List[Tuple[str, str]]:
+        """Return ``(hash, storage_key)`` for all mapped rows."""
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """SELECT original_url_hash, storage_key
+                       FROM image_origins
+                       WHERE storage_key IS NOT NULL"""
+                )
+                return [(r[0], r[1]) for r in cur.fetchall() or []]
+
+    def get_article_contents_by_urls(
+        self, urls: Sequence[str],
+    ) -> List[Tuple[str, str]]:
+        """Return ``(url, content)`` for articles matching *urls*."""
+        if not urls:
+            return []
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """SELECT url, content FROM news_articles
+                       WHERE url = ANY(%s)""",
+                    (list(urls),),
+                )
+                return [(r[0], r[1]) for r in cur.fetchall() or []]
+
+    def get_article_contents_for_image_seed(
+        self, days: int,
+    ) -> List[Tuple[str, str]]:
+        """Return ``(url, content)`` for recent non-empty articles."""
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """SELECT url, content FROM news_articles
+                       WHERE updated_at >= NOW() - make_interval(days => %s)
+                         AND content IS NOT NULL AND content <> ''""",
+                    (days,),
+                )
+                return [(r[0], r[1]) for r in cur.fetchall() or []]
+
+    def list_failure_contexts(
+        self,
+        task_type: str,
+        statuses: Tuple[str, ...] = ("pending", "failed"),
+    ) -> List[Dict[str, Any]]:
+        """Return ``[{"id", "context"}]`` for failed_tasks of *task_type*."""
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """SELECT id, context FROM failed_tasks
+                       WHERE task_type = %s AND status = ANY(%s)""",
+                    (task_type, list(statuses)),
+                )
+                return [
+                    {"id": r[0], "context": r[1] or {}}
+                    for r in cur.fetchall() or []
+                ]
+
+    def mark_failures_completed(self, task_ids: Sequence[int]) -> None:
+        """Mark pending/failed tasks as completed."""
+        if not task_ids:
+            return
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """UPDATE failed_tasks
+                       SET status = 'completed', updated_at = NOW()
+                       WHERE id = ANY(%s)
+                         AND status IN ('pending','failed')""",
+                    (list(task_ids),),
+                )
 
     def find_articles_by_image_urls(self, urls: List[str]) -> List[int]:
         """Batch variant of :meth:`find_articles_by_image_url`.

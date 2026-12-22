@@ -1,25 +1,28 @@
 # coding=utf-8
-"""Lazy image update pipeline: scan, single-flight, save, apply, stop."""
+"""image_origins queue consumption: reconcile, download, storage_key, scope."""
 
 import re
 import threading
 import time
 from concurrent.futures import Future
-from unittest.mock import MagicMock
 
 from news.crawler import Crawler, OutputStyle
-from news.downloader import DownloadRequest, DownloadResponse
+from news.downloader import DownloadResponse
+from news.image_urls import image_url_hash
 
 CFG = {"app": {"timezone": "Asia/Shanghai"},
        "crawler": {"max_workers": 2, "timeout": 5, "max_retry": 1},
        "storage": {"local": {"data_path": "output"}}}
 
 
-class FakeStorage:
-    def __init__(self, fail_save=False):
+class RecordingStorage:
+    def __init__(self, keys=None, fail_save=False, list_returns_none=False):
         self.saved = {}
         self.save_calls = []
         self.fail_save = fail_save
+        self.keys = list(keys or [])
+        self.list_returns_none = list_returns_none
+        self.list_calls = []
 
     def save(self, data, path, content_type=""):
         self.save_calls.append((path, content_type))
@@ -29,94 +32,109 @@ class FakeStorage:
         return path
 
     def exists(self, key):
+        return key in self.saved or key in self.keys
+
+    def list_all_keys(self, prefix=""):
+        self.list_calls.append(prefix)
+        if self.list_returns_none:
+            return None
+        return list(self.keys)
+
+
+class NoListStorage:
+    def __init__(self):
+        self.saved = {}
+
+    def save(self, data, path, content_type=""):
+        self.saved[path] = data
+        return path
+
+    def exists(self, key):
         return key in self.saved
 
 
-class FakeCursor:
-    def __init__(self, pg):
-        self.pg = pg
-        self._last = ""
+class FakeImagePg:
+    """No article-rewrite or old-scan methods: any legacy call raises."""
 
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *a):
-        return False
-
-    def execute(self, sql, params=None):
-        self.pg.executed.append((sql, params))
-        self._last = sql
-
-    def fetchall(self):
-        if "updated_at >=" in self._last:
-            return list(self.pg.scan_rows)
-        return []
-
-    def fetchone(self):
-        return None
-
-
-class FakeConn:
-    def __init__(self, pg):
-        self.pg = pg
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *a):
-        return False
-
-    def cursor(self):
-        return FakeCursor(self.pg)
-
-
-class FakePg:
-    def __init__(self, scan_rows=None, due=None, failure_urls=None,
-                 find_ids=None, apply_return=True, apply_error_on=None):
-        self.scan_rows = list(scan_rows or [])
+    def __init__(self, pending=None, failure_contexts=None, due=None,
+                 origin_rows=None, mapped=None, article_contents=None,
+                 fail_storage_key_hashes=None, set_key_result=True):
+        self.pending = list(pending or [])
+        self.failure_contexts = list(failure_contexts or [])
         self.due = list(due or [])
-        self.failure_urls = set(failure_urls or set())
-        self.find_ids = list(find_ids or [])
-        self.apply_return = apply_return
-        self.apply_error_on = set(apply_error_on or set())
-        self.executed = []
+        self.origin_rows = list(origin_rows or [])
+        self.mapped = list(mapped or [])
+        self.article_contents = list(article_contents or [])
+        self.fail_storage_key_hashes = set(fail_storage_key_hashes or set())
+        self.set_key_result = set_key_result
         self.pending_calls = []
-        self.find_calls = []
+        self.due_calls = []
+        self.origin_queries = []
+        self.article_calls = []
         self.recorded = []
+        self.recorded_urls = []
         self.retried = []
         self.completed = []
-        self.applications = []
-
-    def get_conn(self):
-        return FakeConn(self)
+        self.bulk_completed = []
+        self.storage_key_updates = []
+        self.cleared = []
+        self.mapped_calls = 0
 
     def get_pending_failures(self, task_type=None, limit=None,
                              backoff_base_minutes=60):
-        self.pending_calls.append((task_type, limit, backoff_base_minutes))
+        self.due_calls.append((task_type, limit, backoff_base_minutes))
         return list(self.due)
 
-    def list_failure_urls(self, task_type, statuses=("pending", "failed")):
-        return set(self.failure_urls)
+    def list_failure_contexts(self, task_type, statuses=("pending", "failed")):
+        return list(self.failure_contexts)
 
-    def find_articles_by_image_urls(self, urls):
-        self.find_calls.append(list(urls))
-        return list(self.find_ids)
+    def get_pending_image_origins(self):
+        self.pending_calls.append(True)
+        return list(self.pending)
 
-    def record_failure(self, task_type, context, max_retry=3):
-        self.recorded.append((task_type, context, max_retry))
-        return len(self.recorded)
+    def get_image_origins_by_hashes(self, hashes):
+        self.origin_queries.append(list(hashes))
+        wanted = set(hashes)
+        return [r for r in self.origin_rows
+                if r.get("original_url_hash") in wanted]
 
-    def mark_failure_retried(self, task_id, error="", error_kind=""):
-        self.retried.append((task_id, error, error_kind))
+    def get_article_contents_by_urls(self, urls):
+        self.article_calls.append(list(urls))
+        wanted = set(urls)
+        return [(u, c) for u, c in self.article_contents if u in wanted]
+
+    def record_image_urls(self, items):
+        self.recorded_urls.extend(items)
+        return len(items)
+
+    def set_image_origin_storage_key(self, url_hash, storage_key):
+        if url_hash in self.fail_storage_key_hashes:
+            raise RuntimeError("set storage key failed")
+        if not self.set_key_result:
+            return False
+        self.storage_key_updates.append((url_hash, storage_key))
+        return True
+
+    def clear_missing_image_origins(self, hashes):
+        self.cleared.append(list(hashes))
+        return len(hashes)
+
+    def list_mapped_image_origins(self):
+        self.mapped_calls += 1
+        return list(self.mapped)
 
     def mark_failure_completed(self, task_id):
         self.completed.append(task_id)
 
-    def apply_image_updates(self, article_id, mapping, image_storage):
-        self.applications.append((article_id, dict(mapping), image_storage))
-        if article_id in self.apply_error_on:
-            raise RuntimeError("apply failed")
-        return self.apply_return
+    def mark_failure_retried(self, task_id, error="", error_kind=""):
+        self.retried.append((task_id, error, error_kind))
+
+    def mark_failures_completed(self, task_ids):
+        self.bulk_completed.append(list(task_ids))
+
+    def record_failure(self, task_type, context, max_retry=3):
+        self.recorded.append((task_type, context, max_retry))
+        return len(self.recorded)
 
 
 class FakeImageDownloader:
@@ -139,8 +157,20 @@ class FakeImageDownloader:
 
 def _crawler(pg, **cfg):
     base = {**CFG, **cfg}
-    c = Crawler(base, pg_db=pg)
-    return c
+    return Crawler(base, pg_db=pg)
+
+
+def _ok():
+    return DownloadResponse(ok=True, content=b"img", content_type="image/jpeg")
+
+
+def _row(url="https://cdn/x.jpg", referer="https://e/1", storage_key=None):
+    return {
+        "original_url_hash": image_url_hash(url),
+        "original_url": url,
+        "referer": referer,
+        "storage_key": storage_key,
+    }
 
 
 def test_web_resolve_anchored_single_pass_idempotent():
@@ -171,266 +201,435 @@ def test_web_resolve_html_src_and_datetime():
 
 
 def test_update_images_disabled_is_noop(monkeypatch):
-    pg = FakePg()
+    pg = FakeImagePg()
     c = _crawler(pg, crawler={"download_images": False})
+    storage = RecordingStorage()
     fake = FakeImageDownloader()
     monkeypatch.setattr(c, "_get_image_downloader", lambda: fake)
-    res = c.update_images()
+    res = c.update_images(image_storage=storage)
     assert res == {"scanned": 0, "downloaded": 0, "failed": 0, "applied": 0}
-    assert pg.executed == [] and pg.pending_calls == []
+    assert pg.pending_calls == [] and pg.due_calls == []
+    assert storage.list_calls == [] and fake.requests == []
+    c.stop()
+
+
+def test_update_images_stopped_before_start_is_noop(monkeypatch):
+    ev = threading.Event()
+    ev.set()
+    pg = FakeImagePg(pending=[_row()])
+    c = Crawler(CFG, pg_db=pg, stop_event=ev)
+    storage = RecordingStorage()
+    fake = FakeImageDownloader()
+    monkeypatch.setattr(c, "_get_image_downloader", lambda: fake)
+    res = c.update_images(image_storage=storage)
+    assert res == {"scanned": 0, "downloaded": 0, "failed": 0, "applied": 0}
+    assert pg.pending_calls == [] and storage.list_calls == []
     assert fake.requests == []
-    c.stop()
 
 
-def test_update_images_same_url_two_articles_single_download_and_save(monkeypatch):
-    pg = FakePg(scan_rows=[
-        (1, "https://e/a1", "![img](https://cdn/x.jpg)", None),
-        (2, "https://e/a2", '<img src="https://cdn/x.jpg">', None),
-    ])
+def test_update_images_pending_row_download_success(monkeypatch):
+    pg = FakeImagePg(pending=[{
+        "original_url_hash": "h1", "original_url": "https://cdn/x.jpg?a=1",
+        "referer": "https://e/a1"}],
+        failure_contexts=[], due=[])
     c = _crawler(pg)
-    storage = FakeStorage()
-    fake = FakeImageDownloader({
-        "https://cdn/x.jpg": DownloadResponse(
-            ok=True, content=b"img-bytes", content_type="image/png"),
-    })
+    storage = RecordingStorage()
+    fake = FakeImageDownloader({"https://cdn/x.jpg?a=1": DownloadResponse(
+        ok=True, content=b"b", content_type="image/png")})
     monkeypatch.setattr(c, "_get_image_downloader", lambda: fake)
     res = c.update_images(image_storage=storage)
-
-    assert len(fake.requests) == 1
-    req = fake.requests[0]
-    assert req.kind == "image" and req.url == "https://cdn/x.jpg"
-    assert req.referer in ("https://e/a1", "https://e/a2")
-    assert len(storage.save_calls) == 1
-    saved_path = next(iter(storage.saved))
-    assert re.match(r"^news/\d{4}-\d{2}-\d{2}/images/x\.jpg$", saved_path)
-    assert storage.saved[saved_path] == b"img-bytes"
-    assert sorted(a[0] for a in pg.applications) == [1, 2]
-    for aid, mapping, st in pg.applications:
-        assert mapping == {"https://cdn/x.jpg": saved_path}
-        assert st is storage
-    assert res == {"scanned": 1, "downloaded": 1, "failed": 0, "applied": 2}
-    assert pg.recorded == [] and pg.retried == [] and pg.completed == []
-    # scan SQL: updated_at window + wide ILIKE prefilter
-    scan_sql, scan_params = pg.executed[0]
-    assert "updated_at >=" in scan_sql
-    assert params_has_days(scan_params, 7)
-    assert scan_sql.count("ILIKE") == 3
-    c.stop()
-
-
-def params_has_days(params, days):
-    return list(params) == [days]
-
-
-def test_update_images_blocked_excludes_unclaimed_but_jobs_win(monkeypatch):
-    due_url = "https://cdn/due.jpg"
-    blocked_url = "https://cdn/blocked.jpg"
-    pg = FakePg(
-        scan_rows=[(1, "https://e/a",
-                    f"![a]({blocked_url}) ![b]({due_url})", None)],
-        due=[{"id": 22, "context": {
-            "url": due_url, "target_dir": "news/2026-12-10/images",
-            "article_url": "https://e/a"}}],
-        failure_urls={blocked_url, due_url},
-    )
-    c = _crawler(pg)
-    storage = FakeStorage()
-    fake = FakeImageDownloader({
-        due_url: DownloadResponse(ok=True, content=b"d",
-                                  content_type="image/jpeg"),
-    })
-    monkeypatch.setattr(c, "_get_image_downloader", lambda: fake)
-    res = c.update_images(image_storage=storage)
-
-    assert [r.url for r in fake.requests] == [due_url]
-    assert pg.pending_calls[0][0] == "image_download"
-    assert res["scanned"] == 2 and res["downloaded"] == 1
-    assert res["failed"] == 0 and res["applied"] == 1
-    saved_path = next(iter(storage.saved))
-    assert saved_path == "news/2026-12-10/images/due.jpg"
-    assert pg.applications[0][1] == {due_url: saved_path}
-    assert pg.completed == [22]
+    assert res == {"scanned": 1, "downloaded": 1, "failed": 0, "applied": 1}
+    assert fake.requests[0].url == "https://cdn/x.jpg?a=1"
+    assert fake.requests[0].referer == "https://e/a1"
+    saved = next(iter(storage.saved))
+    assert pg.storage_key_updates == [("h1", saved)]
+    assert saved.startswith("news/") and "/images/x.jpg" in saved
     assert pg.recorded == [] and pg.retried == []
+    assert pg.completed == [] and pg.bulk_completed == []
     c.stop()
 
 
-def test_update_images_due_task_success_uses_batch_ref_query(monkeypatch):
-    url = "https://cdn/only-due.jpg"
-    pg = FakePg(
-        scan_rows=[],
-        due=[{"id": 40, "context": {
-            "url": url, "target_dir": "news/2026-12-11/images",
-            "article_url": "https://e/old"}}],
-        find_ids=[7],
-    )
+def test_update_images_pending_row_without_referer_sends_empty_referer(monkeypatch):
+    pg = FakeImagePg(pending=[{
+        "original_url_hash": "h1", "original_url": "https://cdn/x.jpg",
+        "referer": ""}])
     c = _crawler(pg)
-    storage = FakeStorage()
-    fake = FakeImageDownloader({
-        url: DownloadResponse(ok=True, content=b"img",
-                              content_type="image/jpeg"),
-    })
+    fake = FakeImageDownloader({"https://cdn/x.jpg": _ok()})
     monkeypatch.setattr(c, "_get_image_downloader", lambda: fake)
-    res = c.update_images(image_storage=storage)
-
-    assert pg.find_calls == [[url]]  # one batch query for due tasks
-    assert pg.applications and pg.applications[0][0] == 7
-    assert pg.applications[0][1] == {
-        url: "news/2026-12-11/images/only-due.jpg"}
-    assert pg.completed == [40]
-    assert res["downloaded"] == 1 and res["applied"] == 1
+    c.update_images(image_storage=RecordingStorage())
+    assert fake.requests[0].referer == ""
     c.stop()
-
-
-def test_update_images_due_task_failure_marks_retried_real_error(monkeypatch):
-    url = "https://cdn/due-fail.jpg"
-    pg = FakePg(
-        scan_rows=[(1, "https://e/a", f"![x]({url})", None)],
-        due=[{"id": 30, "context": {
-            "url": url, "target_dir": "news/2026-12-12/images",
-            "article_url": "https://e/a"}}],
-    )
-    c = _crawler(pg)
-    storage = FakeStorage()
-    fake = FakeImageDownloader({
-        url: DownloadResponse(ok=False, error="HTTP 500", error_kind="http_5xx"),
-    })
-    monkeypatch.setattr(c, "_get_image_downloader", lambda: fake)
-    res = c.update_images(image_storage=storage)
-
-    assert res == {"scanned": 1, "downloaded": 0, "failed": 1, "applied": 0}
-    assert pg.retried == [(30, "HTTP 500", "http_5xx")]
-    assert pg.completed == [] and pg.recorded == []
-    assert pg.applications == []
-    c.stop()
-
-
-def test_update_images_due_task_proxy_error_propagates_kind(monkeypatch):
-    url = "https://cdn/proxy-fail.jpg"
-    pg = FakePg(
-        scan_rows=[],
-        due=[{"id": 60, "context": {
-            "url": url, "target_dir": "news/2026-12-12/images",
-            "article_url": "https://e/a"}}],
-    )
-    c = _crawler(pg)
-    fake = FakeImageDownloader({
-        url: DownloadResponse(ok=False, error="proxy down",
-                              error_kind="proxy_error"),
-    })
-    monkeypatch.setattr(c, "_get_image_downloader", lambda: fake)
-    res = c.update_images(image_storage=FakeStorage())
-    assert res["failed"] == 1
-    assert pg.retried == [(60, "proxy down", "proxy_error")]
-    c.stop()
-
-
-def test_update_images_apply_failure_keeps_due_task_pending(monkeypatch):
-    url = "https://cdn/apply-fail.jpg"
-    pg = FakePg(
-        scan_rows=[(5, "https://e/a", f"![x]({url})", None)],
-        due=[{"id": 31, "context": {
-            "url": url, "target_dir": "news/2026-12-12/images",
-            "article_url": "https://e/a"}}],
-        find_ids=[5],
-        apply_error_on={5},
-    )
-    c = _crawler(pg)
-    storage = FakeStorage()
-    fake = FakeImageDownloader({
-        url: DownloadResponse(ok=True, content=b"img",
-                              content_type="image/jpeg"),
-    })
-    monkeypatch.setattr(c, "_get_image_downloader", lambda: fake)
-    res = c.update_images(image_storage=storage)
-
-    assert res["downloaded"] == 1 and res["applied"] == 0
-    assert pg.completed == [] and pg.retried == []
-    assert pg.find_calls == [[url]]
-    c.stop()
-
-
-def test_update_images_invalid_placeholder_url_skipped(monkeypatch):
-    pg = FakePg(scan_rows=[(1, "https://e/a", '<img src="article.coverUrl">', None)])
-    c = _crawler(pg); fake = FakeImageDownloader({})
-    monkeypatch.setattr(c, "_get_image_downloader", lambda: fake)
-    res = c.update_images(image_storage=FakeStorage())
-    assert res == {"scanned": 0, "downloaded": 0, "failed": 0, "applied": 0}
-    assert pg.recorded == [] and fake.requests == []
-    c.stop()
-
-
-def test_update_images_due_task_invalid_url_marks_completed(monkeypatch):
-    pg = FakePg(scan_rows=[], due=[{"id": 50, "context": {
-        "url": "article.coverUrl", "target_dir": "news/2026-12-12/images",
-        "article_url": "https://e/a"}}])
-    c = _crawler(pg); fake = FakeImageDownloader({})
-    monkeypatch.setattr(c, "_get_image_downloader", lambda: fake)
-    res = c.update_images(image_storage=FakeStorage())
-    assert res["failed"] == 0 and fake.requests == []
-    assert pg.completed == [50] and pg.retried == []
-    c.stop()
-
-
-def test_extract_image_urls_skips_fenced_code_and_invalid():
-    md = "![](https://x/b.jpg)\n\n```html\n<img src=\"https://x/a.jpg\">\n```\n\n<img src=\"article.coverUrl\">"
-    assert Crawler._extract_image_urls(md) == ["https://x/b.jpg"]
 
 
 def test_update_images_save_failure_records_failure(monkeypatch):
     url = "https://cdn/img.jpg"
-    pg = FakePg(scan_rows=[(1, "https://e/a", f"![x]({url})", None)])
+    pg = FakeImagePg(pending=[{
+        "original_url_hash": "h1", "original_url": url,
+        "referer": "https://e/a"}])
     c = _crawler(pg)
-    storage = FakeStorage(fail_save=True)
-    fake = FakeImageDownloader({
-        url: DownloadResponse(ok=True, content=b"img",
-                              content_type="image/jpeg"),
-    })
+    storage = RecordingStorage(fail_save=True)
+    fake = FakeImageDownloader({url: DownloadResponse(
+        ok=True, content=b"img", content_type="image/jpeg")})
     monkeypatch.setattr(c, "_get_image_downloader", lambda: fake)
     monkeypatch.setattr("news.crawler.time.sleep", lambda s: None)
     res = c.update_images(image_storage=storage)
 
     assert res == {"scanned": 1, "downloaded": 0, "failed": 1, "applied": 0}
-    assert len(storage.save_calls) == 3  # 3 save attempts
+    assert len(storage.save_calls) == 3
     assert pg.recorded and pg.recorded[0][0] == "image_download"
     ctx = pg.recorded[0][1]
     assert ctx["url"] == url and ctx["article_url"] == "https://e/a"
     assert ctx["error_kind"] == "image_save_failed" and ctx["error"]
-    assert pg.completed == [] and pg.applications == []
+    assert ctx["target_dir"].startswith("news/") and ctx["target_dir"].endswith("/images")
+    assert pg.storage_key_updates == [] and pg.completed == []
     c.stop()
 
 
-def test_update_images_due_task_save_failure_marks_image_save_failed(monkeypatch):
-    url = "https://cdn/due-save-fail.jpg"
-    pg = FakePg(
-        scan_rows=[],
-        due=[{"id": 70, "context": {
-            "url": url, "target_dir": "news/2026-12-12/images",
-            "article_url": "https://e/a"}}],
+def test_update_images_download_failure_records_failure(monkeypatch):
+    url = "https://cdn/fail.jpg"
+    pg = FakeImagePg(pending=[{
+        "original_url_hash": "h1", "original_url": url,
+        "referer": "https://e/a"}])
+    c = _crawler(pg)
+    fake = FakeImageDownloader({url: DownloadResponse(
+        ok=False, error="timeout", error_kind="timeout")})
+    monkeypatch.setattr(c, "_get_image_downloader", lambda: fake)
+    res = c.update_images(image_storage=RecordingStorage())
+    assert res == {"scanned": 1, "downloaded": 0, "failed": 1, "applied": 0}
+    ctx = pg.recorded[0][1]
+    assert ctx["url"] == url and ctx["error"] == "timeout"
+    assert ctx["error_kind"] == "timeout"
+    assert pg.storage_key_updates == []
+    c.stop()
+
+
+def test_update_images_success_marks_all_same_url_failures_completed(monkeypatch):
+    url = "https://cdn/x.jpg"
+    h = image_url_hash(url)
+    pg = FakeImagePg(
+        pending=[{"original_url_hash": h, "original_url": url,
+                  "referer": "https://e/1"}],
+        failure_contexts=[
+            {"id": 1, "context": {"url": "//cdn/x.jpg"}},
+            {"id": 2, "context": {"url": url + "#frag"}},
+        ],
+        due=[
+            {"id": 1, "context": {"url": "//cdn/x.jpg"}},
+            {"id": 2, "context": {"url": url + "#frag"}},
+        ],
+        origin_rows=[_row(url, storage_key=None)],
     )
     c = _crawler(pg)
-    storage = FakeStorage(fail_save=True)
-    fake = FakeImageDownloader({
-        url: DownloadResponse(ok=True, content=b"img",
-                              content_type="image/jpeg"),
-    })
+    fake = FakeImageDownloader({url: _ok()})
     monkeypatch.setattr(c, "_get_image_downloader", lambda: fake)
-    monkeypatch.setattr("news.crawler.time.sleep", lambda s: None)
-    res = c.update_images(image_storage=storage)
-
-    assert res["failed"] == 1
-    assert pg.retried and pg.retried[0][0] == 70
-    assert pg.retried[0][2] == "image_save_failed"
-    assert pg.retried[0][1]
-    assert pg.completed == []
+    res = c.update_images(image_storage=RecordingStorage())
+    assert len(fake.requests) == 1 and fake.requests[0].url == url
+    assert pg.bulk_completed == [[1, 2]]
+    assert pg.completed == [] and pg.recorded == [] and pg.retried == []
+    assert res == {"scanned": 1, "downloaded": 1, "failed": 0, "applied": 1}
     c.stop()
 
 
-def test_update_images_stop_does_not_apply(monkeypatch):
+def test_update_images_unnormalized_failure_blocks_pending_until_due(monkeypatch):
+    # Legacy failed_tasks URL (// form) blocks the normalized pending row
+    url = "https://cdn/x.jpg"
+    h = image_url_hash(url)
+    blocked_pg = FakeImagePg(
+        pending=[{"original_url_hash": h, "original_url": url,
+                  "referer": "https://e/1"}],
+        failure_contexts=[{"id": 5, "context": {"url": "//cdn/x.jpg"}}],
+        due=[],
+    )
+    c = _crawler(blocked_pg)
+    fake = FakeImageDownloader({url: _ok()})
+    monkeypatch.setattr(c, "_get_image_downloader", lambda: fake)
+    res = c.update_images(image_storage=RecordingStorage())
+    assert res == {"scanned": 0, "downloaded": 0, "failed": 0, "applied": 0}
+    assert fake.requests == [] and blocked_pg.completed == []
+    c.stop()
+
+    # Once due, it is unblocked and downloads once
+    due_pg = FakeImagePg(
+        pending=[{"original_url_hash": h, "original_url": url,
+                  "referer": "https://e/1"}],
+        failure_contexts=[{"id": 5, "context": {"url": "//cdn/x.jpg"}}],
+        due=[{"id": 5, "context": {"url": "//cdn/x.jpg"}}],
+        origin_rows=[_row(url, storage_key=None)],
+    )
+    c2 = _crawler(due_pg)
+    fake2 = FakeImageDownloader({url: _ok()})
+    monkeypatch.setattr(c2, "_get_image_downloader", lambda: fake2)
+    res2 = c2.update_images(image_storage=RecordingStorage())
+    assert len(fake2.requests) == 1
+    assert res2["downloaded"] == 1 and res2["applied"] == 1
+    assert due_pg.bulk_completed == [[5]]
+    c2.stop()
+
+
+def test_update_images_amp_encoded_failure_blocks_pending(monkeypatch):
+    url = "https://cdn/x.jpg?a=1&b=2"
+    h = image_url_hash(url)
+    pg = FakeImagePg(
+        pending=[{"original_url_hash": h, "original_url": url,
+                  "referer": "https://e/1"}],
+        failure_contexts=[{"id": 6, "context": {
+            "url": "https://cdn/x.jpg?a=1&amp;b=2"}}],
+        due=[],
+    )
+    c = _crawler(pg)
+    fake = FakeImageDownloader({url: _ok()})
+    monkeypatch.setattr(c, "_get_image_downloader", lambda: fake)
+    res = c.update_images(image_storage=RecordingStorage())
+    assert res["scanned"] == 0 and fake.requests == []
+    c.stop()
+
+
+def test_update_images_due_task_row_already_mapped_marks_completed(monkeypatch):
+    url = "https://cdn/x.jpg"
+    h = image_url_hash(url)
+    key = "news/2026-12-22/images/x.jpg"
+    pg = FakeImagePg(
+        pending=[],
+        failure_contexts=[{"id": 9, "context": {"url": url}}],
+        due=[{"id": 9, "context": {"url": url}}],
+        origin_rows=[_row(url, storage_key=key)],
+        mapped=[(h, key)],
+    )
+    c = _crawler(pg)
+    storage = RecordingStorage(keys=[key])
+    fake = FakeImageDownloader({url: _ok()})
+    monkeypatch.setattr(c, "_get_image_downloader", lambda: fake)
+    res = c.update_images(image_storage=storage)
+    assert pg.origin_queries == [[h]]
+    assert pg.completed == [9] and fake.requests == []
+    assert res == {"scanned": 0, "downloaded": 0, "failed": 0, "applied": 0}
+    assert pg.storage_key_updates == []
+    c.stop()
+
+
+def test_update_images_due_task_no_origin_row_is_ignored(monkeypatch):
+    url = "https://cdn/x.jpg"
+    h = image_url_hash(url)
+    pg = FakeImagePg(
+        pending=[],
+        failure_contexts=[{"id": 9, "context": {"url": url}}],
+        due=[{"id": 9, "context": {"url": url}}],
+        origin_rows=[],
+    )
+    c = _crawler(pg)
+    fake = FakeImageDownloader({url: _ok()})
+    monkeypatch.setattr(c, "_get_image_downloader", lambda: fake)
+    res = c.update_images(image_storage=RecordingStorage())
+    assert pg.origin_queries == [[h]]
+    assert fake.requests == [] and pg.completed == []
+    assert pg.recorded == [] and res["scanned"] == 0
+    c.stop()
+
+
+def test_update_images_due_task_invalid_url_marks_completed(monkeypatch):
+    pg = FakeImagePg(due=[{"id": 50, "context": {
+        "url": "article.coverUrl", "target_dir": "news/2026-12-12/images",
+        "article_url": "https://e/a"}}])
+    c = _crawler(pg)
+    fake = FakeImageDownloader({})
+    monkeypatch.setattr(c, "_get_image_downloader", lambda: fake)
+    res = c.update_images(image_storage=RecordingStorage())
+    assert res["failed"] == 0 and fake.requests == []
+    assert pg.completed == [50] and pg.retried == []
+    assert pg.origin_queries == []
+    c.stop()
+
+
+def test_update_images_set_storage_key_failure_not_applied(monkeypatch):
+    url = "https://cdn/x.jpg"
+    h = image_url_hash(url)
+    pg = FakeImagePg(
+        pending=[{"original_url_hash": h, "original_url": url,
+                  "referer": "https://e/1"}],
+        fail_storage_key_hashes={h},
+    )
+    c = _crawler(pg)
+    fake = FakeImageDownloader({url: _ok()})
+    monkeypatch.setattr(c, "_get_image_downloader", lambda: fake)
+    res = c.update_images(image_storage=RecordingStorage())
+    assert res == {"scanned": 1, "downloaded": 1, "failed": 0, "applied": 0}
+    assert pg.storage_key_updates == []
+    assert pg.bulk_completed == [] and pg.completed == []
+    c.stop()
+
+
+def test_update_images_reconcile_missing_then_redownload(monkeypatch):
+    url = "https://cdn/old.jpg"
+    h = image_url_hash(url)
+    old_key = "news/2026-12-20/images/old.jpg"
+    pg = FakeImagePg(
+        pending=[{"original_url_hash": h, "original_url": url,
+                  "referer": "https://e/1"}],
+        mapped=[(h, old_key)],
+    )
+    storage = RecordingStorage(keys=["news/2026-12-20/images/other.jpg"])
+    fake = FakeImageDownloader({url: _ok()})
+    c = _crawler(pg)
+    monkeypatch.setattr(c, "_get_image_downloader", lambda: fake)
+    res = c.update_images(image_storage=storage)
+
+    assert storage.list_calls == ["news/"]
+    assert pg.cleared == [[h]]
+    assert len(fake.requests) == 1 and fake.requests[0].url == url
+    saved = next(iter(storage.saved))
+    assert pg.storage_key_updates == [(h, saved)]
+    assert saved != old_key
+    assert res == {"scanned": 1, "downloaded": 1, "failed": 0, "applied": 1}
+    c.stop()
+
+
+def test_update_images_reconcile_healthy_not_cleared_or_redownloaded(monkeypatch):
+    url = "https://cdn/x.jpg"
+    h = image_url_hash(url)
+    key = "news/2026-12-22/images/x.jpg"
+    pg = FakeImagePg(pending=[], mapped=[(h, key)])
+    storage = RecordingStorage(keys=[key])
+    fake = FakeImageDownloader({url: _ok()})
+    c = _crawler(pg)
+    monkeypatch.setattr(c, "_get_image_downloader", lambda: fake)
+    res = c.update_images(image_storage=storage)
+    assert pg.cleared == [] and fake.requests == []
+    assert res == {"scanned": 0, "downloaded": 0, "failed": 0, "applied": 0}
+    c.stop()
+
+
+def test_update_images_reconcile_list_failure_does_not_clear(monkeypatch):
+    key = "news/2026-12-22/images/x.jpg"
+    pg = FakeImagePg(pending=[], mapped=[("h1", key)])
+    storage = RecordingStorage(list_returns_none=True)
+    fake = FakeImageDownloader()
+    c = _crawler(pg)
+    monkeypatch.setattr(c, "_get_image_downloader", lambda: fake)
+    res = c.update_images(image_storage=storage)
+    assert storage.list_calls == ["news/"]
+    assert pg.cleared == [] and pg.storage_key_updates == []
+    assert res == {"scanned": 0, "downloaded": 0, "failed": 0, "applied": 0}
+    c.stop()
+
+
+def test_update_images_reconcile_skipped_without_list_all_keys(monkeypatch):
+    key = "news/2026-12-22/images/x.jpg"
+    pg = FakeImagePg(pending=[], mapped=[("h1", key)])
+    storage = NoListStorage()
+    fake = FakeImageDownloader()
+    c = _crawler(pg)
+    monkeypatch.setattr(c, "_get_image_downloader", lambda: fake)
+    res = c.update_images(image_storage=storage)
+    assert pg.cleared == [] and pg.mapped_calls == 0
+    assert res == {"scanned": 0, "downloaded": 0, "failed": 0, "applied": 0}
+    c.stop()
+
+
+def test_update_images_full_round_force_is_ignored(monkeypatch, caplog):
+    url = "https://cdn/x.jpg"
+    h = image_url_hash(url)
+    mapped_key = "news/2026-12-22/images/mapped.jpg"
+    pg = FakeImagePg(
+        pending=[{"original_url_hash": h, "original_url": url,
+                  "referer": "https://e/1"}],
+        failure_contexts=[{"id": 5, "context": {"url": url}}],
+        due=[],
+        mapped=[("h_mapped", mapped_key)],
+    )
+    storage = RecordingStorage(keys=[mapped_key])
+    fake = FakeImageDownloader({url: _ok()})
+    c = _crawler(pg)
+    monkeypatch.setattr(c, "_get_image_downloader", lambda: fake)
+    res = c.update_images(force=True, image_storage=storage)
+    assert res == {"scanned": 0, "downloaded": 0, "failed": 0, "applied": 0}
+    assert fake.requests == [] and pg.completed == []
+    assert any("force" in r.message for r in caplog.records)
+    c.stop()
+
+
+def test_update_images_scoped_grab_registers_and_skips_reconcile(monkeypatch):
+    article = "https://e/a"
+    url = "https://cdn/x.jpg"
+    h = image_url_hash(url)
+    old_key = "news/2026-12-21/images/x.jpg"
+    pg = FakeImagePg(
+        article_contents=[(article, "![x](//cdn/x.jpg)")],
+        origin_rows=[_row(url, referer=article, storage_key=old_key)],
+    )
+    storage = RecordingStorage(keys=[])
+    fake = FakeImageDownloader({url: _ok()})
+    c = _crawler(pg)
+    monkeypatch.setattr(c, "_get_image_downloader", lambda: fake)
+    res = c.update_images(
+        article_urls=[article + "?utm_source=x"], force=True,
+        image_storage=storage)
+
+    assert pg.article_calls == [[article]]
+    assert pg.recorded_urls == [("//cdn/x.jpg", article)]
+    assert storage.list_calls == [] and pg.mapped_calls == 0
+    assert pg.due_calls == [] and pg.pending_calls == []
+    assert len(fake.requests) == 1
+    assert fake.requests[0].url == url and fake.requests[0].referer == article
+    saved = next(iter(storage.saved))
+    assert pg.storage_key_updates == [(h, saved)]
+    assert res == {"scanned": 1, "downloaded": 1, "failed": 0, "applied": 1}
+    c.stop()
+
+
+def test_update_images_scoped_without_force_skips_mapped(monkeypatch):
+    article = "https://e/a"
+    url = "https://cdn/x.jpg"
+    pg = FakeImagePg(
+        article_contents=[(article, "![x](//cdn/x.jpg)")],
+        origin_rows=[_row(url, referer=article,
+                          storage_key="news/2026-12-21/images/x.jpg")],
+    )
+    storage = RecordingStorage()
+    fake = FakeImageDownloader({url: _ok()})
+    c = _crawler(pg)
+    monkeypatch.setattr(c, "_get_image_downloader", lambda: fake)
+    res = c.update_images(article_urls=[article], image_storage=storage)
+    assert res == {"scanned": 0, "downloaded": 0, "failed": 0, "applied": 0}
+    assert fake.requests == [] and storage.list_calls == []
+    c.stop()
+
+
+def test_update_images_scoped_no_remote_urls_sends_no_request(monkeypatch):
+    article = "https://e/a"
+    pg = FakeImagePg(article_contents=[(article, "plain text")])
+    storage = RecordingStorage()
+    fake = FakeImageDownloader({})
+    c = _crawler(pg)
+    monkeypatch.setattr(c, "_get_image_downloader", lambda: fake)
+    res = c.update_images(article_urls=[article], image_storage=storage)
+    assert res == {"scanned": 0, "downloaded": 0, "failed": 0, "applied": 0}
+    assert pg.recorded_urls == [] and fake.requests == []
+    assert storage.list_calls == []
+    c.stop()
+
+
+def test_update_images_scoped_article_not_found_sends_no_request(monkeypatch):
+    pg = FakeImagePg(article_contents=[])
+    storage = RecordingStorage()
+    fake = FakeImageDownloader({})
+    c = _crawler(pg)
+    monkeypatch.setattr(c, "_get_image_downloader", lambda: fake)
+    res = c.update_images(
+        article_urls=["https://e/missing"], image_storage=storage)
+    assert res == {"scanned": 0, "downloaded": 0, "failed": 0, "applied": 0}
+    assert fake.requests == [] and storage.list_calls == []
+    c.stop()
+
+
+def test_update_images_stop_does_not_update_mapping(monkeypatch):
     url = "https://cdn/slow.jpg"
-    pg = FakePg(scan_rows=[(1, "https://e/a", f"![x]({url})", None)])
+    h = image_url_hash(url)
+    pg = FakeImagePg(pending=[{
+        "original_url_hash": h, "original_url": url,
+        "referer": "https://e/a"}])
     ev = threading.Event()
     c = Crawler(CFG, pg_db=pg, stop_event=ev)
-    storage = FakeStorage()
+    storage = RecordingStorage()
     fake = FakeImageDownloader()  # future stays pending
     monkeypatch.setattr(c, "_get_image_downloader", lambda: fake)
     result_box = {}
@@ -446,37 +645,18 @@ def test_update_images_stop_does_not_apply(monkeypatch):
     t.join(2)
     assert not t.is_alive()
     assert result_box["res"]["applied"] == 0
-    # late callback after stop is discarded
     fake.futures[url].set_result(
         DownloadResponse(ok=True, content=b"late", content_type="image/jpeg"))
     time.sleep(0.05)
-    assert pg.applications == [] and pg.completed == []
-    assert pg.retried == [] and pg.recorded == []
+    assert pg.storage_key_updates == [] and pg.completed == []
+    assert pg.bulk_completed == [] and pg.retried == [] and pg.recorded == []
     assert storage.saved == {}
     c.stop()
 
 
-def test_update_images_article_urls_force_scans_only_those(monkeypatch):
-    pg = FakePg(scan_rows=[
-        (1, "https://e/a", "![x](https://cdn/x.jpg)", None)])
-    c = _crawler(pg)
-    storage = FakeStorage()
-    fake = FakeImageDownloader({
-        "https://cdn/x.jpg": DownloadResponse(
-            ok=True, content=b"img", content_type="image/jpeg"),
-    })
-    monkeypatch.setattr(c, "_get_image_downloader", lambda: fake)
-    res = c.update_images(
-        article_urls=["https://e/a?utm_source=x"], force=True,
-        image_storage=storage)
-
-    assert res["downloaded"] == 1 and res["applied"] == 1
-    scan_sql, scan_params = pg.executed[0]
-    assert "url = ANY(%s)" in scan_sql
-    assert scan_params[1] == ["https://e/a"]
-    # force + explicit article_urls skips pending-claim/blocked queries
-    assert pg.pending_calls == []
-    c.stop()
+def test_extract_image_urls_skips_fenced_code_and_invalid():
+    md = "![](https://x/b.jpg)\n\n```html\n<img src=\"https://x/a.jpg\">\n```\n\n<img src=\"article.coverUrl\">"
+    assert Crawler._extract_image_urls(md) == ["https://x/b.jpg"]
 
 
 def test_get_image_downloader_config_and_http_channel():
@@ -494,7 +674,7 @@ def test_fetch_with_local_images_replaces_with_relative_paths(monkeypatch):
     from concurrent.futures import Future
     from news.downloader import DownloadResponse
 
-    pg = FakePg()
+    pg = FakeImagePg()
     c = _crawler(pg)
 
     class MainDL:
@@ -519,7 +699,7 @@ def test_fetch_with_local_images_replaces_with_relative_paths(monkeypatch):
             ok=True, content=b"img", content_type="image/png"),
     })
     monkeypatch.setattr(c, "_get_image_downloader", lambda: fake_img)
-    storage = FakeStorage()
+    storage = RecordingStorage()
     persisted = []
     monkeypatch.setattr(c, "persist", lambda item, output_style:
                         persisted.append((item, output_style)))
@@ -541,7 +721,7 @@ def test_fetch_with_local_images_failure_writes_no_failure_record(monkeypatch):
     from concurrent.futures import Future
     from news.downloader import DownloadResponse
 
-    pg = FakePg()
+    pg = FakeImagePg()
     c = _crawler(pg)
 
     class MainDL:
@@ -566,7 +746,7 @@ def test_fetch_with_local_images_failure_writes_no_failure_record(monkeypatch):
             ok=False, error="HTTP 404"),
     })
     monkeypatch.setattr(c, "_get_image_downloader", lambda: fake_img)
-    storage = FakeStorage()
+    storage = RecordingStorage()
     persisted = []
     monkeypatch.setattr(c, "persist", lambda item, output_style:
                         persisted.append(item))
@@ -577,4 +757,32 @@ def test_fetch_with_local_images_failure_writes_no_failure_record(monkeypatch):
     assert persisted[0].content == "![x](https://cdn/fail.png)"
     assert pg.recorded == [] and pg.retried == []
     assert storage.saved == {}
+    c.stop()
+
+
+def test_update_images_full_cycle_leaves_article_content_timestamps_hash_unchanged(monkeypatch):
+    url = "https://cdn/x.jpg"
+    h = image_url_hash(url)
+    article = {
+        "content": f"![x]({url})",
+        "updated_at": "2026-12-22T10:00:00+08:00",
+        "content_hash": "a" * 64,
+    }
+    snapshot = dict(article)
+
+    class ArticlePg(FakeImagePg):
+        def _mutate(self, *a, **k):
+            article.update(content="rewritten", updated_at="now", content_hash="b")
+
+        apply_image_updates = update_article_content = update_article_full = _mutate
+
+    pg = ArticlePg(pending=[{
+        "original_url_hash": h, "original_url": url,
+        "referer": "https://e/1"}])
+    c = _crawler(pg)
+    monkeypatch.setattr(c, "_get_image_downloader",
+                        lambda: FakeImageDownloader({url: _ok()}))
+    res = c.update_images(image_storage=RecordingStorage())
+    assert res == {"scanned": 1, "downloaded": 1, "failed": 0, "applied": 1}
+    assert article == snapshot
     c.stop()

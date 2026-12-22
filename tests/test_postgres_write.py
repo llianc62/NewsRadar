@@ -7,7 +7,7 @@ from tests.conftest_db import capture_sql
 # 工厂函数：构造最小 NewsItem
 def _make_item(source_type="hotlist", url="https://example.com/news/1",
                source_id="src1", guid="", source_name="TestSource", title="Test Title",
-               published_at="2026-06-21T08:00:00+08:00"):
+               published_at="2026-06-21T08:00:00+08:00", content="content"):
     from news.models import NewsItem
     return NewsItem(
         title=title,
@@ -21,7 +21,7 @@ def _make_item(source_type="hotlist", url="https://example.com/news/1",
         ranks=[[1, 20]],
         summary="summary",
         author="author",
-        content="content",
+        content=content,
         category="tech",
         tags=["AI"],
         published_at=published_at,
@@ -133,6 +133,7 @@ class TestUpdateArticleContent:
     def test_update_existing_article(self, db, mock_cursor):
         """更新存在的文章返回 True。"""
         mock_cursor.rowcount = 1
+        mock_cursor.fetchone.return_value = ("https://e/1",)
         result = db.update_article_content(1, "new content")
         assert result is True
         sql, params = capture_sql(mock_cursor)
@@ -144,6 +145,7 @@ class TestUpdateArticleContent:
     def test_update_nonexistent_article(self, db, mock_cursor):
         """文章不存在返回 False。"""
         mock_cursor.rowcount = 0
+        mock_cursor.fetchone.return_value = None
         result = db.update_article_content(999, "content")
         assert result is False
 
@@ -151,6 +153,7 @@ class TestUpdateArticleContent:
 class TestUpdateArticleFull:
     def test_update_all_fields(self, db, mock_cursor):
         mock_cursor.rowcount = 1
+        mock_cursor.fetchone.return_value = ("https://e/1",)
         result = db.update_article_full(
             article_id=1,
             title="New Title",
@@ -169,6 +172,7 @@ class TestUpdateArticleFull:
     def test_empty_title_preserves_old(self, db, mock_cursor):
         """title 为空时 COALESCE 保留旧值。"""
         mock_cursor.rowcount = 1
+        mock_cursor.fetchone.return_value = ("https://e/1",)
         db.update_article_full(article_id=1, title="", content="c")
         sql, params = capture_sql(mock_cursor)
         assert "NULLIF" in sql
@@ -176,6 +180,7 @@ class TestUpdateArticleFull:
     def test_none_tags_preserves_old(self, db, mock_cursor):
         """tags=None 时 COALESCE 保留旧值。"""
         mock_cursor.rowcount = 1
+        mock_cursor.fetchone.return_value = ("https://e/1",)
         db.update_article_full(article_id=1, content="c", tags=None)
         sql, params = capture_sql(mock_cursor)
         assert "COALESCE(%s, tags)" in sql
@@ -198,3 +203,89 @@ class TestDeleteNews:
 
 
     # ── save_article_image 已删除（news_images 表废弃） ──
+
+
+class TestImageOriginRegistrationBranches:
+    """save_news_data / update_article_full register image origins only
+    when the row actually wrote content this batch."""
+
+    def _run_save(self, db, mock_cursor, monkeypatch, item, execute_rows,
+                  old_rss_rows=None, skip_existing=False):
+        from storage.postgres import _HOTLIST_INSERT_SQL, _RSS_INSERT_SQL
+        captured = []
+        monkeypatch.setattr(db, "_insert_image_origins",
+                            lambda cur, items: captured.extend(items) or len(items))
+        if old_rss_rows is not None:
+            mock_cursor.fetchall.return_value = old_rss_rows
+        nd = _make_news_data({item.source_id: [item]})
+        with patch("storage.postgres.psycopg2.extras.execute_values",
+                   return_value=execute_rows) as ev:
+            res = db.save_news_data(nd, skip_existing=skip_existing)
+        return res, captured, ev
+
+    def test_hotlist_insert_registers_remote_urls(self, db, mock_cursor, monkeypatch):
+        item = _make_item("hotlist", content="![x](https://img/a.jpg)")
+        res, captured, ev = self._run_save(
+            db, mock_cursor, monkeypatch, item,
+            [("https://example.com/news/1", "![x](https://img/a.jpg)")])
+        assert res["processed"] == 1
+        assert captured == [("https://img/a.jpg", "https://example.com/news/1")]
+        sql = ev.call_args[0][1]
+        assert "RETURNING url, content" in sql
+        assert ev.call_args[1].get("fetch") is True
+
+    def test_hotlist_backfill_registers_remote_urls(self, db, mock_cursor, monkeypatch):
+        # WHERE 子句保证 RETURNING 行只来自旧正文为空/新插入的行
+        item = _make_item("hotlist", content="![x](https://img/a.jpg)")
+        res, captured, _ = self._run_save(
+            db, mock_cursor, monkeypatch, item,
+            [("https://example.com/news/1", "![x](https://img/a.jpg)")])
+        assert captured == [("https://img/a.jpg", "https://example.com/news/1")]
+
+    def test_rss_old_content_empty_backfill_registers(self, db, mock_cursor, monkeypatch):
+        item = _make_item("rss", url="", guid="g1",
+                          content="![x](https://img/a.jpg)")
+        res, captured, ev = self._run_save(
+            db, mock_cursor, monkeypatch, item,
+            [("src1", "g1", "", "![x](https://img/a.jpg)")],
+            old_rss_rows=[("src1", "g1", "")])
+        assert captured == [("https://img/a.jpg", "")]
+        assert "RETURNING source_id, guid, url, content" in ev.call_args[0][1]
+
+    def test_rss_old_content_nonempty_same_does_not_register(
+            self, db, mock_cursor, monkeypatch):
+        item = _make_item("rss", url="", guid="g1",
+                          content="![x](https://img/a.jpg)")
+        res, captured, _ = self._run_save(
+            db, mock_cursor, monkeypatch, item,
+            [("src1", "g1", "", "![x](https://img/a.jpg)")],
+            old_rss_rows=[("src1", "g1", "![x](https://img/a.jpg)")])
+        assert captured == []
+
+    def test_manual_overwrite_registers(self, db, mock_cursor, monkeypatch):
+        item = _make_item("manual", content="![x](https://img/a.jpg)")
+        res, captured, ev = self._run_save(
+            db, mock_cursor, monkeypatch, item,
+            [("https://example.com/news/1", "![x](https://img/a.jpg)")])
+        assert captured == [("https://img/a.jpg", "https://example.com/news/1")]
+        assert "RETURNING url, content" in ev.call_args[0][1]
+
+    def test_skip_existing_does_not_register(self, db, mock_cursor, monkeypatch):
+        item = _make_item("rss", url="", guid="g1",
+                          content="![x](https://img/a.jpg)")
+        res, captured, ev = self._run_save(
+            db, mock_cursor, monkeypatch, item, [],
+            old_rss_rows=[("src1", "g1", "")], skip_existing=True)
+        assert captured == []
+        assert "DO NOTHING" in ev.call_args[0][1]
+        assert "RETURNING" not in ev.call_args[0][1]
+
+    def test_update_article_full_registers_urls(self, db, mock_cursor, monkeypatch):
+        mock_cursor.rowcount = 1
+        mock_cursor.fetchone.return_value = ("https://e/2",)
+        captured = []
+        monkeypatch.setattr(db, "_insert_image_origins",
+                            lambda cur, items: captured.extend(items) or len(items))
+        assert db.update_article_full(
+            article_id=1, content="![x](https://img/a.jpg)") is True
+        assert captured == [("https://img/a.jpg", "https://e/2")]

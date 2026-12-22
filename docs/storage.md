@@ -24,9 +24,10 @@ storage/
 - **去重**：hotlist 按 `source_id + url`，RSS 按 `source_id + guid`
 - **全文搜索**：GIN 索引 + `pg_bigm`/`pg_trgm` 扩展，支持 CJK 的 `to_tsvector('simple', ...)` 和 `ILIKE` 模糊搜索
 - **两种 UPSERT 模板**：`_UPDATE_SET` 保留已有 content，`_UPDATE_SET_OVERWRITE` 替换（manual/articles 需要完整刷新）；热榜冲突仅在已有行正文为空且新正文非空时回填 content（`_HOTLIST_INSERT_SQL`）
-- **图片更新回写**：`apply_image_updates(article_id, mapping, image_storage)` 单事务 `SELECT ... FOR UPDATE` 锁定最新 content，单趟锚定替换本地图片路径（Markdown 图片目标 / HTML `src`；legacy 裸 `images/...` 依 `candidate_dates` + `FileStorage.exists` 归一，未命中保留且不更新 `updated_at`；新映射按 old_url 长度降序），同事务按 `sha256(content[:4000])` 刷新 `news_distilled.content_hash`。辅助方法：`find_articles_by_image_urls`（单条批量查询）、`list_failure_urls`、`list_articles_for_audit(days)`（只读窗口内 `source_id/content/created_at`，排除 url 为空的 RSS inline 旁路文章）、`mark_failure_retried(task_id, error="", error_kind="")` 把 error 合并进 `failed_tasks.context`（`error_kind` 非空时追加 `jsonb_build_object('error_kind', %s)`，空时不覆盖已有值）、`list_failure_records(days, task_types)` 只读查询窗口内失败行
+- **图片原始 URL 映射（`image_origins`）**：`original_url_hash CHAR(64) PRIMARY KEY`（`sha256(normalize_image_url(url))` hex；`normalize_image_url` 去空白 / HTML 实体解码 / `//`→`https://` / 去 fragment，query 原样保留、http/https 不合并）、`original_url TEXT NOT NULL`、`storage_key TEXT NULL`（`NULL` = 待下载或 S3 丢失被对账回置）、`referer TEXT NOT NULL DEFAULT ''`（首次登记文章 URL，下载时作 Referer）、`created_at`/`updated_at`；索引 `idx_image_origins_pending (created_at) WHERE storage_key IS NULL`、`idx_image_origins_storage_key (storage_key)`。正文写入同事务登记（`save_news_data` 每页 INSERT 与登记同一 `with conn:` 事务；登记异常包装 `ImageOriginRegistrationError` 重抛并回滚该页；`update_article_content` / `update_article_full` 同事务登记）；读写方法：`record_image_urls`、`get_image_local_keys`、`get_pending_image_origins`、`get_image_origins_by_hashes`、`set_image_origin_storage_key`（写前查 `storage_key` 撞键并 warning）、`clear_missing_image_origins`、`list_mapped_image_origins`、`get_article_contents_by_urls`、`get_article_contents_for_image_seed`、`list_failure_contexts`、`mark_failures_completed`。
+- **图片更新旧回写（保留不调用）**：`apply_image_updates(article_id, mapping, image_storage)`（单事务 `SELECT ... FOR UPDATE` 锁定最新 content，单趟锚定替换本地图片路径，同事务刷新 `news_distilled.content_hash`）与 `rewrite_article_image_content`、`find_articles_by_image_urls` 保留供后续旧数据迁移，但图片 pipeline 不再调用；正文与 `content_hash` 在图片下载链路中零改动。辅助方法：`list_failure_urls`、`list_articles_for_audit(days)`（只读窗口内 `source_id/content/created_at`，排除 url 为空的 RSS inline 旁路文章）、`mark_failure_retried(task_id, error="", error_kind="")` 把 error 合并进 `failed_tasks.context`（`error_kind` 非空时追加 `jsonb_build_object('error_kind', %s)`，空时不覆盖已有值）、`list_failure_records(days, task_types)` 只读查询窗口内失败行
 - **失败任务上下文（`failed_tasks`）**：`context.error_kind` 稳定取值 `waf_challenge`/`ssl_eof`/`ssl_error`/`proxy_error`/`timeout`/`connection_error`/`http_4xx`/`http_5xx`/`parse_empty`/`parse_low_quality`/`browser_error`/`browser_start_failed`/`persist_failed`/`image_save_failed`/`invalid_url`/`backfill_missing`/`stopped`/`unknown`；`parse_low_quality` 首次记录附带 `quality_flags`（list[str]，重试路径随 error 字符串保留）；backfill 补建任务写 `backfill_missing`，重试失败由真实 kind 覆盖（`error_kind=""` 不清空）。不新增 `feed_fetch` 行（RSS/NewsNow 源接口失败只记日志），不新建统计表；`python -m cli fetch-stats` 仅只读聚合 `content_fetch`/`image_download` 任务行（按 source/host/error_kind 输出未解决与已完成计数，旧记录缺 error_kind 显示 `legacy`，天数上限 clamp 到 `failure_retention_days`）。
-- **Schema 迁移**：`_run_migrations()` 幂等迁移（4 个 migration），在每次 `init_schema()` 时执行
+- **Schema 迁移**：`_run_migrations()` 幂等迁移（含 Migration 012 `image_origins` 建表/索引），在每次 `init_schema()` 时执行
 
 ### 迁移历史
 
@@ -36,6 +37,7 @@ storage/
 | 002 | 创建 `pg_trgm` 扩展 + `idx_fulltext_trgm` CJK 模糊搜索 |
 | 003 | 创建 `failed_tasks` 表（失败重试） |
 | 004 | `ranks` 列从 `SMALLINT[]` 改为 `JSONB`（热度评分历史） |
+| 012 | 创建 `image_origins` 表 + `idx_image_origins_pending` / `idx_image_origins_storage_key`（图片原始 URL 映射与待下载队列） |
 
 ## SQLite + S3（Cloud CI Backend）
 
@@ -61,7 +63,7 @@ GitHub Actions 中的轻量级存储：
 1. 从 S3 下载每日 SQLite DB 文件
 2. 筛选 `crawled_at` 晚于 PG 最新云同步时间的行
 3. 补下载正文（`enrich_content`，不含图片/不 analyze/不 persist）
-4. UPSERT 到 PG（`crawled_from="cloud"`）；图片由独立 ImageUpdate pipeline（`update_images`）后续按 `updated_at` 窗口本地化
+4. UPSERT 到 PG（`crawled_from="cloud"`）；正文写入时自动登记远程图片 URL 到 `image_origins`，图片由独立 ImageUpdate pipeline（`update_images`）消费待下载队列并每轮 S3 对账自愈
 
 云端快照的 heat_score 为百分位值（`total=0`，被 `_process_hotlist_heat` 跳过，原值保留）。后续 daemon 自己抓取时增量算法接管。
 
@@ -72,9 +74,9 @@ GitHub Actions 中的轻量级存储：
 - **LocalStorage**：本地文件系统
 - **S3Storage**：MinIO/S3 兼容对象存储
 
-接口：`save(data, path, content_type="")` / `get(path)` / `exists(path) -> bool`（Local 判断文件存在，S3 `head_object` 404 返回 False）。
+接口：`save(data, path, content_type="")` / `get(path)` / `exists(path) -> bool`（Local 判断文件存在，S3 `head_object` 404 返回 False）；`S3Storage.list_all_keys(prefix="") -> list | None` 委托 `S3Client.list_all_objects`（`list_objects_v2` 全量分页不截断，失败记 error 并返回 `None`，供图片对账区分“空桶”和“列举失败”；`LocalStorage` 无此接口，对账自动跳过）。
 
-图片本地化由 `Crawler.update_images()` 独立 pipeline 完成：图片保存到带日期路径 `news/{D}/images/xxx`（保存重试 3 次），批次末通过 `apply_image_updates` 单事务回写正文（web `_resolve_image_paths` 单趟锚定解析旧裸 `images/...` 与带日期路径；远程 URL / `/media/...` 不动）。旧 `ImageProcessor` 类已删除。
+图片本地化由 `Crawler.update_images()` 独立 pipeline 完成：图片保存到带日期路径 `news/{D}/images/xxx`（保存重试 3 次），成功仅更新 `image_origins.storage_key`，不改写正文/`content_hash`；详情页渲染时 `_apply_image_origin_map` 查表把远程图片 URL 替换为 `/media/{storage_key}`，`_resolve_image_paths` 继续单趟锚定解析旧裸 `images/...` 与带日期路径（远程未命中 / `/media/...` 不动）。旧 `ImageProcessor` 类已删除。
 
 S3 配置有两套（均在 `config.yaml` 的 `storage` 段）：
 

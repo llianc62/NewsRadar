@@ -135,3 +135,7 @@ class S3Storage(FileStorage):
 
     def exists(self, path: str) -> bool:
         return self._s3.object_exists(path)
+
+    def list_all_keys(self, prefix: str = "") -> list | None:
+        """List all object keys under *prefix*; None when listing fails."""
+        return self._s3.list_all_objects(prefix)
