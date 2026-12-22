@@ -13,3 +13,4 @@ import cli.weixin  # noqa: F401, E402  - register Weixin ClawBot commands
 import cli.distill  # noqa: F401, E402  - register distill subcommand
 import cli.fetch_stats  # noqa: F401, E402 - register fetch-stats
 import cli.parser_audit  # noqa: F401, E402 - register parser-audit
+import cli.image_origins  # noqa: F401, E402 - register backfill-image-origins
