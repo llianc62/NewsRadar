@@ -58,6 +58,12 @@ class IfengParser(HtmlParser):
                 )
                 return self._video_fragment(video), {"tags": kw_tags}
 
+        articles = tree.xpath("//article")
+        if articles and articles[0].text_content().strip():
+            return (
+                lxml_html.tostring(articles[0], encoding="unicode"),
+                {"tags": tags},
+            )
         return html, {"tags": tags}
 
     @staticmethod
