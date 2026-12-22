@@ -1506,49 +1506,14 @@ class Crawler:
                 state["pending"] -= 1
                 cond.notify_all()
 
-    def _reconcile_image_origins(self, pg: Any, storage: FileStorage) -> int:
-        """Reset storage_key to NULL for mapped rows whose object is gone."""
-        list_keys = getattr(storage, "list_all_keys", None)
-        if not callable(list_keys):
-            logger.warning(
-                "Image reconcile skipped: storage %s has no list_all_keys",
-                type(storage).__name__)
-            return 0
-        try:
-            keys = list_keys("news/")
-        except Exception as e:
-            logger.warning("Image reconcile skipped: listing failed: %s", e)
-            return 0
-        if keys is None:
-            logger.warning("Image reconcile skipped: S3 listing failed")
-            return 0
-        existing = {k for k in keys if "/images/" in k}
-        try:
-            mapped = pg.list_mapped_image_origins() or []
-        except Exception as e:
-            logger.warning("Image reconcile skipped: mapped lookup failed: %s", e)
-            return 0
-        missing = [h for h, key in mapped if key not in existing]
-        if not missing:
-            return 0
-        try:
-            cleared = pg.clear_missing_image_origins(missing)
-        except Exception as e:
-            logger.warning("Image reconcile failed: clear error: %s", e)
-            return 0
-        logger.warning(
-            "Image reconcile: reset %d image_origins row(s) with missing objects",
-            cleared)
-        return cleared
-
     def update_images(
         self,
         article_urls: Optional[Sequence[str]] = None,
         force: bool = False,
         image_storage: Optional[FileStorage] = None,
     ) -> dict:
-        """Consume the ``image_origins`` queue: reconcile S3, download pending
-        rows, update ``storage_key``. Never modifies ``news_articles``."""
+        """Consume the ``image_origins`` queue: download pending rows, update
+        ``storage_key``. Never modifies ``news_articles``."""
         empty = {"scanned": 0, "downloaded": 0, "failed": 0, "applied": 0}
         if not self.download_images or self._stopping():
             return empty
@@ -1622,7 +1587,6 @@ class Crawler:
             if force:
                 logger.warning(
                     "Image update: force is ignored on full cycles")
-            self._reconcile_image_origins(pg, storage)
 
             try:
                 due_tasks = pg.get_pending_failures(

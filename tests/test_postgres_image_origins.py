@@ -98,6 +98,17 @@ def test_set_storage_key_warns_on_collision(db, mock_cursor, caplog):
     assert any("storage_key" in r.message for r in caplog.records)
 
 
+def test_list_mapped_image_origins_days_filter(db, mock_cursor):
+    mock_cursor.fetchall.return_value = [("h1", "news/2026-12-22/images/a.jpg")]
+    assert db.list_mapped_image_origins(30) == [("h1", "news/2026-12-22/images/a.jpg")]
+    sql, params = mock_cursor.execute.call_args[0][0], mock_cursor.execute.call_args[0][1]
+    assert "updated_at >= NOW() - make_interval(days => %s)" in sql
+    assert params == (30,)
+    db.list_mapped_image_origins()
+    sql2 = mock_cursor.execute.call_args[0][0]
+    assert "updated_at" not in sql2
+
+
 def test_list_mapped_and_article_queries(db, mock_cursor):
     mock_cursor.fetchall.return_value = [("h1", "news/2026-12-22/images/a.jpg")]
     assert db.list_mapped_image_origins() == [
