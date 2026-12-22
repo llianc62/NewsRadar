@@ -31,7 +31,7 @@ cli/
 ├── knowledge.py  # python -m cli knowledge - 知识库 ingest/search/list/clear
 ├── agent.py      # python -m cli agent - 角色定义 create/list/delete
 ├── distill.py    # python -m cli distill - 存量提炼回填（--start/--end/--dry-run）
-├── image_origins.py # python -m cli backfill-image-origins - 近 N 天远程图片 URL 登记种子
+├── image_origins.py # python -m cli backfill-image-origins / reconcile-image-origins - 图片映射种子与手动 S3 对账
 └── db.py         # python -m cli db clear — 数据库维护
 ```
 
@@ -94,6 +94,9 @@ python -m cli distill --dry-run                                    # 只估数�
 # Image origin seed (recent N days articles -> image_origins pending rows)
 python -m cli backfill-image-origins --days 7
 
+# Image origin manual S3 reconcile (recent N days by image_origins.updated_at; missing -> pending)
+python -m cli reconcile-image-origins --days 7
+
 # MCP Server (standalone)
 python -m agent.mcp.news_server                           # stdio mode (default)
 python -m agent.mcp.news_server --transport sse --port 8001  # HTTP SSE mode
@@ -130,7 +133,7 @@ Config sources ──► Fetcher 实例（每源一个）──► SourceRunner 
                                                          │
                      独立 lazy ImageUpdate pipeline（update_images）
                                                          │
-                    S3 对账 → 消费 image_origins 队列 → 写 storage_key
+                    消费 image_origins 队列 → 写 storage_key（丢图检查走手动 CLI reconcile-image-origins）
 ```
 
 ### Fetcher / SourceRunner（`news/fetcher/`）
@@ -183,11 +186,12 @@ Config sources ──► Fetcher 实例（每源一个）──► SourceRunner 
 
 - **登记**：`save_news_data` 每页与正文 INSERT 同一 `with conn:` 事务登记远程图片 URL（`ImageOriginRegistrationError` 不被 100→10→1 降级吞掉，异常回滚该页）；`update_article_content` / `update_article_full` 同事务登记；只登记本次实际写入正文的行（RSS 旧正文非空不登记、`skip_existing` 不登记）。共享工具 `news/image_urls.py`：`normalize_image_url` / `image_url_hash` / `extract_remote_image_urls` / `replace_remote_image_urls`。
 - **种子**：`python -m cli backfill-image-origins --days 7` 幂等登记近 7 天正文远程图片 URL。
+- **手动对账**：`python -m cli reconcile-image-origins [--days N]`（默认 7、最小 1）用 `S3Storage.list_all_keys("news/")` 全量列举检查 `image_origins.updated_at` 最近 N 天内的已映射行；缺失对象行 `clear_missing_image_origins` 回置 `storage_key=NULL`（由下一轮 job 重下）。`--days` 过滤 `updated_at` 不是首次下载时间；S3 配置缺失/列举失败退出码 1 且不清映射。
 - `Crawler.update_images(article_urls=None, force=False, image_storage=None)`（daemon `ImageUpdate` job，每 `crawler.image_update_circle` 分钟新建 Crawler + `finally stop()`）：
   - `crawler.download_images=false` 或 stop → 立即返回零计数。
-  - 完整周期先 `_reconcile_image_origins`：`list_all_keys("news/")` 全量分页列举；无接口或返回 `None` 跳过不清映射；缺失对象行 `clear_missing_image_origins` 回置 `storage_key=NULL` 后同轮重下。完整周期忽略 `force=True`（记 warning）。
+  - 完整周期只消费待下载队列，不做任何 S3 列举/对账；完整周期忽略 `force=True`（记 warning）。
   - 候选：`get_pending_image_origins()`（`storage_key IS NULL`）扣除被未到期/永久失败 `failed_tasks` 阻塞的 URL（历史 URL 先 `normalize_image_url`）；到期任务对应行已有 `storage_key` 直接 `mark_failure_completed`，无对应行忽略等 7 天清理；同一归一 URL 多条历史行只下载一次、成功后 `mark_failures_completed` 全部标 completed。
-  - 限定调用（`article_urls` 非 None，grab-one `--images`）：跳过对账，先从已落库 `content` 幂等 `record_image_urls` 再取候选；`force=True` 重下已有 `storage_key` 行。
+  - 限定调用（`article_urls` 非 None，grab-one `--images`）：先从已落库 `content` 幂等 `record_image_urls` 再取候选；`force=True` 重下已有 `storage_key` 行。
   - single-flight key `(id(storage), target_dir, canonical_url)`（`target_dir = news/{今天}/images`），保存重试 3 次；成功 `set_image_origin_storage_key`（撞键 warning）才计 `applied` 并标失败任务完成；失败沿用 `mark_failure_retried` / `record_failure("image_download", {url: 归一化 URL, article_url: referer, target_dir, error, error_kind})`，`storage_key` 保持 NULL。
   - stop 中断不更新映射、不标 completed/retried、不记新失败。
   - 返回四键：`scanned`（候选行数）/`downloaded`/`failed`/`applied`（成功写 `storage_key` 行数，≤ downloaded）。
@@ -199,7 +203,7 @@ Config sources ──► Fetcher 实例（每源一个）──► SourceRunner 
 `Crawler.sync_from_cloud()` 将 CI 抓取的 SQLite 快照增量合并到 PG：
 1. 查询 PG 中最新的 `crawled_from='cloud'` 记录的 `updated_at`
 2. 列出 S3 `db/` 前缀下所有 `.db` 文件，过滤日期 >= 阈值
-3. 逐日下载，按 `created_at` 过滤增量行，`enrich_content`（只补正文/不图片）→ UPSERT（非 DO NOTHING，会刷新元数据）；正文写入时自动登记远程图片 URL 到 `image_origins`，图片由 ImageUpdate pipeline 消费待下载队列并每轮 S3 对账自愈
+3. 逐日下载，按 `created_at` 过滤增量行，`enrich_content`（只补正文/不图片）→ UPSERT（非 DO NOTHING，会刷新元数据）；正文写入时自动登记远程图片 URL 到 `image_origins`，图片由 ImageUpdate pipeline 消费待下载队列；S3 丢图检查走手动 `python -m cli reconcile-image-origins`
 
 ### 失败重试系统
 
@@ -227,7 +231,7 @@ Config sources ──► Fetcher 实例（每源一个）──► SourceRunner 
 ### Storage (详见 [docs/storage.md](docs/storage.md))
 
 - **PostgreSQL** — canonical store. ThreadedConnectionPool, batch UPSERT, GIN+trigram CJK search. Two UPSERT templates: `_UPDATE_SET` (preserve content) / `_UPDATE_SET_OVERWRITE` (replace).
-- **图片原始 URL 映射（`image_origins`）** — `original_url_hash CHAR(64) PRIMARY KEY`（`sha256(normalize_image_url(url))`）、`original_url`、`storage_key`（NULL=待下载/丢失）、`referer`、`created_at`/`updated_at`；部分索引 `idx_image_origins_pending` + `idx_image_origins_storage_key`。Migration 012；正文写入同事务登记（`_register_rows` / `_insert_image_origins`），图片 job 消费/对账/回写 `storage_key`（`get_pending_image_origins` / `get_image_origins_by_hashes` / `set_image_origin_storage_key` / `clear_missing_image_origins` / `list_mapped_image_origins` / `mark_failures_completed`）；`S3Storage.list_all_keys` 全量分页列举供对账。
+- **图片原始 URL 映射（`image_origins`）** — `original_url_hash CHAR(64) PRIMARY KEY`（`sha256(normalize_image_url(url))`）、`original_url`、`storage_key`（NULL=待下载/丢失）、`referer`、`created_at`/`updated_at`；部分索引 `idx_image_origins_pending` + `idx_image_origins_storage_key`。Migration 012；正文写入同事务登记（`_register_rows` / `_insert_image_origins`），图片 job 消费/回写 `storage_key`（`get_pending_image_origins` / `get_image_origins_by_hashes` / `set_image_origin_storage_key` / `clear_missing_image_origins` / `list_mapped_image_origins` / `mark_failures_completed`）；`S3Storage.list_all_keys` 全量分页列举供手动 CLI `reconcile-image-origins` 对账。
 - **新闻提炼派生层** — `news_distilled`（LLM 提炼行，url 键 + `content_hash` 新鲜度校验 + `summary` 副表优先水合）+ `news_embeddings`（整篇向量，维度同 `KNOWLEDGE_EMBEDDING_DIM`）。`news_articles` schema 零改动；jieba 模式无写入方，表空即降级。写入方：**`news/distill_batch.py` 的 `DistillBatchJob`**（daemon `DistillBatch` 定时任务 + `batch_distill.enabled` 开关，每 2h 批量、本地 Ollama、spike 定档 `qwen3:8b`、并发 1；窗口候选读取 → `_distill_article` → `apply_distill_result` 单篇事务 → embeddings 补写 → `_retry_distill_failures`/`backfill_distilled`）；`analyzer.backend` 只管爬取链路（jieba），`_retry_distill_failures`/`backfill_distilled` 由批量任务驱动（回滚态 backend=agent 仍走 crawler 门控段 + `fetch_all`/单条 `fetch` persist 后 `_persist_distilled`/`_persist_embeddings` 旧挂接）；语义失败走 `failed_tasks` type=`distill` 重试预算；推送 `get_incremental_news(…, distilled_only=true)`；CLI `python -m cli distill` 存量回填。口径：候选读取/回填/停摆判定统一按 `crawler.failure_retention_days`（默认 7 天）滚动窗口收口（每轮末尾 `backfill_distilled(days=...)` 同口径安全网；更早历史不回填，需 CLI 手动）；无领取/状态表（只读候选查询 + 逐篇单行事务幂等，CLI×daemon 并发最多重复调用一次本地 LLM，`DistillBatchJob` 本轮内存去重防同轮重复）。
 - **SQLite + S3** — Cloud CI backend. One `.db` per day, uploaded to S3.
 - **Cloud sync** — downloads daily DBs, enriches content, UPSERTs into PG.
