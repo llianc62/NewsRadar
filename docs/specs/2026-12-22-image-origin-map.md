@@ -1,5 +1,7 @@
 # 图片原始 URL 映射表与自动补图（image_origins）设计文档
 
+> 2026-12-23 修订：定时 S3 全量对账自愈已移除，改为 CLI 手动检查；以 docs/specs/2026-12-23-image-origin-reconcile-cli.md 为准。
+
 - 日期：2026-12-22
 - 状态：已按 CTO 最终评审意见修订，待 CTO 复评 / 待主人批准
 - 关联 Item：#83
