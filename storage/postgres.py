@@ -14,7 +14,7 @@ import time
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from uuid import uuid4
 
 import psycopg2
@@ -22,10 +22,16 @@ import psycopg2.extras
 from psycopg2.pool import ThreadedConnectionPool
 
 from agent.data import AgentDefinition, AgentKnowledge
-from news.image_urls import normalize_image_url, image_url_hash
+from news.image_urls import (
+    extract_remote_image_urls, normalize_image_url, image_url_hash,
+)
 from news.parser.quality import is_valid_media_url
 
 logger = logging.getLogger(__name__)
+
+
+class ImageOriginRegistrationError(Exception):
+    """Image origin registration failed; rolls back the article write."""
 
 # Detect CJK characters for search routing:
 #   CJK search  → ILIKE + pg_trgm GIN index
@@ -175,12 +181,14 @@ DO UPDATE SET
         updated_at = NOW()
 WHERE (news_articles.content IS NULL OR news_articles.content = '')
   AND EXCLUDED.content IS NOT NULL
-  AND EXCLUDED.content != ''"""
+  AND EXCLUDED.content != ''
+RETURNING url, content"""
 
 _RSS_INSERT_SQL = f"""{_INSERT_PREFIX}
 ON CONFLICT (source_id, guid)
 WHERE source_type = 'rss' AND guid != ''
-DO UPDATE SET {_UPDATE_SET}"""
+DO UPDATE SET {_UPDATE_SET}
+RETURNING source_id, guid, url, content"""
 
 _RSS_INSERT_SKIP_SQL = f"""{_INSERT_PREFIX}
 ON CONFLICT (source_id, guid)
@@ -190,14 +198,15 @@ DO NOTHING"""
 _MANUAL_INSERT_SQL = f"""{_INSERT_PREFIX}
 ON CONFLICT (source_id, url)
 WHERE source_type = 'manual' AND url != ''
-DO UPDATE SET {_UPDATE_SET_OVERWRITE}"""
+DO UPDATE SET {_UPDATE_SET_OVERWRITE}
+RETURNING url, content"""
 
 _MANUAL_INSERT_SKIP_SQL = f"""{_INSERT_PREFIX}
 ON CONFLICT (source_id, url)
 WHERE source_type = 'manual' AND url != ''
 DO NOTHING"""
 
-_FALLBACK_INSERT_SQL = f"{_INSERT_PREFIX}"
+_FALLBACK_INSERT_SQL = f"{_INSERT_PREFIX}\nRETURNING url, content"
 
 # get_recent_news 排序白名单 — ORDER BY 无法参数化，只允许查表取值拼接。
 # 每个子句都以 created_at 收尾作决胜键，保证并列分数时分页顺序确定。
@@ -1512,31 +1521,47 @@ class PostgreSQL:
             with conn.cursor() as cur:
                 if hotlist_rows:
                     sql = _HOTLIST_INSERT_SQL  # backfill content only when empty
-                    n, s = self._execute_batch(cur, sql, hotlist_rows)
+                    n, s = self._execute_batch(
+                        cur, sql, hotlist_rows,
+                        on_page_success=lambda c, rows: self._register_rows(
+                            c, "hotlist", rows, {}),
+                    )
                     processed += n
                     skipped += s
 
                 if rss_rows:
-                    sql = (
-                        _RSS_INSERT_SKIP_SQL if skip_existing
-                        else _RSS_INSERT_SQL
-                    )
-                    n, s = self._execute_batch(cur, sql, rss_rows)
+                    if skip_existing:
+                        n, s = self._execute_batch(
+                            cur, _RSS_INSERT_SKIP_SQL, rss_rows)
+                    else:
+                        old_state = self._query_rss_old_content_state(
+                            cur, rss_rows)
+                        n, s = self._execute_batch(
+                            cur, _RSS_INSERT_SQL, rss_rows,
+                            on_page_success=lambda c, rows, st=old_state:
+                                self._register_rows(c, "rss", rows, st),
+                        )
                     processed += n
                     skipped += s
 
                 if manual_rows:
-                    sql = (
-                        _MANUAL_INSERT_SKIP_SQL if skip_existing
-                        else _MANUAL_INSERT_SQL
-                    )
-                    n, s = self._execute_batch(cur, sql, manual_rows)
+                    if skip_existing:
+                        n, s = self._execute_batch(
+                            cur, _MANUAL_INSERT_SKIP_SQL, manual_rows)
+                    else:
+                        n, s = self._execute_batch(
+                            cur, _MANUAL_INSERT_SQL, manual_rows,
+                            on_page_success=lambda c, rows: self._register_rows(
+                                c, "manual", rows, {}),
+                        )
                     processed += n
                     skipped += s
 
                 if fallback_rows:
                     n, s = self._execute_batch(
                         cur, _FALLBACK_INSERT_SQL, fallback_rows,
+                        on_page_success=lambda c, rows: self._register_rows(
+                            c, "fallback", rows, {}),
                     )
                     processed += n
                     skipped += s
@@ -1589,18 +1614,99 @@ class PostgreSQL:
             item.sentiment_score,
         )
 
+    @staticmethod
+    def _query_rss_old_content_state(
+        cur, rows: List[Tuple],
+    ) -> Dict[Tuple[str, str], bool]:
+        """Return ``{(source_id, guid): old_content_is_empty}`` for RSS rows."""
+        source_ids = sorted({r[1] for r in rows if r[1]})
+        guids = sorted({r[9] for r in rows if r[9]})
+        if not source_ids or not guids:
+            return {}
+        cur.execute(
+            """SELECT source_id, guid, content FROM news_articles
+               WHERE source_id = ANY(%s) AND guid = ANY(%s)
+                 AND source_type = 'rss' AND guid != ''""",
+            (source_ids, guids),
+        )
+        return {
+            (r[0], r[1]): (r[2] is None or r[2] == "")
+            for r in cur.fetchall() or []
+        }
+
+    @staticmethod
+    def _origin_registration_contents(
+        partition: str,
+        rows: List[Tuple],
+        old_rss_state: Dict[Tuple[str, str], bool],
+    ) -> List[Tuple[str, str]]:
+        """Return ``(referer, content)`` pairs that wrote content this batch."""
+        if partition == "rss":
+            out: List[Tuple[str, str]] = []
+            for row in rows:
+                source_id, guid, url, content = row[0], row[1], row[2], row[3]
+                old_empty = old_rss_state.get((source_id, guid))
+                if old_empty is False:
+                    continue
+                out.append((url, content))
+            return out
+        if partition in ("hotlist", "manual", "fallback"):
+            return [(row[0], row[1]) for row in rows]
+        return []
+
+    def _register_rows(
+        self,
+        cur,
+        partition: str,
+        rows: List[Tuple],
+        old_rss_state: Dict[Tuple[str, str], bool],
+    ) -> None:
+        """Extract remote image URLs from written rows and register them."""
+        try:
+            items: List[Tuple[str, str]] = []
+            for referer, content in self._origin_registration_contents(
+                partition, rows, old_rss_state,
+            ):
+                for url in extract_remote_image_urls(content or ""):
+                    items.append((url, referer or ""))
+            if not items:
+                return
+            self._insert_image_origins(cur, items)
+        except ImageOriginRegistrationError:
+            raise
+        except Exception as e:
+            raise ImageOriginRegistrationError(str(e)) from e
+
+    def _register_content_urls(
+        self, cur, content: str, referer: str,
+    ) -> None:
+        """Register remote image URLs from one article write."""
+        try:
+            urls = extract_remote_image_urls(content or "")
+            if not urls:
+                return
+            self._insert_image_origins(
+                cur, [(u, referer or "") for u in urls])
+        except ImageOriginRegistrationError:
+            raise
+        except Exception as e:
+            raise ImageOriginRegistrationError(str(e)) from e
+
     def _execute_batch(
         self,
         cur,
         sql: str,
         items: List[Tuple],
         page_size: int = 100,
+        on_page_success: Optional[Callable[[Any, List[Tuple]], None]] = None,
     ) -> Tuple[int, int]:
         """Execute batch INSERT via ``execute_values``.
 
         On batch failure, retries with progressively smaller sub-batches
-        (100 → 10 → 1) with savepoint isolation at the single-row level.
-        This avoids one bad row forcing the entire batch into the slow path.
+        (100 → 10 → 1). Each page is its own transaction (``with conn:``
+        commits on success, rolls back on error). When *on_page_success*
+        is given, the page INSERT uses ``RETURNING`` and the callback runs
+        in the same transaction before commit.
 
         Returns:
             ``(processed, skipped)`` counts.
@@ -1613,6 +1719,7 @@ class PostgreSQL:
             batch = items[i:i + page_size]
             n, s = self._execute_batch_retry(
                 cur, conn, sql, batch, page_size,
+                on_page_success=on_page_success,
             )
             processed += n
             skipped += s
@@ -1626,18 +1733,33 @@ class PostgreSQL:
         sql: str,
         batch: List[Tuple],
         page_size: int,
+        on_page_success: Optional[Callable[[Any, List[Tuple]], None]] = None,
     ) -> Tuple[int, int]:
         """Attempt a batch INSERT; on failure, divide and retry.
 
-        Each attempt wraps the batch in a savepoint (``with conn:``) so
-        a single bad row rolls back only that savepoint — previously
-        inserted rows in the same transaction survive.
+        ``with conn:`` is a whole-transaction commit/rollback (not a
+        savepoint): each successful page commits on exit, and a failed
+        page rolls back entirely before sub-batch retries. A callback
+        error is wrapped as :class:`ImageOriginRegistrationError` and
+        re-raised (never swallowed by the ``psycopg2.Error`` retry path),
+        rolling back the page's article INSERT with it.
         """
         try:
-            with conn:  # savepoint — auto-rolled-back on failure
-                psycopg2.extras.execute_values(
-                    cur, sql, batch, page_size=page_size,
-                )
+            with conn:  # page transaction — commit on exit, rollback on error
+                if on_page_success is not None:
+                    returned = psycopg2.extras.execute_values(
+                        cur, sql, batch, page_size=page_size, fetch=True,
+                    )
+                    try:
+                        on_page_success(cur, returned or [])
+                    except ImageOriginRegistrationError:
+                        raise
+                    except Exception as e:
+                        raise ImageOriginRegistrationError(str(e)) from e
+                else:
+                    psycopg2.extras.execute_values(
+                        cur, sql, batch, page_size=page_size,
+                    )
             return len(batch), 0
         except psycopg2.Error as e:
             if page_size <= 1:
@@ -1645,7 +1767,7 @@ class PostgreSQL:
                 return 0, 1
 
             # Batch failed — divide into smaller sub-batches.
-            # Each sub-batch gets its own savepoint via recursion.
+            # Each sub-batch gets its own page transaction via recursion.
             next_size = max(1, min(10, page_size // 10))
             print(
                 f"[DB] Batch of {len(batch)} failed: {e}"
@@ -1657,6 +1779,7 @@ class PostgreSQL:
                 sub = batch[j:j + next_size]
                 n, s = self._execute_batch_retry(
                     cur, conn, sql, sub, next_size,
+                    on_page_success=on_page_success,
                 )
                 processed += n
                 skipped += s
@@ -2839,10 +2962,18 @@ class PostgreSQL:
         with self.get_conn() as conn:
             with conn.cursor() as cur:
                 cur.execute(
-                    "UPDATE news_articles SET content = %s, updated_at = NOW() WHERE id = %s",
+                    """UPDATE news_articles
+                       SET content = %s, updated_at = NOW()
+                       WHERE id = %s
+                       RETURNING url""",
                     (content, article_id),
                 )
-                return cur.rowcount > 0
+                if cur.rowcount <= 0:
+                    return False
+                row = cur.fetchone()
+                self._register_content_urls(
+                    cur, content, row[0] if row else "")
+                return True
 
     def update_article_full(
         self,
@@ -2888,11 +3019,17 @@ class PostgreSQL:
                            category = COALESCE(NULLIF(%s, ''), category),
                            tags = COALESCE(%s, tags),
                            updated_at = NOW()
-                       WHERE id = %s""",
+                       WHERE id = %s
+                       RETURNING url""",
                     (title, content, published_at, author, summary,
                      category, tags, article_id),
                 )
-                return cur.rowcount > 0
+                if cur.rowcount <= 0:
+                    return False
+                row = cur.fetchone()
+                self._register_content_urls(
+                    cur, content, row[0] if row else "")
+                return True
 
     def delete_news(self, article_id: int) -> bool:
         """Delete an article by ID.
