@@ -15,7 +15,14 @@ import trafilatura
 from readability import Document
 from markdownify import markdownify
 
-from news.parser.quality import is_valid_media_url, is_video_embed_url
+from news.parser.quality import (
+    assess_parse_quality,
+    count_valid_media,
+    fragment_has_valid_media,
+    is_valid_media_url,
+    is_video_embed_url,
+    visible_text_len,
+)
 
 _LAZY_IMG_ATTRS = (
     "data-src", "data-original", "data-srcset", "data-lazy-src", "data-url",
@@ -100,40 +107,71 @@ class HtmlParser:
 
         # 2. _preprocess: 子类清理 HTML
         content_html = self._preprocess(content_html, url)
+        # 汇合点统一懒加载修复（幂等；所有子类必经）
+        content_html = self._resolve_lazy_images(content_html)
 
         # 3. 元数据提取（用原始 HTML，trafilatura；片段可能只含 <article>，无 meta/JSON-LD）
         metadata = self._extract_metadata(html, url)
-        # 子类提取的元数据优先级更高
-        metadata.update(extracted_meta)
+        # 子类提取的元数据优先级更高（标量仅非空覆盖）
+        metadata = self._merge_metadata(metadata, extracted_meta)
 
-        # 4. readability 提取正文。图片主导的 node（微信长图稿，正文就是
-        # 一两张图 + 署名）文本太少，readability 必返回空壳 —— 此时对已
-        # 提取的 node 直接转 Markdown（markdownify 保留 <img>），node 也
-        # 无可用内容才回退整页 _fallback（整页兜底会剥掉所有 <img>）。
+        # 4. readability 提取正文。图片主导/纯图/纯视频 node 文本太少时
+        # readability 必返回空壳或丢媒体 —— 此时对已提取的 node 直接转
+        # Markdown（markdownify 保留 <img>），node 也无可用内容才走 _fallback。
         readable_html = self._readability_extract(content_html, url)
+        fragment_had_media = self._fragment_has_valid_media(content_html)
         if readable_html:
-            markdown = self._to_markdown(readable_html)
+            markdown = self._to_markdown(self._normalize_media_tags(readable_html))
+            if (
+                fragment_had_media
+                and count_valid_media(markdown) == 0
+                and visible_text_len(markdown) < 100
+            ):
+                markdown = self._to_markdown(self._normalize_media_tags(content_html))
         else:
-            markdown = self._to_markdown(content_html)
+            markdown = self._to_markdown(self._normalize_media_tags(content_html))
             if not self._markdown_has_content(markdown):
-                fb_md, _ = self._fallback(content_html, url)
+                fb_md, fb_meta = self._fallback(content_html, url)
+                metadata = self._merge_metadata(metadata, fb_meta)
                 markdown = fb_md
 
-        # 5. HTML → Markdown 后的内容校验（带图短文放宽见 _markdown_has_content）
-        if not self._markdown_has_content(markdown):
-            return None
-
-        # 6. Markdown 格式化
+        # 5. Markdown 格式化
         markdown = self._format_markdown(markdown)
 
-        # 7. 标题兜底
+        # 6. 质量评估（净化前）→ 输出净化
+        quality = assess_parse_quality(markdown)
+        markdown = self._sanitize_markdown_media(markdown)
+
+        # 7. 标题兜底（hard_fail / 通过两条返回前共用）
         if not metadata.get("title"):
             metadata["title"] = self._extract_markdown_heading(markdown)
         if not metadata.get("title"):
             metadata["title"] = self._extract_title_from_html(html)
 
-        # 8. 拼装结果
-        return self._build_result(markdown=markdown, **metadata)
+        # 8. 内容门 / 拼装结果：hard_fail 优先于内容门与空串判定
+        if quality["hard_fail"]:
+            return self._build_result(markdown=markdown, quality=quality, **metadata)
+        if not self._markdown_has_content(markdown):
+            if count_valid_media(markdown) >= 1:
+                return self._build_result(markdown=markdown, quality=quality, **metadata)
+            return None
+        return self._build_result(markdown=markdown, quality=quality, **metadata)
+
+    @staticmethod
+    def _merge_metadata(metadata: Dict[str, Any], extracted_meta: Dict[str, Any]) -> Dict[str, Any]:
+        """标量键仅非空覆盖；tags 键存在即覆盖（含空列表）。"""
+        merged = dict(metadata or {})
+        for key in ("title", "author", "summary", "published_at", "category"):
+            if extracted_meta.get(key):
+                merged[key] = extracted_meta[key]
+        if "tags" in extracted_meta:
+            tags = extracted_meta["tags"]
+            merged["tags"] = tags if tags is not None else []
+        return merged
+
+    @staticmethod
+    def _fragment_has_valid_media(html: str) -> bool:
+        return fragment_has_valid_media(html)
 
     # ── Hooks (子类可覆写) ─────────────────────────────────────────
 
@@ -621,6 +659,7 @@ class HtmlParser:
         summary: str = "",
         category: str = "",
         tags: Optional[List[str]] = None,
+        quality: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Build a unified result dict from extracted content and metadata."""
         if tags:
@@ -634,4 +673,5 @@ class HtmlParser:
             "summary": summary,
             "category": category,
             "tags": tags or [],
+            "quality": quality or {"hard_fail": False, "kind": "", "flags": []},
         }
