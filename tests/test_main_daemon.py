@@ -501,7 +501,7 @@ def test_grab_one_keeps_with_image_flag_and_immediate_call(monkeypatch):
         def update_images(self, article_urls=None, force=False,
                           image_storage=None):
             calls["update"] = (
-                list(article_urls or []), force, type(image_storage).__name__)
+                list(article_urls or []), force, image_storage)
             return {"scanned": 1, "downloaded": 1}
 
         def close(self):
@@ -510,7 +510,15 @@ def test_grab_one_keeps_with_image_flag_and_immediate_call(monkeypatch):
     monkeypatch.setattr("cli.grab.Crawler", _FakeCrawler)
     monkeypatch.setattr(
         "cli.grab.load_config",
-        lambda path: {"storage": {"local": {"data_path": "output"}}})
+        lambda path: {"storage": {
+            "local": {"data_path": "output"},
+            "resource": {
+                "endpoint_url": "http://localhost:9000",
+                "bucket_name": "newsradar",
+                "access_key_id": "ak",
+                "secret_access_key": "sk",
+            },
+        }})
 
     result = CliRunner().invoke(app, [
         "grab-one", "https://e.com/a?utm_source=x",
@@ -519,7 +527,11 @@ def test_grab_one_keeps_with_image_flag_and_immediate_call(monkeypatch):
     assert result.exit_code == 0, result.output
     assert calls["fetch"] == (
         "https://e.com/a?utm_source=x", OutputStyle.POSTGRESQL, True)
-    assert calls["update"] == (["https://e.com/a"], True, "LocalStorage")
+    assert calls["update"][0] == ["https://e.com/a"]
+    assert calls["update"][1] is True
+    assert calls["update"][2] is None
+    from storage.files import LocalStorage
+    assert not isinstance(calls["update"][2], LocalStorage)
     assert calls["close"] is True
 
 

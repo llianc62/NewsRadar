@@ -27,16 +27,32 @@ def grab_one(
         True, "--content", help="Download article body and save to storage"
     ),
     with_image: bool = typer.Option(
-        False, "--images", help="Download article images (implies Markdown output)"
+        False, "--images",
+        help="Download article images (markdown/html: local images/xxx; "
+             "postgresql: requires storage.resource S3)",
     ),
 ):
     """Fetch a single URL, parse content, optionally download images.
 
     Default: download article body → Markdown files (no images).
-    ``--images``: also download images referenced in the article.
+    ``--images``: also download images referenced in the article
+    (markdown/html: local images/xxx; postgresql: requires storage.resource S3).
     ``--no-content``: fetch metadata only, skip body download.
     """
     config = load_config("config/config.yaml")
+    if output_style == OutputStyle.POSTGRESQL and with_image:
+        resource_cfg = config.get("storage", {}).get("resource", {})
+        required = ("endpoint_url", "bucket_name",
+                    "access_key_id", "secret_access_key")
+        if not all(resource_cfg.get(k) for k in required):
+            print(
+                "抓取失败: output_style=postgresql 下载图片需要配置 "
+                "storage.resource S3（RESOURCE_S3_ENDPOINT_URL / "
+                "RESOURCE_S3_BUCKET_NAME / RESOURCE_S3_ACCESS_KEY_ID / "
+                "RESOURCE_S3_SECRET_ACCESS_KEY）",
+                file=sys.stderr,
+            )
+            raise typer.Exit(code=1)
     data_path = (
         config.get("storage", {}).get("local", {}).get("data_path", "output")
     )
@@ -51,9 +67,13 @@ def grab_one(
         else:
             crawler.fetch(url, output_style, with_content=with_content)
             if with_image:
-                crawler.update_images(
-                    article_urls=[clean_url(url)], force=True,
-                    image_storage=storage)
+                if output_style == OutputStyle.POSTGRESQL:
+                    crawler.update_images(
+                        article_urls=[clean_url(url)], force=True)
+                else:
+                    crawler.update_images(
+                        article_urls=[clean_url(url)], force=True,
+                        image_storage=storage)
     except Exception as e:
         print(f"抓取失败: {e}", file=sys.stderr)
         crawler.close()
