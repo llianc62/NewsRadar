@@ -9,7 +9,7 @@ from __future__ import annotations
 import re
 import html as _html
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import trafilatura
 from readability import Document
@@ -116,7 +116,8 @@ class HtmlParser:
         else:
             markdown = self._to_markdown(content_html)
             if not self._markdown_has_content(markdown):
-                return self._fallback(html, url)
+                fb_md, _ = self._fallback(content_html, url)
+                markdown = fb_md
 
         # 5. HTML → Markdown 后的内容校验（带图短文放宽见 _markdown_has_content）
         if not self._markdown_has_content(markdown):
@@ -395,18 +396,23 @@ class HtmlParser:
 
     # ── Fallback: HTML strip ───────────────────────────────────────
 
-    def _fallback(self, html_text: str, url: str = "") -> Optional[Dict[str, Any]]:
-        """Strip HTML tags, collapse whitespace — used when readability fails."""
-        title = self._extract_title_from_html(html_text)
+    def _fallback(self, html_text: str, url: str = "") -> Tuple[str, Dict[str, Any]]:
+        """Strip HTML tags — used when readability fails. Preserves media.
 
-        author = self._extract_meta(html_text, r'name=["\']author["\']')
-        summary = (
-            self._extract_meta(html_text, r'name=["\']description["\']')
-            or self._extract_meta(html_text, r'property=["\']og:description["\']')
-        )
-        published_at = self._extract_meta(
-            html_text, r'property=["\']article:published_time["\']'
-        )
+        输入为预处理后的 content_html 片段；返回 ``(markdown, meta)``。
+        不按长度丢行、不判定可用性（交上游质量门/内容门）。
+        """
+        meta = {
+            "title": self._extract_title_from_html(html_text),
+            "author": self._extract_meta(html_text, r'name=["\']author["\']'),
+            "summary": (
+                self._extract_meta(html_text, r'name=["\']description["\']')
+                or self._extract_meta(html_text, r'property=["\']og:description["\']')
+            ),
+            "published_at": self._extract_meta(
+                html_text, r'property=["\']article:published_time["\']'
+            ),
+        }
 
         text = re.sub(
             r'<(script|style|nav|header|footer|aside)[^>]*>.*?</\1>',
@@ -415,23 +421,41 @@ class HtmlParser:
             flags=re.DOTALL | re.IGNORECASE,
         )
 
+        text = self._normalize_media_tags(text)
+
+        # <a href="...">视频</a> 在剥标签前转成 markdown 链接
+        text = re.sub(
+            r'<a\b[^>]*\bhref\s*=\s*(?:"([^"]+)"|\'([^\']+)\')[^>]*>\s*视频\s*</a>',
+            lambda m: f"[视频]({m.group(1) or m.group(2)})",
+            text,
+            flags=re.IGNORECASE,
+        )
+
+        # 所有带 src 属性的 <img>（含空/占位/data:）转 ![alt](src)
+        def _img_repl(m: re.Match) -> str:
+            tag = m.group(0)
+            src = HtmlParser._tag_attr(tag, "src")
+            if src is None:
+                return ""
+            alt = HtmlParser._tag_attr(tag, "alt") or ""
+            return f"![{alt}]({src})"
+
+        text = _IMG_TAG_RE.sub(_img_repl, text)
+
+        # 块级标签断行，剩余标签剥除，保留换行结构
+        text = re.sub(
+            r"</?(?:p|div|br|h[1-6]|li|ul|ol|tr|table|blockquote|section|article|pre)"
+            r"(?:\s[^>]*)?/?>",
+            "\n",
+            text,
+            flags=re.IGNORECASE,
+        )
         text = re.sub(r'<[^>]+>', ' ', text)
         text = _html.unescape(text)
-        text = re.sub(r'\s+', ' ', text).strip()
 
-        paragraphs = [p.strip() for p in text.split('\n') if len(p.strip()) > 80]
-        if paragraphs:
-            text = '\n\n'.join(paragraphs)
-
-        if len(text) > 100:
-            return self._build_result(
-                markdown=text,
-                title=title,
-                author=author,
-                published_at=published_at,
-                summary=summary,
-            )
-        return None
+        lines = [re.sub(r"\s+", " ", line).strip() for line in text.split("\n")]
+        markdown = "\n".join(line for line in lines if line)
+        return markdown, meta
 
     @staticmethod
     def _extract_markdown_heading(markdown: str) -> str:
