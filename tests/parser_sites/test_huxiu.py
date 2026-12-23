@@ -183,6 +183,8 @@ class TestHuxiuParserVideoPage:
 
     def test_short_body_video_page_keeps_sentence(self):
         parser = HuxiuParser()
+        fragment, _ = parser._extract(SHORT_BODY_VIDEO_HTML, "https://www.huxiu.com/article/545189.html")
+        assert "<p>短正文一句。</p>" in fragment
         result = parser.parse(SHORT_BODY_VIDEO_HTML, "https://www.huxiu.com/article/545189.html")
         assert result is not None
         md = result["markdown"]
