@@ -79,11 +79,12 @@
 
 ## 图片更新 pipeline（lazy、独立、可关闭）
 
-图片管线基于 `image_origins` 映射表（`original_url_hash → storage_key`，详见 [storage.md](storage.md)）；**图片下载链路不改写 `news_articles.content` / `updated_at` / `news_distilled.content_hash`**，正文始终保留远程图片 URL，详情页渲染时再查表替换为本地 `/media/...`。
+图片管线基于 `image_origins` 映射表（`original_url_hash → storage_key`，详见 [storage.md](storage.md)）；**图片下载链路不改写 `news_articles.content` / `updated_at` / `news_distilled.content_hash`**（一次性 `migrate-legacy-image-paths` 迁移 CLI 是存量旧正文的例外），正文始终保留远程图片 URL，详情页渲染时再查表替换为本地 `/media/...`。
 
 - **候选登记**：正文写入 PostgreSQL 时（`save_news_data` 每页同一事务、`update_article_content`、`update_article_full`）用共享 `news/image_urls.py` 提取远程图片 URL，幂等 `INSERT INTO image_origins ... ON CONFLICT DO NOTHING`（`storage_key = NULL` 待下载；`referer` 为首次登记文章 URL）。登记与那一页正文 INSERT 同事务提交；登记异常包装为 `ImageOriginRegistrationError` 重抛（不被 `psycopg2.Error` 的 100→10→1 降级吞掉，该页正文一并回滚）。只有本次实际写入正文的行登记（hotlist 旧正文空回填 / RSS 旧正文空回填 / manual 覆盖；RSS 旧正文非空不登记；`skip_existing` 不登记）。
 - **首次种子**：`python -m cli backfill-image-origins --days 7` 把近 7 天有正文文章的远程图片 URL 幂等登记进队列（不挂每轮 job）。
 - **手动对账**：`python -m cli reconcile-image-origins [--days N]`（默认 7、最小 1）复用 `S3Storage.list_all_keys("news/")` 全量列举，检查 `image_origins.updated_at` 在最近 N 天内的已映射行（`list_mapped_image_origins(days)`）；S3 名单中不存在的行 `clear_missing_image_origins` 回置 `storage_key=NULL`（`updated_at=NOW()`），不立即下载，由下一轮 60 分钟图片 job 重下。`--days` 过滤的是 `updated_at`（最近一次写映射/回置时间），不是图片首次下载时间，更早的老图需传更大的 `--days`。S3 配置缺失/`list_all_keys` 不存在/抛异常/返回 `None` → 打印错误、退出码 1、**不清任何映射**。定时 `update_images` 不做任何 S3 列举/对账。
+- **存量旧路径迁移**：`python -m cli migrate-legacy-image-paths [--apply] [--batch-size N] [--limit N]` 一次性把正文旧裸 `images/<file>` 改写为 S3 实际存在的 `news/YYYY-MM-DD/images/<file>`；不传 `--apply` 仅演练（默认 dry-run，不写库）；`--batch-size` 默认 500、每批单事务提交；`--limit` 可小批量验证。日期优先级：文章 `updated_at` 日期、`created_at` 日期、`created_at - 1 天`、`created_at + 1 天`；S3 都不存在的保持原样并报告未解析数。只改 `news_articles.content`、不改 `updated_at`；对改写前后 `content_hash`（`sha256(content[:4000])`）变化的文章，按 `UPDATE news_distilled SET content_hash = %s WHERE url = %s AND content_hash = old_hash` 原子守卫刷新提炼行（不做读时预检，原本 stale 的行不命中）；文章更新带 `content = 旧正文` 乐观锁，读取后被并发改写的跳过并报告冲突数；可重跑幂等（已带日期路径不再改写）。S3 列举失败/无图片对象时不写库并退出码 1。执行 `--apply` 前必须完成 `news_articles`/`news_distilled` 两表备份并验证可恢复（`pg_dump -Fc`、`pg_restore` 到临时库核对行数），并先带 `--limit 500 --apply` 小批量验证再全量执行。
 
 `Crawler.update_images(article_urls=None, force=False, image_storage=None)`（daemon `ImageUpdate` job 每 `crawler.image_update_circle` 分钟调用，独立新建 Crawler + `finally stop()`）：
 
