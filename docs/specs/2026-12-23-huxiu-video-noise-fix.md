@@ -15,7 +15,7 @@
 
 根因：
 
-1. **虎嗅视频页没有正文裁剪**：`news/parser/sites/huxiu.py:23-27` 的 `HuxiuParser._extract` 原样返回整页 HTML（只靠 `_preprocess` 删 meta keywords 与 `article__canonical` 卡片），视频页没有任何站点级提取。
+1. **虎嗅视频页没有正文裁剪**：`news/parser/sites/huxiu.py:25-27` 的 `HuxiuParser._extract` 原样返回整页 HTML（只靠 `_preprocess` 删 meta keywords 与 `article__canonical` 卡片），视频页没有任何站点级提取。
 2. **item 74 的整页媒体兜底**（`news/parser/parser.py:121-130`）：readability 对视频页只返回 34 字空壳，markdown 无媒体且可见文本 <100，且 `fragment_had_media` 为真（整页有 `<video>`），于是把**预处理后的整页 HTML** 交给 `_to_markdown` —— 播放器 UI、作者卡、推荐区、页脚、base64 图片全量转进正文，质量门未拦（`hard_fail=False`）。
 
 与 item 89 凤凰网视频页（script/style 泄漏 + JSON-LD 视频）不同根因：item 89 的修复对 555960 无效。
@@ -59,7 +59,7 @@
 
 ## 3. 总体技术结构
 
-1. **`news/parser/sites/huxiu.py:HuxiuParser._extract`（23-27）** 增加视频页分支（照 `IfengParser._extract` 的 lxml 模式，解析失败原样返回 `(html, {"tags": tags})`）：
+1. **`news/parser/sites/huxiu.py:HuxiuParser._extract`（25-27）** 增加视频页分支（照 `IfengParser._extract` 的 lxml 模式，解析失败原样返回 `(html, {"tags": tags})`）：
    - 视频页判据：页面同时存在 class 含 `article__content` 的节点，与 `article__top-video` 容器内的 `<video>` 节点（不依赖 `article-video-tag`，511276 没有它）。
    - 合格则返回干净 HTML 片段 + 原 tags：`<article>` 内依次为：
      - `<h1>`：取 `//h1[contains(@class,'article__title')]` 文本（空则取第一个非空 `//h1`；仍空则省略），文本转义；
