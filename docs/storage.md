@@ -74,9 +74,11 @@ GitHub Actions 中的轻量级存储：
 - **LocalStorage**：本地文件系统
 - **S3Storage**：MinIO/S3 兼容对象存储
 
-接口：`save(data, path, content_type="")` / `get(path)` / `exists(path) -> bool`（Local 判断文件存在，S3 `head_object` 404 返回 False）；`S3Storage.list_all_keys(prefix="") -> list | None` 委托 `S3Client.list_all_objects`（`list_objects_v2` 全量分页不截断，失败记 error 并返回 `None`，供 `reconcile-image-origins` 手动对账区分“空桶”和“列举失败”；`LocalStorage` 无此接口，CLI 报错退出）。
+接口：`save(data, path, content_type="")` / `get(path)` / `exists(path) -> bool`（Local 判断文件存在，S3 `head_object` 404 返回 False）；`S3Storage.list_all_keys(prefix="") -> list | None` 委托 `S3Client.list_all_objects`（`list_objects_v2` 全量分页不截断，失败记 error 并返回 `None`，供 `reconcile-image-origins` 手动对账与 `migrate-legacy-image-paths` 构建日期索引，区分“空桶”和“列举失败”；`LocalStorage` 无此接口，CLI 报错退出）。
 
 图片本地化由 `Crawler.update_images()` 独立 pipeline 完成：图片保存到带日期路径 `news/{D}/images/xxx`（保存重试 3 次），成功仅更新 `image_origins.storage_key`，不改写正文/`content_hash`；详情页渲染时 `_apply_image_origin_map` 查表把远程图片 URL 替换为 `/media/{storage_key}`，`_resolve_image_paths` 继续单趟锚定解析旧裸 `images/...` 与带日期路径（远程未命中 / `/media/...` 不动）。旧 `ImageProcessor` 类已删除。
+
+存量旧裸图片路径由一次性 CLI `python -m cli migrate-legacy-image-paths [--apply] [--batch-size N] [--limit N]` 迁移：默认 dry-run 不写库，`--apply` 才把正文旧裸 `images/<file>` 改写为 S3 实际存在的 `news/YYYY-MM-DD/images/<file>`（只改 `news_articles.content`，不改 `updated_at`）；文章更新按 `content` 旧值乐观锁（`WHERE id = %s AND content = %s`），并发改写则跳过并计入冲突；`news_distilled` 按 `content_hash = old_hash` 原子守卫刷新（`UPDATE ... WHERE url = %s AND content_hash = %s`，不做读时预检，原本 stale 的行不命中）；S3 不存在的路径保留原样并计未解析数；可重跑幂等。**执行 `--apply` 前必须完成 `news_articles`/`news_distilled` 两表备份并验证可恢复（`pg_dump -Fc` + `pg_restore` 到临时库核对行数），先 `--limit 500 --apply` 小批量验证再全量执行。**
 
 S3 配置有两套（均在 `config.yaml` 的 `storage` 段）：
 

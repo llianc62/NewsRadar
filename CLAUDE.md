@@ -31,7 +31,7 @@ cli/
 ├── knowledge.py  # python -m cli knowledge - 知识库 ingest/search/list/clear
 ├── agent.py      # python -m cli agent - 角色定义 create/list/delete
 ├── distill.py    # python -m cli distill - 存量提炼回填（--start/--end/--dry-run）
-├── image_origins.py # python -m cli backfill-image-origins / reconcile-image-origins - 图片映射种子与手动 S3 对账
+├── image_origins.py # python -m cli backfill-image-origins / reconcile-image-origins / migrate-legacy-image-paths - 图片映射种子、手动 S3 对账与旧裸路径迁移
 └── db.py         # python -m cli db clear — 数据库维护
 ```
 
@@ -96,6 +96,9 @@ python -m cli backfill-image-origins --days 7
 
 # Image origin manual S3 reconcile (recent N days by image_origins.updated_at; missing -> pending)
 python -m cli reconcile-image-origins --days 7
+
+# Legacy bare image path migration (dry-run by default; --apply writes; backup both tables first)
+python -m cli migrate-legacy-image-paths [--apply] [--batch-size N] [--limit N]
 
 # MCP Server (standalone)
 python -m agent.mcp.news_server                           # stdio mode (default)
@@ -182,11 +185,12 @@ Config sources ──► Fetcher 实例（每源一个）──► SourceRunner 
 
 ### 图片更新 pipeline（lazy、独立、可关闭）
 
-图片管线基于 `image_origins` 映射表（`original_url_hash → storage_key`），**不改写 `news_articles.content` / `updated_at` / `news_distilled.content_hash`**：
+图片管线基于 `image_origins` 映射表（`original_url_hash → storage_key`），**不改写 `news_articles.content` / `updated_at` / `news_distilled.content_hash`**（一次性 `migrate-legacy-image-paths` 迁移 CLI 是存量旧正文的例外）：
 
 - **登记**：`save_news_data` 每页与正文 INSERT 同一 `with conn:` 事务登记远程图片 URL（`ImageOriginRegistrationError` 不被 100→10→1 降级吞掉，异常回滚该页）；`update_article_content` / `update_article_full` 同事务登记；只登记本次实际写入正文的行（RSS 旧正文非空不登记、`skip_existing` 不登记）。共享工具 `news/image_urls.py`：`normalize_image_url` / `image_url_hash` / `extract_remote_image_urls` / `replace_remote_image_urls`。
 - **种子**：`python -m cli backfill-image-origins --days 7` 幂等登记近 7 天正文远程图片 URL。
 - **手动对账**：`python -m cli reconcile-image-origins [--days N]`（默认 7、最小 1）用 `S3Storage.list_all_keys("news/")` 全量列举检查 `image_origins.updated_at` 最近 N 天内的已映射行；缺失对象行 `clear_missing_image_origins` 回置 `storage_key=NULL`（由下一轮 job 重下）。`--days` 过滤 `updated_at` 不是首次下载时间；S3 配置缺失/列举失败退出码 1 且不清映射。
+- **存量旧路径迁移**：`python -m cli migrate-legacy-image-paths [--apply] [--batch-size N] [--limit N]` 一次性把正文旧裸 `images/<file>` 改写为 S3 实际存在的 `news/YYYY-MM-DD/images/<file>`（日期优先级 `updated_at`、`created_at`、`created_at - 1 天`、`created_at + 1 天`；S3 不存在的保留原样并报未解析数）。默认 dry-run 不写库，`--apply` 才写；只改 `news_articles.content`、不改 `updated_at`；文章更新带 `content` 旧值乐观锁（并发冲突跳过并报告，可重跑幂等）；对改写前后 `content_hash`（`sha256(content[:4000])`）变化的文章按 `WHERE url = %s AND content_hash = old_hash` 原子守卫刷新 `news_distilled.content_hash`（不做读时预检，stale 行不命中）；S3 列举失败/无图片对象时不写库、退出码 1。执行 `--apply` 前必须完成 `news_articles`/`news_distilled` 两表备份并验证可恢复（`pg_dump -Fc` + `pg_restore` 到临时库核对行数），并先 `--limit 500 --apply` 小批量验证再全量。
 - `Crawler.update_images(article_urls=None, force=False, image_storage=None)`（daemon `ImageUpdate` job，每 `crawler.image_update_circle` 分钟新建 Crawler + `finally stop()`）：
   - `crawler.download_images=false` 或 stop → 立即返回零计数。
   - 完整周期只消费待下载队列，不做任何 S3 列举/对账；完整周期忽略 `force=True`（记 warning）。
@@ -231,7 +235,7 @@ Config sources ──► Fetcher 实例（每源一个）──► SourceRunner 
 ### Storage (详见 [docs/storage.md](docs/storage.md))
 
 - **PostgreSQL** — canonical store. ThreadedConnectionPool, batch UPSERT, GIN+trigram CJK search. Two UPSERT templates: `_UPDATE_SET` (preserve content) / `_UPDATE_SET_OVERWRITE` (replace).
-- **图片原始 URL 映射（`image_origins`）** — `original_url_hash CHAR(64) PRIMARY KEY`（`sha256(normalize_image_url(url))`）、`original_url`、`storage_key`（NULL=待下载/丢失）、`referer`、`created_at`/`updated_at`；部分索引 `idx_image_origins_pending` + `idx_image_origins_storage_key`。Migration 012；正文写入同事务登记（`_register_rows` / `_insert_image_origins`），图片 job 消费/回写 `storage_key`（`get_pending_image_origins` / `get_image_origins_by_hashes` / `set_image_origin_storage_key` / `clear_missing_image_origins` / `list_mapped_image_origins` / `mark_failures_completed`）；`S3Storage.list_all_keys` 全量分页列举供手动 CLI `reconcile-image-origins` 对账。
+- **图片原始 URL 映射（`image_origins`）** — `original_url_hash CHAR(64) PRIMARY KEY`（`sha256(normalize_image_url(url))`）、`original_url`、`storage_key`（NULL=待下载/丢失）、`referer`、`created_at`/`updated_at`；部分索引 `idx_image_origins_pending` + `idx_image_origins_storage_key`。Migration 012；正文写入同事务登记（`_register_rows` / `_insert_image_origins`），图片 job 消费/回写 `storage_key`（`get_pending_image_origins` / `get_image_origins_by_hashes` / `set_image_origin_storage_key` / `clear_missing_image_origins` / `list_mapped_image_origins` / `mark_failures_completed`）；`S3Storage.list_all_keys` 全量分页列举供手动 CLI `reconcile-image-origins` 对账与 `migrate-legacy-image-paths` 构建日期索引。
 - **新闻提炼派生层** — `news_distilled`（LLM 提炼行，url 键 + `content_hash` 新鲜度校验 + `summary` 副表优先水合）+ `news_embeddings`（整篇向量，维度同 `KNOWLEDGE_EMBEDDING_DIM`）。`news_articles` schema 零改动；jieba 模式无写入方，表空即降级。写入方：**`news/distill_batch.py` 的 `DistillBatchJob`**（daemon `DistillBatch` 定时任务 + `batch_distill.enabled` 开关，每 2h 批量、本地 Ollama、spike 定档 `qwen3:8b`、并发 1；窗口候选读取 → `_distill_article` → `apply_distill_result` 单篇事务 → embeddings 补写 → `_retry_distill_failures`/`backfill_distilled`）；`analyzer.backend` 只管爬取链路（jieba），`_retry_distill_failures`/`backfill_distilled` 由批量任务驱动（回滚态 backend=agent 仍走 crawler 门控段 + `fetch_all`/单条 `fetch` persist 后 `_persist_distilled`/`_persist_embeddings` 旧挂接）；语义失败走 `failed_tasks` type=`distill` 重试预算；推送 `get_incremental_news(…, distilled_only=true)`；CLI `python -m cli distill` 存量回填。口径：候选读取/回填/停摆判定统一按 `crawler.failure_retention_days`（默认 7 天）滚动窗口收口（每轮末尾 `backfill_distilled(days=...)` 同口径安全网；更早历史不回填，需 CLI 手动）；无领取/状态表（只读候选查询 + 逐篇单行事务幂等，CLI×daemon 并发最多重复调用一次本地 LLM，`DistillBatchJob` 本轮内存去重防同轮重复）。
 - **SQLite + S3** — Cloud CI backend. One `.db` per day, uploaded to S3.
 - **Cloud sync** — downloads daily DBs, enriches content, UPSERTs into PG.
