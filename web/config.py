@@ -4,8 +4,10 @@
 Leaf module with no dependencies on other web.* modules.
 """
 
+import html as html_lib
 import re
 from pathlib import Path
+from urllib.parse import urlparse
 
 import mistune
 from jinja2 import Environment, FileSystemLoader, select_autoescape
@@ -60,6 +62,32 @@ _IMG_TAG_RE = re.compile(r"<img\b[^>]*>")
 _STANDALONE_IMG_P_RE = re.compile(r"<p>\s*(<img\b[^>]*>)\s*</p>")
 _IMG_ALT_RE = re.compile(r'\balt="([^"]*)"')
 
+_VIDEO_MIME_TYPES = {
+    ".mp4": "video/mp4",
+    ".webm": "video/webm",
+    ".ogg": "video/ogg",
+    ".ogv": "video/ogg",
+}
+_VIDEO_BLOCK_RE = re.compile(
+    r'<p>\s*<a href="([^"]+)"[^>]*>\s*视频\s*</a>\s*</p>'
+    r'(?:\s*<figure class="article-figure">\s*(<img\b[^>]*>)'
+    r'(?:<figcaption>.*?</figcaption>)?\s*</figure>)?',
+    re.DOTALL,
+)
+
+
+def _video_mime(href: str) -> str:
+    """Return MIME type when href points at a natively playable video."""
+    parsed = urlparse(html_lib.unescape(href))
+    if parsed.scheme not in ("http", "https"):
+        return ""
+    return _VIDEO_MIME_TYPES.get(Path(parsed.path).suffix.lower(), "")
+
+
+def _tag_attr(tag: str, name: str) -> str:
+    match = re.search(rf'\b{name}="([^"]*)"', tag)
+    return match.group(1) if match else ""
+
 
 def _add_lazy_loading(html: str) -> str:
     """Add loading="lazy" to every <img> tag that lacks it."""
@@ -84,12 +112,40 @@ def _figure_standalone_images(html: str) -> str:
     return _STANDALONE_IMG_P_RE.sub(_figure, html)
 
 
+def _video_cards(html: str) -> str:
+    """Turn standalone native-video links (+ adjacent thumbnail) into players."""
+    def _replace(m: re.Match) -> str:
+        href = m.group(1)
+        mime = _video_mime(href)
+        if not mime:
+            return m.group(0)
+        img_tag = m.group(2) or ""
+        poster = _tag_attr(img_tag, "src") if img_tag else ""
+        alt = _tag_attr(img_tag, "alt") if img_tag else ""
+        poster_attr = f' poster="{poster}"' if poster else ""
+        label = alt or "视频"
+        return (
+            '<figure class="article-video">'
+            '<div class="article-video-frame">'
+            f'<video controls preload="none" playsinline{poster_attr} '
+            f'aria-label="{label}">'
+            f'<source src="{href}" type="{mime}">'
+            '</video>'
+            '</div>'
+            f'<figcaption><a class="article-video-source" href="{href}" '
+            'target="_blank" rel="noopener">在新窗口打开视频</a></figcaption>'
+            '</figure>'
+        )
+    return _VIDEO_BLOCK_RE.sub(_replace, html)
+
+
 def _markdown_filter(text: str) -> Markup:
     """Jinja2 filter: convert Markdown text to safe HTML."""
     if not text:
         return Markup("")
     html = _add_lazy_loading(_md_renderer(text))
-    return Markup(_figure_standalone_images(html))
+    html = _figure_standalone_images(html)
+    return Markup(_video_cards(html))
 
 
 # Jinja2 Environment

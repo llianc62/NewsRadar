@@ -235,6 +235,63 @@
   font-family: 'DM Sans', sans-serif;
 }
 
+/* Video card */
+.article-body figure.article-video {
+  margin: 1.6em auto;
+}
+.article-video-frame {
+  background: #000;
+  border: 1px solid var(--border-light);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-sm);
+  overflow: hidden;
+}
+.article-body .article-video video {
+  display: block;
+  width: 100%;
+  max-height: 70vh;
+  aspect-ratio: 16 / 9;
+  object-fit: contain;
+  background: #000;
+}
+.article-video-source {
+  font-size: 13px;
+  color: var(--text-muted);
+  text-decoration: none;
+  border-bottom: 1px solid transparent;
+  font-family: 'DM Sans', sans-serif;
+}
+.article-video-source:hover,
+.article-video-source:focus-visible {
+  color: var(--accent);
+  border-bottom-color: currentColor;
+}
+.article-video-fallback {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 16px;
+  border: 1px dashed var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-warm);
+}
+.article-body .article-video-fallback img {
+  display: block;
+  max-width: 100%;
+  max-height: 70vh;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  cursor: default;
+  box-shadow: none;
+}
+.article-video-fallback span {
+  font-size: 13px;
+  color: var(--text-muted);
+  font-family: 'DM Sans', sans-serif;
+}
+
 /* Broken image placeholder */
 .article-img-failed {
   display: flex;
@@ -548,11 +605,42 @@ function refetchArticle() {
     box.textContent = '图片加载失败';
     img.replaceWith(box);
   }
+  function handleVideoError(video) {
+    var fig = video.closest('figure.article-video');
+    if (!fig || fig.dataset.videoFailed) return;
+    var frame = fig.querySelector('.article-video-frame');
+    if (!frame) return;
+    fig.dataset.videoFailed = '1';
+    var box = document.createElement('div');
+    box.className = 'article-video-fallback';
+    var poster = video.getAttribute('poster') || '';
+    if (poster) {
+      var img = document.createElement('img');
+      img.src = poster;
+      img.alt = video.getAttribute('aria-label') || '视频';
+      img.loading = 'lazy';
+      box.appendChild(img);
+    }
+    var note = document.createElement('span');
+    note.textContent = '视频无法在此播放，请使用下方链接打开原视频';
+    box.appendChild(note);
+    frame.replaceWith(box);
+  }
   body.addEventListener('error', function(e) {
-    if (e.target && e.target.tagName === 'IMG') replaceWithPlaceholder(e.target);
+    var target = e.target;
+    if (!target) return;
+    if (target.tagName === 'IMG') { replaceWithPlaceholder(target); return; }
+    if (target.tagName === 'VIDEO') { handleVideoError(target); return; }
+    if (target.tagName === 'SOURCE') {
+      var video = target.closest('video');
+      if (video) handleVideoError(video);
+    }
   }, true);
   body.querySelectorAll('img').forEach(function(img) {
     if (img.complete && img.naturalWidth === 0) replaceWithPlaceholder(img);
+  });
+  body.querySelectorAll('figure.article-video video').forEach(function(video) {
+    if (video.error) handleVideoError(video);
   });
 
   var overlay = document.getElementById('lightbox');

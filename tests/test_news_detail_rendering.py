@@ -116,3 +116,86 @@ def test_news_detail_page_renders_figure_and_lightbox():
     assert "article-img-failed" in body
     assert "addEventListener('error'" in body
     assert "addEventListener('keydown'" in body
+
+
+def test_video_link_with_adjacent_thumbnail_becomes_video_card():
+    md = (
+        "# 测试视频\n\n"
+        "[视频](https://video19.ifeng.com/video09/2026/12/22/p1.mp4)\n\n"
+        "![测试视频](https://x0.ifengimg.com/thumb.jpg)"
+    )
+    html = str(_markdown_filter(md))
+    assert '<figure class="article-video">' in html
+    assert (
+        '<video controls preload="none" playsinline '
+        'poster="https://x0.ifengimg.com/thumb.jpg" aria-label="测试视频">'
+    ) in html
+    assert (
+        '<source src="https://video19.ifeng.com/video09/2026/12/22/p1.mp4" '
+        'type="video/mp4">'
+    ) in html
+    assert (
+        '<a class="article-video-source" '
+        'href="https://video19.ifeng.com/video09/2026/12/22/p1.mp4" '
+        'target="_blank" rel="noopener">在新窗口打开视频</a>'
+    ) in html
+    assert '<figure class="article-figure">' not in html
+
+
+def test_video_link_without_thumbnail_still_becomes_card():
+    html = str(_markdown_filter("[视频](https://cdn.example.com/clip.webm)"))
+    assert '<figure class="article-video">' in html
+    assert '<video controls preload="none" playsinline aria-label="视频">' in html
+    assert "poster=" not in html
+    assert (
+        '<source src="https://cdn.example.com/clip.webm" type="video/webm">'
+    ) in html
+
+
+def test_video_link_allows_query_string_and_ogg():
+    html = str(
+        _markdown_filter("[视频](https://cdn.example.com/clip.ogg?token=abc)")
+    )
+    assert (
+        '<source src="https://cdn.example.com/clip.ogg?token=abc" type="video/ogg">'
+    ) in html
+
+
+def test_non_video_and_non_standalone_links_remain_unchanged():
+    md = (
+        "[视频](https://example.com/page)\n\n"
+        "[视频](https://cdn.example.com/playlist.m3u8)\n\n"
+        "[视频教程](https://cdn.example.com/a.mp4)\n\n"
+        "看这里 [视频](https://cdn.example.com/a.mp4) 说明"
+    )
+    html = str(_markdown_filter(md))
+    assert "article-video" not in html
+    assert html.count("<p>") == 4
+    assert 'href="https://cdn.example.com/playlist.m3u8"' in html
+
+
+def test_video_card_preserves_escaped_thumbnail_alt():
+    md = '[视频](https://cdn.example.com/v.mp4)\n\n![a & b "q"](https://cdn.example.com/p.jpg)'
+    html = str(_markdown_filter(md))
+    p = _Attrs()
+    p.feed(html)
+    video_attrs = [a for t, a in p.tags if t == "video"][0]
+    assert video_attrs["poster"] == "https://cdn.example.com/p.jpg"
+    assert video_attrs["aria-label"] == 'a & b "q"'
+
+
+def test_news_detail_page_renders_video_card_and_fallback_hooks():
+    db = MagicMock()
+    db.get_news_by_id.return_value = _make_article(
+        "# 视频标题\n\n[视频](https://cdn.example.com/v.mp4)\n\n"
+        "![视频标题](https://cdn.example.com/p.jpg)"
+    )
+    db.get_image_local_keys.return_value = {}
+    client = TestClient(create_app(db, {}, agent_config={}))
+    resp = client.get("/news/1")
+    assert resp.status_code == 200
+    body = resp.text
+    assert '<figure class="article-video">' in body
+    assert '<video controls preload="none" playsinline' in body
+    assert "article-video-fallback" in body
+    assert "handleVideoError" in body
