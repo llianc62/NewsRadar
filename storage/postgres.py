@@ -3542,6 +3542,52 @@ class PostgreSQL:
                 )
                 return [(r[0], r[1]) for r in cur.fetchall() or []]
 
+    def get_legacy_image_articles(
+        self, after_id: int, limit: int,
+    ) -> List[Tuple[int, str, datetime, datetime, str]]:
+        """Return ``(id, url, created_at, updated_at, content)`` past *after_id*."""
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """SELECT a.id, a.url, a.created_at, a.updated_at, a.content
+                       FROM news_articles a
+                       WHERE a.id > %s AND a.content LIKE %s
+                       ORDER BY a.id
+                       LIMIT %s""",
+                    (after_id, "%images/%", limit),
+                )
+                return list(cur.fetchall() or [])
+
+    def apply_legacy_image_updates(
+        self,
+        updates: List[Tuple[int, str, str, Optional[str], Optional[str], Optional[str]]],
+    ) -> Tuple[int, int, List[int]]:
+        """Update article content with old-content lock; refresh matching hashes."""
+        if not updates:
+            return (0, 0, [])
+        articles_updated = 0
+        hashes_updated = 0
+        conflict_ids: List[int] = []
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                for article_id, old_content, new_content, url, old_hash, new_hash in updates:
+                    cur.execute(
+                        "UPDATE news_articles SET content = %s WHERE id = %s AND content = %s",
+                        (new_content, article_id, old_content),
+                    )
+                    if cur.rowcount != 1:
+                        conflict_ids.append(article_id)
+                        continue
+                    articles_updated += 1
+                    if old_hash is not None:
+                        cur.execute(
+                            "UPDATE news_distilled SET content_hash = %s WHERE url = %s AND content_hash = %s",
+                            (new_hash, url, old_hash),
+                        )
+                        if cur.rowcount == 1:
+                            hashes_updated += 1
+        return (articles_updated, hashes_updated, conflict_ids)
+
     def list_failure_contexts(
         self,
         task_type: str,
