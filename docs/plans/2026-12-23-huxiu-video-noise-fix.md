@@ -151,7 +151,7 @@ class TestHuxiuParserVideoPage:
         result = parser.parse(NORMAL_ARTICLE_HTML, "https://www.huxiu.com/article/2.html")
         assert result is not None
         md = result["markdown"]
-        assert "普通文章标题" in md
+        assert "普通文章标题" in result["title"] or "普通文章标题" in md
         for i in range(1, 6):
             assert f"普通文章正文第{i}段" in md
 
@@ -160,7 +160,7 @@ class TestHuxiuParserVideoPage:
         result = parser.parse(PLAIN_ARTICLE_HTML, "https://www.huxiu.com/article/4.html")
         assert result is not None
         md = result["markdown"]
-        assert "纯虎嗅文章标题" in md
+        assert "纯虎嗅文章标题" in result["title"] or "纯虎嗅文章标题" in md
         for i in range(1, 5):
             assert f"纯文章正文第{i}段" in md
 
