@@ -24,8 +24,8 @@
 
 1. `article__content` 只有裸文本节点（无 `<p>`、9/21 字短片正文）：片段必须把它包成 `<p>`，markdown 保留该句 — 由 Task 1 `test_short_body_video_page_keeps_sentence` 钉住。
 2. `article__content` 内嵌 `data:image/png;base64,...`：最终 markdown 不得含 `data:image`（基类 `_sanitize_markdown_media` 第二道保险）— 由 Task 1 `test_full_video_page_extracts_clean_fragment` 钉住。
-3. `article__top-video` 内无 `<video>` 的普通虎嗅文章页：不得进入视频分支，正文完整 — 由 Task 1 `test_normal_article_page_unchanged` 钉住。
-4. 视频页缺 `article__title` / h1 为空：不抛异常，仍输出视频 + 正文 — 由 Task 1 `test_video_page_without_title_still_extracts` 钉住。
+3. 普通虎嗅文章页（有 `article__content`、无 `article__top-video`，及有 `article__top-video` 但无 `<video>`）：不得进入视频分支，正文完整 — 由 Task 1 `test_normal_article_page_unchanged` 与 `test_plain_article_without_top_video_unchanged` 钉住。
+4. 视频页缺 `article__title` / h1 为空：不抛异常，片段无 `<h1>`，仍输出视频 + 正文 — 由 Task 1 `test_video_page_without_title_still_extracts` 钉住。
 5. 页面缺 `article__content`（但有 `article__top-video` 内 `<video>`）：不得进入视频分支，`_extract` 原样返回整页 — 由 Task 1 `test_missing_content_node_falls_back_to_full_html` 钉住。
 
 ---
@@ -42,15 +42,7 @@
 
 - [ ] **Step 1: 写失败测试**
 
-在 `tests/parser_sites/test_huxiu.py` 顶部把 import 改为：
-
-```python
-import re
-import pytest
-from news.parser.sites.huxiu import HuxiuParser
-```
-
-在文件末尾追加（`re` 仅用于标题缺省测试的 `re.search(r"^# ", md, re.M) is None`）：
+在文件末尾追加测试（不改 `tests/parser_sites/test_huxiu.py` 顶部现有 import）：
 
 ```python
 VIDEO_PAGE_HTML = (
@@ -102,6 +94,18 @@ NORMAL_ARTICLE_HTML = (
     '</body></html>'
 )
 
+PLAIN_ARTICLE_HTML = (
+    '<html><head><title>纯文章</title></head><body>'
+    '<h1 class="article__title">纯虎嗅文章标题</h1>'
+    '<div class="article__content">'
+    + ''.join(
+        f'<p>纯文章正文第{i}段，没有视频容器也要完整保留。</p>'
+        for i in range(1, 5)
+    )
+    + '</div>'
+    '</body></html>'
+)
+
 
 class TestHuxiuParserVideoPage:
     NOISE_STRINGS = (
@@ -133,12 +137,14 @@ class TestHuxiuParserVideoPage:
 
     def test_video_page_without_title_still_extracts(self):
         parser = HuxiuParser()
+        fragment, _ = parser._extract(NO_TITLE_VIDEO_HTML, "https://www.huxiu.com/article/1.html")
+        assert fragment.startswith("<article>")
+        assert "<h1>" not in fragment
         result = parser.parse(NO_TITLE_VIDEO_HTML, "https://www.huxiu.com/article/1.html")
         assert result is not None
         md = result["markdown"]
         assert "[视频](https://video.huxiu.com/notitle.mp4)" in md
         assert "无标题正文。" in md
-        assert re.search(r"^# ", md, re.M) is None
 
     def test_normal_article_page_unchanged(self):
         parser = HuxiuParser()
@@ -148,6 +154,15 @@ class TestHuxiuParserVideoPage:
         assert "普通文章标题" in md
         for i in range(1, 6):
             assert f"普通文章正文第{i}段" in md
+
+    def test_plain_article_without_top_video_unchanged(self):
+        parser = HuxiuParser()
+        result = parser.parse(PLAIN_ARTICLE_HTML, "https://www.huxiu.com/article/4.html")
+        assert result is not None
+        md = result["markdown"]
+        assert "纯虎嗅文章标题" in md
+        for i in range(1, 5):
+            assert f"纯文章正文第{i}段" in md
 
     def test_missing_content_node_falls_back_to_full_html(self):
         html = (
@@ -165,7 +180,7 @@ class TestHuxiuParserVideoPage:
 - [ ] **Step 2: 跑测试确认失败**
 
 Run: `uv run pytest tests/parser_sites/test_huxiu.py -q`
-Expected: `TestHuxiuParserVideoPage` 中 `test_full_video_page_extracts_clean_fragment`、`test_short_body_video_page_keeps_sentence`、`test_video_page_without_title_still_extracts` FAIL（整页噪音入库 / 无 `[视频]`）；`test_normal_article_page_unchanged` 与 `test_missing_content_node_falls_back_to_full_html` PASS；旧用例全部 PASS。
+Expected: `TestHuxiuParserVideoPage` 中 `test_full_video_page_extracts_clean_fragment`、`test_short_body_video_page_keeps_sentence`、`test_video_page_without_title_still_extracts` FAIL（整页噪音入库 / 无 `[视频]`）；`test_normal_article_page_unchanged`、`test_plain_article_without_top_video_unchanged` 与 `test_missing_content_node_falls_back_to_full_html` PASS；旧用例全部 PASS。
 
 - [ ] **Step 3: 实现视频页片段提取**
 
@@ -189,6 +204,8 @@ from news.parser.parser import HtmlParser
         # 元数据改从原始 HTML 提取后，tags 仍取剔除 meta keywords 的来源，
         # 否则站点标识会污染 tags（_preprocess 的清理不再影响元数据）。
         tags = self._extract_metadata(self._preprocess(html, url), url)["tags"]
+        if "article__top-video" not in html:
+            return html, {"tags": tags}
         try:
             tree = lxml_html.fromstring(html)
         except Exception:
@@ -234,7 +251,7 @@ from news.parser.parser import HtmlParser
 - [ ] **Step 4: 跑测试确认通过**
 
 Run: `uv run pytest tests/parser_sites/test_huxiu.py -q`
-Expected: 全部 PASS（含旧 `_preprocess`/`parse` 用例与 5 个新用例）。
+Expected: 全部 PASS（含旧 `_preprocess`/`parse` 用例与 6 个新用例）。
 
 - [ ] **Step 5: Commit**
 
