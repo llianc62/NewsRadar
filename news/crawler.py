@@ -1021,7 +1021,9 @@ class Crawler:
             return False
         return False
 
-    def enrich_content(self, *items) -> None:
+    def enrich_content(
+        self, *items, refetch_article_id: int | None = None,
+    ) -> None:
         """Fill missing article bodies (no analyze, no persist, no images)."""
         targets: List[Any] = []
         raw_items: List[Any] = []
@@ -1032,6 +1034,7 @@ class Crawler:
                 item = self._dict_to_newsitem(raw)
             else:
                 continue
+            item.refetch_article_id = refetch_article_id
             if not _item_get(item, "url", "") or _item_get(item, "content", ""):
                 continue
             raw_items.append(raw)
@@ -1336,10 +1339,13 @@ class Crawler:
             "rank": _item_get(item, "rank", 0) or 0,
             "guid": _item_get(item, "guid", "") or "",
             "mobile_url": _item_get(item, "mobile_url", "") or "",
-            "published_at": _item_get(item, "published_at", "") or "",
+            "published_at": str(_item_get(item, "published_at", "") or ""),
             "error": error,
             "error_kind": error_kind,
         }
+        refetch_article_id = _item_get(item, "refetch_article_id", None)
+        if refetch_article_id is not None:
+            context["refetch_article_id"] = int(refetch_article_id)
         if quality_flags is not None:
             context["quality_flags"] = quality_flags
         try:

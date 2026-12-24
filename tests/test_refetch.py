@@ -180,3 +180,4 @@ class TestRefetchInterrupted:
 
         db.update_article_full.assert_not_called()
         assert notif["status"] == "failed"
+        assert crawler.enrich_content.call_args.kwargs["refetch_article_id"] == 1

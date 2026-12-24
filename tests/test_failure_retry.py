@@ -945,6 +945,46 @@ class TestRecordFailureContext:
         context = mock_pg.record_failure.call_args[0][1]
         assert context["error"] == "404 Not Found"
 
+    def test_failure_context_serializes_datetime_and_marker(
+        self, retry_crawler, mock_pg,
+    ):
+        from datetime import datetime
+        import json
+
+        mock_pg.record_failure.return_value = 1
+        item = {
+            "url": "https://www.huxiu.com/article/555960.html",
+            "source_id": "huxiu",
+            "published_at": datetime(2026, 12, 25, 1, 0, 0),
+            "refetch_article_id": 555960,
+        }
+
+        retry_crawler._record_content_fetch_failure(item, "WAF challenge")
+
+        context = mock_pg.record_failure.call_args[0][1]
+        assert isinstance(context["published_at"], str)
+        assert context["published_at"] != ""
+        assert context["refetch_article_id"] == 555960
+        json.dumps(context)
+
+    def test_failure_context_without_marker_has_no_refetch_key(
+        self, retry_crawler, mock_pg,
+    ):
+        from datetime import datetime
+
+        mock_pg.record_failure.return_value = 1
+        item = {
+            "url": "https://example.com/x",
+            "source_id": "test",
+            "published_at": datetime(2026, 12, 25, 1, 0, 0),
+        }
+
+        retry_crawler._record_content_fetch_failure(item, "timeout")
+
+        context = mock_pg.record_failure.call_args[0][1]
+        assert "refetch_article_id" not in context
+        assert isinstance(context["published_at"], str)
+
     def test_parse_none_records_failure(
         self, retry_crawler, mock_pg, monkeypatch,
     ):

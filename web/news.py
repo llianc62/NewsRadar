@@ -225,7 +225,7 @@ def _run_refetch(article_id: int, crawler, notif: dict, db, ns) -> None:
             raise ValueError("文章不存在")
 
         article["content"] = ""
-        crawler.enrich_content(article)
+        crawler.enrich_content(article, refetch_article_id=article_id)
         if not article.get("content"):
             # 抓取失败/被关闭信号打断:不写回空正文,保留库中原正文
             raise RuntimeError("正文抓取失败,已保留原正文")

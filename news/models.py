@@ -2,7 +2,7 @@
 """Data models for news items."""
 
 from dataclasses import dataclass, field
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 
 @dataclass
@@ -29,6 +29,7 @@ class NewsItem:
     sentiment_score: int = 0    # 情感值 0-100（50=中性）
     published_at: str = ""
     crawled_at: str = ""        # 云端抓取时间（来自 SQLite created_at）
+    refetch_article_id: Optional[int] = None  # 非持久化路由标记：refetch 失败来源文章 id
 
 
 @dataclass
