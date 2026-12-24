@@ -69,9 +69,12 @@ _VIDEO_MIME_TYPES = {
     ".ogv": "video/ogg",
 }
 _VIDEO_BLOCK_RE = re.compile(
-    r'<p>\s*<a href="([^"]+)"[^>]*>\s*视频\s*</a>\s*</p>'
-    r'(?:\s*<figure class="article-figure">\s*(<img\b[^>]*>)'
-    r'(?:<figcaption>.*?</figcaption>)?\s*</figure>)?',
+    r'<p>\s*<a href="([^"]+)"[^>]*>\s*视频\s*</a>\s*'
+    r'(?:'
+    r'</p>(?:\s*<figure class="article-figure">\s*(<img\b[^>]*>)'
+    r'(?:<figcaption>.*?</figcaption>)?\s*</figure>)?'
+    r'|(?:<br\s*/?>\s*)?(<img\b[^>]*>)?\s*</p>'
+    r')',
     re.DOTALL,
 )
 
@@ -119,7 +122,7 @@ def _video_cards(html: str) -> str:
         mime = _video_mime(href)
         if not mime:
             return m.group(0)
-        img_tag = m.group(2) or ""
+        img_tag = m.group(2) or m.group(3) or ""
         poster = _tag_attr(img_tag, "src") if img_tag else ""
         alt = _tag_attr(img_tag, "alt") if img_tag else ""
         poster_attr = f' poster="{poster}"' if poster else ""
