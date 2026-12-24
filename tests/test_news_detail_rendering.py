@@ -199,3 +199,52 @@ def test_news_detail_page_renders_video_card_and_fallback_hooks():
     assert '<video controls preload="none" playsinline' in body
     assert "article-video-fallback" in body
     assert "handleVideoError" in body
+def test_video_link_with_br_hard_break_and_thumbnail_becomes_card():
+    md = (
+        "[视频](https://video19.ifeng.com/video09/2026/12/22/p1.mp4)  \n"
+        "![测试视频](https://x0.ifengimg.com/thumb.jpg)"
+    )
+    html = str(_markdown_filter(md))
+    assert '<figure class="article-video">' in html
+    assert (
+        '<video controls preload="none" playsinline '
+        'poster="https://x0.ifengimg.com/thumb.jpg" aria-label="测试视频">'
+    ) in html
+    assert (
+        '<source src="https://video19.ifeng.com/video09/2026/12/22/p1.mp4" '
+        'type="video/mp4">'
+    ) in html
+    assert '<figure class="article-figure">' not in html
+    assert "<br" not in html
+    assert ">视频</a>" not in html
+
+
+def test_br_video_blocks_multiple_and_following_text_stays():
+    md = (
+        "[视频](https://cdn.example.com/a.mp4)  \n"
+        "![](https://cdn.example.com/a.jpg)\n\n"
+        "[视频](https://cdn.example.com/b.mp4)  \n"
+        "![](https://cdn.example.com/b.jpg)\n\n"
+        "正文结尾"
+    )
+    html = str(_markdown_filter(md))
+    assert html.count('<figure class="article-video">') == 2
+    assert 'poster="https://cdn.example.com/a.jpg"' in html
+    assert 'poster="https://cdn.example.com/b.jpg"' in html
+    assert "<p>正文结尾</p>" in html
+
+
+def test_br_video_link_with_following_text_not_converted():
+    md = "[视频](https://cdn.example.com/a.mp4)  \n这是说明文字"
+    html = str(_markdown_filter(md))
+    assert "article-video" not in html
+    assert '<a href="https://cdn.example.com/a.mp4">视频</a>' in html
+    assert "这是说明文字" in html
+
+
+def test_br_non_video_link_with_thumbnail_not_converted():
+    md = "[视频](https://example.com/page)  \n![](https://cdn.example.com/a.jpg)"
+    html = str(_markdown_filter(md))
+    assert "article-video" not in html
+    assert '<a href="https://example.com/page">视频</a>' in html
+    assert '<img src="https://cdn.example.com/a.jpg"' in html
