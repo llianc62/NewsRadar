@@ -243,9 +243,42 @@ def test_update_images_pending_row_download_success(monkeypatch):
     assert fake.requests[0].referer == "https://e/a1"
     saved = next(iter(storage.saved))
     assert pg.storage_key_updates == [("h1", saved)]
-    assert saved.startswith("news/") and "/images/x.jpg" in saved
+    assert saved.startswith("news/")
+    assert saved.endswith("/images/h1_x.jpg")
     assert pg.recorded == [] and pg.retried == []
     assert pg.completed == [] and pg.bulk_completed == []
+    c.stop()
+
+
+def test_update_images_same_basename_different_urls_get_distinct_keys(monkeypatch):
+    u1 = "https://cdn1/sampleSnapshot_10_0.jpg"
+    u2 = "https://cdn2/sampleSnapshot_10_0.jpg"
+    h1, h2 = image_url_hash(u1), image_url_hash(u2)
+    pg = FakeImagePg(pending=[
+        {"original_url_hash": h1, "original_url": u1, "referer": "https://e/1"},
+        {"original_url_hash": h2, "original_url": u2, "referer": "https://e/2"},
+    ])
+    c = _crawler(pg)
+    storage = RecordingStorage()
+    fake = FakeImageDownloader({u1: _ok(), u2: _ok()})
+    monkeypatch.setattr(c, "_get_image_downloader", lambda: fake)
+    res = c.update_images(image_storage=storage)
+    assert res["applied"] == 2
+    keys = dict(pg.storage_key_updates)
+    assert keys[h1] != keys[h2]
+    assert keys[h1].endswith(f"/images/{h1[:12]}_sampleSnapshot_10_0.jpg")
+    assert keys[h2].endswith(f"/images/{h2[:12]}_sampleSnapshot_10_0.jpg")
+    assert len(storage.saved) == 2
+    c.stop()
+
+
+def test_save_image_response_default_has_no_prefix():
+    c = _crawler(FakeImagePg())
+    storage = RecordingStorage()
+    resp = DownloadResponse(ok=True, content=b"b", content_type="image/png")
+    path, err = c._save_image_response(
+        storage, resp, "news/2026-12-25/images", "https://cdn/x.png")
+    assert (path, err) == ("news/2026-12-25/images/x.png", "")
     c.stop()
 
 
