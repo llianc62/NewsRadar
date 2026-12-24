@@ -1437,3 +1437,120 @@ class TestRetryFailedTasksIntegration:
                         "DELETE FROM image_origins WHERE original_url_hash = %s",
                         (image_hash,))
             self._cleanup_test_data(integration_pg_db, [article_url, image_url])
+
+
+class TestRefetchMarkerRetry:
+    """Refetch-origin failed tasks must be re-fetched even when old content exists."""
+
+    @staticmethod
+    def _marked_task(task_id, url, article_id=555960):
+        task = _task(task_id, url)
+        task["context"]["refetch_article_id"] = article_id
+        return task
+
+    def test_retry_without_marker_still_skips_existing_content(
+        self, retry_crawler, mock_pg, monkeypatch,
+    ):
+        mock_pg.cleanup_expired_failures.return_value = 0
+        url = "https://example.com/existing"
+        mock_pg.get_pending_failures.return_value = [_task(7, url)]
+        mock_pg.get_missing_content_articles.return_value = []
+        mock_pg.article_has_content.return_value = True
+        dl, parser = _wire_retry(retry_crawler, monkeypatch)
+
+        result = retry_crawler.retry_failed_tasks()
+
+        assert result["content_retried"] == 0
+        assert result["content_success"] == 0
+        assert dl.requests == []
+        assert parser.calls == []
+        mock_pg.update_article_full.assert_not_called()
+        mock_pg.save_news_data.assert_not_called()
+        mock_pg.mark_failure_completed.assert_called_once_with(7)
+        mock_pg.mark_failure_retried.assert_not_called()
+
+    def test_retry_with_marker_forces_refetch_and_updates_article(
+        self, retry_crawler, mock_pg, monkeypatch,
+    ):
+        from unittest.mock import MagicMock
+
+        mock_pg.cleanup_expired_failures.return_value = 0
+        url = "https://www.huxiu.com/article/555960.html"
+        mock_pg.get_pending_failures.return_value = [
+            self._marked_task(9, url, 555960)]
+        mock_pg.get_missing_content_articles.return_value = []
+        mock_pg.article_has_content.return_value = True
+        mock_pg.update_article_full.return_value = True
+        dl, parser = _wire_retry(
+            retry_crawler, monkeypatch, {url: _ok(url)})
+        retry_crawler._analyze_items = MagicMock()
+        persist_settled = MagicMock(wraps=retry_crawler._persist_settled)
+        monkeypatch.setattr(retry_crawler, "_persist_settled", persist_settled)
+
+        result = retry_crawler.retry_failed_tasks()
+
+        assert result["content_retried"] == 1
+        assert result["content_success"] == 1
+        assert [r.url for r in dl.requests] == [url]
+        assert len(parser.calls) == 1
+        mock_pg.update_article_full.assert_called_once()
+        args, kwargs = mock_pg.update_article_full.call_args
+        assert args[0] == 555960
+        assert kwargs["content"] == _RESULT["markdown"]
+        assert kwargs["tags"] == ["t"]
+        assert kwargs["author"] == "A"
+        assert kwargs["summary"] == "S"
+        assert kwargs["category"] == "C"
+        assert kwargs["published_at"] == "2026-12-01 00:00:00"
+        mock_pg.save_news_data.assert_not_called()
+        persist_settled.assert_not_called()
+        mock_pg.mark_failure_completed.assert_called_once_with(9)
+        mock_pg.mark_failure_retried.assert_not_called()
+
+    def test_retry_with_marker_parse_empty_keeps_old_content(
+        self, retry_crawler, mock_pg, monkeypatch,
+    ):
+        mock_pg.cleanup_expired_failures.return_value = 0
+        url = "https://www.huxiu.com/article/545189.html"
+        mock_pg.get_pending_failures.return_value = [
+            self._marked_task(10, url, 545189)]
+        mock_pg.get_missing_content_articles.return_value = []
+        mock_pg.article_has_content.return_value = True
+        _wire_retry(retry_crawler, monkeypatch, {url: _ok(url)},
+                    parser_result=None)
+
+        result = retry_crawler.retry_failed_tasks()
+
+        assert result["content_success"] == 0
+        mock_pg.update_article_full.assert_not_called()
+        mock_pg.save_news_data.assert_not_called()
+        mock_pg.mark_failure_completed.assert_not_called()
+        mock_pg.mark_failure_retried.assert_called_once_with(
+            10, error="No content extracted", error_kind="parse_empty")
+
+    @pytest.mark.parametrize("failure_mode", ["false", "raises"])
+    def test_retry_with_marker_update_failure_retries(
+        self, retry_crawler, mock_pg, monkeypatch, failure_mode,
+    ):
+        mock_pg.cleanup_expired_failures.return_value = 0
+        url = "https://www.huxiu.com/article/45692.html"
+        mock_pg.get_pending_failures.return_value = [
+            self._marked_task(11, url, 45692)]
+        mock_pg.get_missing_content_articles.return_value = []
+        mock_pg.article_has_content.return_value = True
+        if failure_mode == "false":
+            mock_pg.update_article_full.return_value = False
+        else:
+            mock_pg.update_article_full.side_effect = RuntimeError("db down")
+        _wire_retry(retry_crawler, monkeypatch, {url: _ok(url)})
+
+        result = retry_crawler.retry_failed_tasks()
+
+        assert result["content_success"] == 0
+        mock_pg.save_news_data.assert_not_called()
+        mock_pg.mark_failure_completed.assert_not_called()
+        mock_pg.mark_failure_retried.assert_called_once()
+        args, kwargs = mock_pg.mark_failure_retried.call_args
+        assert args[0] == 11
+        assert kwargs["error_kind"] == "persist_failed"
+        assert kwargs["error"]

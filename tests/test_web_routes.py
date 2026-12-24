@@ -181,7 +181,7 @@ def test_run_refetch_calls_enrich_without_image_kwargs():
     }
     crawler = MagicMock()
 
-    def enrich(article):
+    def enrich(article, refetch_article_id=None):
         article["content"] = "new body"
 
     crawler.enrich_content.side_effect = enrich
@@ -189,7 +189,7 @@ def test_run_refetch_calls_enrich_without_image_kwargs():
     ns = MagicMock()
     _run_refetch(1, crawler, notif, db, ns)
     crawler.enrich_content.assert_called_once()
-    assert crawler.enrich_content.call_args.kwargs == {}
+    assert crawler.enrich_content.call_args.kwargs == {"refetch_article_id": 1}
     assert notif["status"] == "completed"
 
 
