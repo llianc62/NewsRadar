@@ -73,7 +73,48 @@ def test_special_characters_in_alt_are_escaped():
     p.feed(html)
     img_attrs = [a for t, a in p.tags if t == "img"][0]
     assert img_attrs["alt"] == 'a & b "q"'
-    assert set(img_attrs) == {"src", "alt", "loading"}
+    assert set(img_attrs) == {"src", "alt", "loading", "referrerpolicy"}
+    assert img_attrs["referrerpolicy"] == "no-referrer"
+
+
+def test_external_img_gets_referrerpolicy_no_referrer():
+    html = str(_markdown_filter("![x](https://cdn.example.com/a.png)"))
+    p = _Attrs()
+    p.feed(html)
+    img = [a for t, a in p.tags if t == "img"][0]
+    assert img["referrerpolicy"] == "no-referrer"
+    assert img["loading"] == "lazy"
+
+
+def test_local_and_relative_img_not_given_referrerpolicy():
+    html = str(_markdown_filter(
+        "![a](/media/news/2026-12-25/images/a.jpg)\n\n"
+        "![b](images/legacy.jpg)\n\n"
+        "![c](//cdn.example.com/c.png)"))
+    tags = {a["src"]: a for t, a in _types(html) if t == "img"}
+    assert "referrerpolicy" not in tags["/media/news/2026-12-25/images/a.jpg"]
+    assert "referrerpolicy" not in tags["images/legacy.jpg"]
+    assert tags["//cdn.example.com/c.png"]["referrerpolicy"] == "no-referrer"
+
+
+def test_existing_referrerpolicy_attr_not_duplicated():
+    html = str(_markdown_filter(
+        '<img src="https://cdn/a.png" referrerpolicy="origin">'))
+    assert html.count("referrerpolicy=") == 1
+    assert 'referrerpolicy="origin"' in html
+
+
+def test_news_detail_page_marks_external_images_no_referrer():
+    db = MagicMock()
+    db.get_news_by_id.return_value = _make_article(
+        "正文\n\n![配图](https://cdn/a.png)")
+    db.get_image_local_keys.return_value = {}
+    client = TestClient(create_app(db, {}, agent_config={}))
+    resp = client.get("/news/1")
+    assert resp.status_code == 200
+    assert 'src="https://cdn/a.png"' in resp.text
+    assert 'referrerpolicy="no-referrer"' in resp.text
+    assert '<meta name="referrer"' not in resp.text
 
 
 def test_existing_loading_attr_not_duplicated():

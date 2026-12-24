@@ -101,6 +101,22 @@ def _add_lazy_loading(html: str) -> str:
             return tag[:-2].rstrip() + ' loading="lazy" />'
         return tag[:-1].rstrip() + ' loading="lazy">'
     return _IMG_TAG_RE.sub(lambda m: _lazy(m.group(0)), html)
+def _add_no_referrer(html: str) -> str:
+    """Add referrerpolicy="no-referrer" to external <img> tags that lack it."""
+    def _no_ref(tag: str) -> str:
+        if re.search(r"referrerpolicy=", tag, re.IGNORECASE):
+            return tag
+        src = re.search(r'\bsrc=("([^"]*)"|\'([^\']*)\')', tag)
+        if not src:
+            return tag
+        value = src.group(2) if src.group(2) is not None else src.group(3)
+        if not (value.startswith("http://") or value.startswith("https://")
+                or value.startswith("//")):
+            return tag
+        if tag.endswith("/>"):
+            return tag[:-2].rstrip() + ' referrerpolicy="no-referrer" />'
+        return tag[:-1].rstrip() + ' referrerpolicy="no-referrer">'
+    return _IMG_TAG_RE.sub(lambda m: _no_ref(m.group(0)), html)
 
 
 def _figure_standalone_images(html: str) -> str:
@@ -147,6 +163,7 @@ def _markdown_filter(text: str) -> Markup:
     if not text:
         return Markup("")
     html = _add_lazy_loading(_md_renderer(text))
+    html = _add_no_referrer(html)
     html = _figure_standalone_images(html)
     return Markup(_video_cards(html))
 
