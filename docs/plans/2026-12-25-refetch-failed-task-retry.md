@@ -45,14 +45,14 @@
 
 - [ ] **Step 1: 写失败测试**
 
-在 `tests/test_failure_retry.py::TestRecordFailureContext` 追加两个用例（沿用该文件现有 fixture/构造方式；调用 `Crawler._record_content_fetch_failure` 或现有等价入口，需确认其真实签名）：
+在 `tests/test_failure_retry.py::TestRecordFailureContext` 追加两个用例。注意 `_record_content_fetch_failure` 内部 try/except 会吞掉序列化异常，用例必须 mock `Crawler._get_pg_db().record_failure` 捕获其 context 参数后再断言（沿用该文件现有 fixture/mock 方式）：
 
 ```python
 def test_failure_context_serializes_datetime_and_marker(self):
     from datetime import datetime
     import json
     # 构造 item（或 dict）含 published_at=datetime(2026, 12, 25, 1, 0, 0)、refetch_article_id=555960
-    # 记录传给 pg.record_failure 的 context
+    # mock pg.record_failure 捕获调用参数 context；调用 _record_content_fetch_failure
     assert isinstance(context["published_at"], str)
     assert context["published_at"] != ""
     assert context["refetch_article_id"] == 555960
@@ -60,7 +60,7 @@ def test_failure_context_serializes_datetime_and_marker(self):
 
 def test_failure_context_without_marker_has_no_refetch_key(self):
     from datetime import datetime
-    # item 无 refetch_article_id，published_at=datetime(...)
+    # item 无 refetch_article_id，published_at=datetime(...)，同上 mock 捕获 context
     assert "refetch_article_id" not in context
     assert isinstance(context["published_at"], str)
 ```
@@ -101,7 +101,7 @@ git commit -m "fix(retry): record refetch failure context as JSON and carry refe
 
 **Interfaces:**
 - Consumes: Task 1 的 `NewsItem.refetch_article_id`、失败 context `refetch_article_id`、现有 `_run_main_batch` / `_handle_main_failure` / `mark_failure_completed` / `mark_failure_retried` / `pg.update_article_full`（与 `_run_refetch` 同字段集：tags/author/summary/category/content/published_at）。
-- Produces: `_retry_content_fetch_failures` 对有 `refetch_article_id` 的待重试项豁免 `article_has_content` 跳过；`Crawler._finish_refetch_retry(self, item, ...) -> None`（在 `_finish_parsed_article` 中 `item.refetch_article_id` 非空时调用；成功 `mark_failure_completed`，失败 `mark_failure_retried(..., "persist_failed")`）。
+- Produces: `_retry_content_fetch_failures` 对有 `refetch_article_id` 的待重试项豁免 `article_has_content` 跳过；`Crawler._finish_refetch_retry(self, batch, art, is_retry: bool) -> None`（在 `_finish_parsed_article` 中 `newsitem.refetch_article_id` 非空时调用；成功设 `art.state = "persisted"` 并 `mark_failure_completed(art.task_id)`，失败设 `art.state = "failed"` 并 `mark_failure_retried(..., "persist_failed")`）。
 
 - [ ] **Step 1: 写失败测试**
 
@@ -139,7 +139,8 @@ Expected: 新用例 FAIL（带标记项被 `article_has_content` 跳过 / 未调
 - [ ] **Step 3: 实现**
 
 - `_retry_content_fetch_failures`：取 `refetch_id = ctx.get("refetch_article_id")`；`if refetch_id is None and pg.article_has_content(url):` 才按原逻辑跳过；构造 `NewsItem` 时 `refetch_article_id=refetch_id`（None 即默认）。
-- `_finish_parsed_article`：当 `newsitem.refetch_article_id` 非空，不进入 persist / `_persist_settled`，调 `self._finish_refetch_retry(item, ...)` 后返回；详情字段集与 `_run_refetch` 成功路径的 `pg.update_article_full` 调用对齐（tags/author/summary/category/content/published_at），成功 `mark_failure_completed(task_id)`、`content_success += 1`；`update_article_full` 抛异常或返回 False 时 `mark_failure_retried(..., "persist_failed")`、不标 completed、不改库。
+- `_finish_parsed_article`：在 `art.persist_attempted = True`（crawler.py:951）之后、persist 分支之前判断 `newsitem.refetch_article_id` 非空，不进入 persist / `_persist_settled`，调 `self._finish_refetch_retry(batch, art, is_retry)` 后返回；helper 内字段集与 `_run_refetch` 成功路径的 `pg.update_article_full` 调用对齐（`refetch_article_id` 作第一参，tags/author/summary/category/content/published_at 对齐），成功设 `art.state = "persisted"` 并 `mark_failure_completed(art.task_id)`（`content_success` 由 `retry_failed_tasks` 按 `art.state == "persisted"` 自动计，不手工加减）；`update_article_full` 抛异常或返回 False 时设 `art.state = "failed"`、调 `mark_failure_retried(..., "persist_failed")`、不标 completed、不改库。
+- 不改 `news_distilled`：refetch 更新正文后其 `content_hash` 失配，由既有 `backfill_distilled` 在后续 crawl_cycle 自动重提炼（与 `_run_refetch` 既有语义一致）。
 - 解析为空/下载失败路径自然落到现有 `_handle_main_failure(is_retry=True, ...)`，确认标记在 `mark_failure_retried` 后保留、错误类型为 `parse_empty` 等既有值。
 
 - [ ] **Step 4: 跑测试确认通过**
