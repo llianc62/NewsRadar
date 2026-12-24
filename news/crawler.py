@@ -954,6 +954,9 @@ class Crawler:
                 art.state = "stopped"
             return
         art.persist_attempted = True
+        if _item_get(art.item, "refetch_article_id", None) is not None:
+            self._finish_refetch_retry(batch, art, is_retry)
+            return
         try:
             persist_result = self.persist(
                 art.item, output_style=batch.output_style)
@@ -1000,6 +1003,56 @@ class Crawler:
             else:
                 self._record_content_fetch_failure(
                     art.item, "persist did not write content", "persist_failed")
+
+    def _finish_refetch_retry(
+        self, batch, art, is_retry: bool,
+    ) -> None:
+        """Write a retried refetch result directly to its source article."""
+        item = art.item
+        article_id = int(_item_get(item, "refetch_article_id"))
+        pg = None
+        try:
+            pg = self._get_pg_db()
+            updated = pg.update_article_full(
+                article_id,
+                tags=_item_get(item, "tags", []) or [],
+                author=_item_get(item, "author", "") or "",
+                summary=_item_get(item, "summary", "") or "",
+                category=_item_get(item, "category", "") or "",
+                content=_item_get(item, "content", "") or "",
+                published_at=_item_get(item, "published_at", "") or "",
+            )
+            error = "" if updated else "update_article_full did not update article"
+        except Exception as e:
+            updated = False
+            error = str(e) or "update_article_full failed"
+
+        if updated:
+            with batch.lock:
+                art.state = "persisted"
+            if art.task_id is not None:
+                try:
+                    pg.mark_failure_completed(art.task_id)
+                except Exception as e:
+                    print(f"[Crawler] mark_failure_completed error: {e}")
+            return
+
+        art.persist_error = True
+        art.error = error
+        art.error_kind = "persist_failed"
+        print(f"[Crawler] refetch update error: {error}")
+        with batch.lock:
+            if not batch.cancelled:
+                art.state = "failed"
+        if art.task_id is not None:
+            try:
+                pg.mark_failure_retried(
+                    art.task_id, error=error, error_kind="persist_failed")
+            except Exception as e:
+                print(f"[Crawler] mark_failure_retried error: {e}")
+        else:
+            self._record_content_fetch_failure(
+                item, error, "persist_failed")
 
     def _persist_settled(
         self, item: Any, persist_result: Any, output_style: OutputStyle,
@@ -1383,7 +1436,8 @@ class Crawler:
                 if not url:
                     pg.mark_failure_completed(task["id"])
                     continue
-                if pg.article_has_content(url):
+                refetch_id = ctx.get("refetch_article_id", None)
+                if refetch_id is None and pg.article_has_content(url):
                     pg.mark_failure_completed(task["id"])
                     print(f"[Crawler] Article already has content, skip retry: {url}")
                     continue
@@ -1397,6 +1451,7 @@ class Crawler:
                     rank=ctx.get("rank", 0) or 0,
                     guid=ctx.get("guid", "") or "",
                     published_at=ctx.get("published_at", "") or "",
+                    refetch_article_id=refetch_id,
                 )
                 candidates.append((item, task["id"]))
             except Exception as e:
