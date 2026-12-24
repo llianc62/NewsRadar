@@ -1495,11 +1495,11 @@ class Crawler:
 
     def _save_image_response(
         self, storage: FileStorage, resp: DownloadResponse,
-        target_dir: str, url: str,
+        target_dir: str, url: str, filename_prefix: str = "",
     ) -> Tuple[str, str]:
         """Save downloaded image bytes with up to 3 attempts (2s/4s backoff)."""
         content_type = (resp.content_type or "image/jpeg").split(";")[0].strip()
-        filename = _image_filename(url, content_type)
+        filename = f"{filename_prefix}{_image_filename(url, content_type)}"
         file_path = f"{target_dir}/{filename}"
         last_error = "save failed"
         for attempt in range(1, 4):
@@ -1545,7 +1545,8 @@ class Crawler:
                     }
                 else:
                     saved_path, error = self._save_image_response(
-                        storage, resp, entry["target_dir"], entry["url"])
+                        storage, resp, entry["target_dir"], entry["url"],
+                        filename_prefix=f"{entry['hash'][:12]}_")
                     if saved_path:
                         result = {"saved_path": saved_path, "error": "",
                                   "stopped": False, "error_kind": ""}
