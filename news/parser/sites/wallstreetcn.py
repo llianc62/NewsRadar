@@ -10,8 +10,13 @@ from __future__ import annotations
 import json
 import re
 from datetime import datetime, timezone
+from html import escape as _html_escape
+from pathlib import Path
+from urllib.parse import urlparse
 
 from news.parser.parser import HtmlParser
+
+_PLAYABLE_VIDEO_SUFFIXES = frozenset({".mp4", ".webm", ".ogg", ".ogv"})
 
 
 class WallstreetcnParser(HtmlParser):
@@ -31,9 +36,12 @@ class WallstreetcnParser(HtmlParser):
         if article is None:
             return html, {}
 
-        content_html = article.get("content", "")
-        if not isinstance(content_html, str) or len(content_html.strip()) < 100:
+        raw = article.get("content", "")
+        content_html = raw if isinstance(raw, str) else ""
+        video_html = self._videos_to_html(article.get("videos"))
+        if not video_html and len(content_html.strip()) < 100:
             return html, {}
+        content_html = content_html + video_html
 
         # Build metadata
         title = article.get("title", "")
@@ -140,6 +148,33 @@ class WallstreetcnParser(HtmlParser):
             return None
 
     @staticmethod
+    def _videos_to_html(videos: Any) -> str:
+        """Convert SSR ``videos`` entries into ``<video>`` tags (playable URIs only)."""
+        if not isinstance(videos, list):
+            return ""
+        parts: list[str] = []
+        for video in videos:
+            if not isinstance(video, dict):
+                continue
+            uri = video.get("uri")
+            if not isinstance(uri, str) or not uri.strip():
+                continue
+            uri = uri.strip()
+            if uri.lower().endswith("_hls.m3u8"):
+                uri = uri[: -len("_hls.m3u8")] + ".mp4"
+            parsed = urlparse(uri)
+            if parsed.scheme not in ("http", "https"):
+                continue
+            if Path(parsed.path).suffix.lower() not in _PLAYABLE_VIDEO_SUFFIXES:
+                continue
+            poster = video.get("cover_img_uri")
+            poster_attr = ""
+            if isinstance(poster, str) and poster.strip():
+                poster_attr = f' poster="{_html_escape(poster.strip(), quote=True)}"'
+            parts.append(f'<video src="{_html_escape(uri, quote=True)}"{poster_attr}></video>')
+        return "".join(parts)
+
+    @staticmethod
     def _find_article(data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """Navigate SSR JSON to find the article dict.
 
@@ -154,6 +189,14 @@ class WallstreetcnParser(HtmlParser):
             article = child_data["article"]
             if isinstance(article, dict):
                 return article
+        except (KeyError, TypeError):
+            pass
+
+        # Chart pages put the article at ``state.default.children.default.data.chart``
+        try:
+            chart = data["state"]["default"]["children"]["default"]["data"]["chart"]
+            if isinstance(chart, dict):
+                return chart
         except (KeyError, TypeError):
             pass
 
