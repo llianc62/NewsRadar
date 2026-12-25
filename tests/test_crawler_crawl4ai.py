@@ -373,3 +373,64 @@ def test_crawler_waf_lane_failure_records_real_error_in_pipeline(monkeypatch):
         assert "no browser" in ctx["error"] and ctx["error"] != "stopped"
     finally:
         crawler.stop()
+
+
+def _status_result(html, status_code=None, redirected_status_code=None):
+    r = _FakeRunResult(html)
+    r.status_code = status_code
+    r.redirected_status_code = redirected_status_code
+    return r
+
+
+def test_browser_lane_403_returns_http_blocked_without_retry(monkeypatch):
+    _install_fake_crawl4ai(monkeypatch)
+    _FakeCrawler.results = [_status_result("<html>Forbidden</html>", status_code=403)]
+    d = _lane_downloader()
+    try:
+        r = d.submit(DownloadRequest(
+            url="https://www.huxiu.com/article/1.html", kind="html")).result(timeout=2)
+        assert not r.ok and r.error_kind == "http_blocked"
+        assert _FakeCrawler.starts == 1
+    finally:
+        d.close()
+
+
+def test_browser_lane_404_returns_http_not_found(monkeypatch):
+    _install_fake_crawl4ai(monkeypatch)
+    _FakeCrawler.results = [_status_result("<html>not found</html>", status_code=404)]
+    d = _lane_downloader()
+    try:
+        r = d.submit(DownloadRequest(
+            url="https://www.huxiu.com/article/1.html", kind="html")).result(timeout=2)
+        assert not r.ok and r.error_kind == "http_not_found"
+    finally:
+        d.close()
+
+
+def test_browser_lane_redirected_403_returns_http_blocked(monkeypatch):
+    _install_fake_crawl4ai(monkeypatch)
+    _FakeCrawler.results = [_status_result(
+        "<html>Forbidden</html>", status_code=200, redirected_status_code=403)]
+    d = _lane_downloader()
+    try:
+        r = d.submit(DownloadRequest(
+            url="https://www.huxiu.com/article/1.html", kind="html")).result(timeout=2)
+        assert not r.ok and r.error_kind == "http_blocked"
+    finally:
+        d.close()
+
+
+def test_browser_lane_waf_challenge_with_403_stays_waf_challenge(monkeypatch):
+    _install_fake_crawl4ai(monkeypatch)
+    _FakeCrawler.results = [
+        _status_result('<meta name="aliyun_waf_aa">slide to complete', status_code=403),
+        _status_result("<html><body>正文</body></html>", status_code=200),
+    ]
+    d = _lane_downloader()
+    try:
+        r = d.submit(DownloadRequest(
+            url="https://www.huxiu.com/article/1.html", kind="html")).result(timeout=2)
+        assert r.ok and "正文" in r.html
+        assert _FakeCrawler.starts == 2
+    finally:
+        d.close()

@@ -68,6 +68,12 @@ def classify_request_error(exc: BaseException) -> str:
 
 
 def classify_http_status(status: Optional[int]) -> str:
+    if status in (404, 410):
+        return "http_not_found"
+    if status in (401, 403, 451):
+        return "http_blocked"
+    if status == 429:
+        return "rate_limited"
     if status is not None and 400 <= status <= 499:
         return "http_4xx"
     if status is not None and 500 <= status <= 599:
@@ -482,7 +488,21 @@ class _WafLane:
                     self._recycle_browser()
                 continue
             html = getattr(result, "html", "") or ""
-            if html and not looks_like_waf_challenge(html):
+            if html and looks_like_waf_challenge(html):
+                last_error = "WAF challenge detected"
+                last_kind = "waf_challenge"
+                if attempt < max_retry:
+                    self._recycle_browser()
+                continue
+            for st in (getattr(result, "status_code", None),
+                       getattr(result, "redirected_status_code", None)):
+                if st in (404, 410):
+                    return DownloadResponse(
+                        ok=False, error=f"HTTP {st}", error_kind="http_not_found")
+                if st in (401, 403, 451):
+                    return DownloadResponse(
+                        ok=False, error=f"HTTP {st}", error_kind="http_blocked")
+            if html:
                 return DownloadResponse(ok=True, html=html)
             last_error = "WAF challenge detected"
             last_kind = "waf_challenge"
@@ -878,6 +898,8 @@ class Downloader:
                         temp_session.close()
                     except Exception:
                         pass
+            if last_kind in ("http_not_found", "http_blocked"):
+                break
             if attempt == MAX_IMMEDIATE_RETRIES:
                 break
             if last_kind == "ssl_eof":
