@@ -452,3 +452,181 @@ def test_enrich_low_quality_records_failure_with_flags(monkeypatch):
     assert ctx["error"] == "Low quality content (flags: template_noise)"
     assert ctx["quality_flags"] == ["template_noise"]
     c.stop()
+
+
+_SHELL = {"markdown": "x", "title": "T", "author": "", "published_at": "",
+          "summary": "", "category": "", "tags": [],
+          "quality": {"hard_fail": False, "kind": "", "flags": ["site_shell"],
+                      "drop": True}}
+_SHELL_MIXED = {"markdown": "x", "title": "T", "author": "", "published_at": "",
+                "summary": "", "category": "", "tags": [],
+                "quality": {"hard_fail": True, "kind": "parse_low_quality",
+                            "flags": ["media_only_invalid", "site_shell"],
+                            "drop": True}}
+
+
+def test_parse_with_quality_drop_precedes_hard_fail(monkeypatch):
+    c = Crawler({"app": {"timezone": "Asia/Shanghai"}, "crawler": {}, "storage": {}})
+    monkeypatch.setattr(c, "parser", _HtmlParser({"<html>m</html>": _SHELL_MIXED}))
+    result, kind, error = c._parse_with_quality("s", "<html>m</html>", "u")
+    assert result is None and kind == "site_shell"
+    assert error == "Site shell (flags: media_only_invalid, site_shell)"
+    c.stop()
+
+
+def test_should_escalate_drop_kinds():
+    c = Crawler({"app": {"timezone": "Asia/Shanghai"}, "crawler": {}, "storage": {}})
+    assert c._should_escalate("http", "site_shell") is True
+    assert c._should_escalate("http", "http_blocked") is True
+    assert c._should_escalate("http", "http_not_found") is False
+    assert c._should_escalate("browser", "site_shell") is False
+    assert c._should_escalate("browser", "http_blocked") is False
+    c.stop()
+
+
+def test_main_batch_site_shell_escalates_then_drops_without_persist(monkeypatch):
+    policy = HostChannelPolicy(seed_domains=set())
+    pg = _pg()
+    c = Crawler({"app": {"timezone": "Asia/Shanghai"}, "crawler": {"max_workers": 2}, "storage": {}},
+                pg_db=pg, host_policy=policy)
+    dl = _SyncDL({
+        ("https://e.com/a", "http"): DownloadResponse(ok=True, html="<html>shell1</html>"),
+        ("https://e.com/a", "browser"): DownloadResponse(ok=True, html="<html>shell2</html>"),
+    })
+
+    class SR:
+        def fetch_all(self):
+            return [NewsItem(title="A", source_id="s", source_type="rss", url="https://e.com/a")]
+
+    monkeypatch.setattr(c, "_get_source_runner", lambda: SR())
+    monkeypatch.setattr(c, "_get_main_downloader", lambda: dl)
+    monkeypatch.setattr(c, "parser", _HtmlParser({
+        "<html>shell1</html>": _SHELL, "<html>shell2</html>": _SHELL}))
+    monkeypatch.setattr(c, "_get_analyzer", lambda: None)
+    res = c.fetch_all(OutputStyle.POSTGRESQL, with_content=True)
+    assert res["persisted"] == 0 and res["failed"] == 0
+    assert [r.type for r in dl.requests] == ["http", "browser"]
+    pg.record_failure.assert_not_called()
+    pg.save_news_data.assert_not_called()
+    pg.mark_failure_retried.assert_not_called()
+    pg.mark_failure_completed.assert_not_called()
+    c.stop()
+
+
+def test_main_batch_http_not_found_drops_without_browser(monkeypatch):
+    pg = _pg()
+    c = Crawler({"app": {"timezone": "Asia/Shanghai"}, "crawler": {"max_workers": 2}, "storage": {}},
+                pg_db=pg, host_policy=HostChannelPolicy(seed_domains=set()))
+    dl = _SyncDL({("https://e.com/a", "http"): DownloadResponse(
+        ok=False, error="HTTP 404", error_kind="http_not_found")})
+
+    class SR:
+        def fetch_all(self):
+            return [NewsItem(title="A", source_id="s", source_type="rss", url="https://e.com/a")]
+
+    monkeypatch.setattr(c, "_get_source_runner", lambda: SR())
+    monkeypatch.setattr(c, "_get_main_downloader", lambda: dl)
+    monkeypatch.setattr(c, "_get_analyzer", lambda: None)
+    res = c.fetch_all(OutputStyle.POSTGRESQL, with_content=True)
+    assert res["persisted"] == 0 and res["failed"] == 0
+    assert [r.type for r in dl.requests] == ["http"]
+    pg.record_failure.assert_not_called()
+    pg.save_news_data.assert_not_called()
+    c.stop()
+
+
+def test_main_batch_http_blocked_escalates_browser_then_drops(monkeypatch):
+    pg = _pg()
+    c = Crawler({"app": {"timezone": "Asia/Shanghai"}, "crawler": {"max_workers": 2}, "storage": {}},
+                pg_db=pg, host_policy=HostChannelPolicy(seed_domains=set()))
+    blocked = DownloadResponse(ok=False, error="HTTP 403", error_kind="http_blocked")
+    dl = _SyncDL({("https://e.com/a", "http"): blocked, ("https://e.com/a", "browser"): blocked})
+
+    class SR:
+        def fetch_all(self):
+            return [NewsItem(title="A", source_id="s", source_type="rss", url="https://e.com/a")]
+
+    monkeypatch.setattr(c, "_get_source_runner", lambda: SR())
+    monkeypatch.setattr(c, "_get_main_downloader", lambda: dl)
+    monkeypatch.setattr(c, "_get_analyzer", lambda: None)
+    res = c.fetch_all(OutputStyle.POSTGRESQL, with_content=True)
+    assert res["persisted"] == 0 and res["failed"] == 0
+    assert [r.type for r in dl.requests] == ["http", "browser"]
+    pg.record_failure.assert_not_called()
+    pg.save_news_data.assert_not_called()
+    c.stop()
+
+
+def test_retry_batch_drop_marks_completed_and_deletes_empty_row(monkeypatch):
+    pg = _pg()
+    pg.cleanup_expired_failures.return_value = 0
+    pg.get_pending_failures.return_value = [_retry_task()]
+    pg.get_missing_content_articles.return_value = []
+    pg.article_has_content.return_value = False
+    c = Crawler({"app": {"timezone": "Asia/Shanghai"}, "crawler": {"max_workers": 2}, "storage": {}},
+                pg_db=pg, host_policy=HostChannelPolicy(seed_domains=set()))
+    dl = _SyncDL({("https://e.com/a", "http"): DownloadResponse(
+        ok=False, error="HTTP 404", error_kind="http_not_found")})
+    monkeypatch.setattr(c, "_get_main_downloader", lambda: dl)
+    monkeypatch.setattr(c, "_get_analyzer", lambda: None)
+    res = c.retry_failed_tasks()
+    assert res["content_success"] == 0
+    pg.mark_failure_completed.assert_called_once_with(9)
+    pg.delete_empty_article_by_url.assert_called_once_with("https://e.com/a")
+    pg.record_failure.assert_not_called()
+    pg.mark_failure_retried.assert_not_called()
+    c.stop()
+
+
+def test_retry_batch_refetch_drop_keeps_article(monkeypatch):
+    pg = _pg()
+    pg.cleanup_expired_failures.return_value = 0
+    task = _retry_task()
+    task["context"]["refetch_article_id"] = 5
+    pg.get_pending_failures.return_value = [task]
+    pg.get_missing_content_articles.return_value = []
+    pg.article_has_content.return_value = False
+    c = Crawler({"app": {"timezone": "Asia/Shanghai"}, "crawler": {"max_workers": 2}, "storage": {}},
+                pg_db=pg, host_policy=HostChannelPolicy(seed_domains=set()))
+    dl = _SyncDL({("https://e.com/a", "http"): DownloadResponse(
+        ok=False, error="HTTP 404", error_kind="http_not_found")})
+    monkeypatch.setattr(c, "_get_main_downloader", lambda: dl)
+    monkeypatch.setattr(c, "_get_analyzer", lambda: None)
+    c.retry_failed_tasks()
+    pg.mark_failure_completed.assert_called_once_with(9)
+    pg.delete_empty_article_by_url.assert_not_called()
+    c.stop()
+
+
+def test_enrich_content_site_shell_marks_drop(monkeypatch):
+    import threading
+    pg = _pg()
+    c = Crawler({"app": {"timezone": "Asia/Shanghai"}, "crawler": {}, "storage": {}},
+                pg_db=pg, host_policy=HostChannelPolicy(seed_domains=set()))
+    dl = _SeqDL({
+        ("https://e.com/a", "http"): DownloadResponse(ok=True, html="<html>shell1</html>"),
+        ("https://e.com/a", "browser"): DownloadResponse(ok=True, html="<html>shell2</html>"),
+    })
+    monkeypatch.setattr(c, "_get_main_downloader", lambda: dl)
+    monkeypatch.setattr(c, "parser", _HtmlParser({
+        "<html>shell1</html>": _SHELL, "<html>shell2</html>": _SHELL}))
+    raw = {"url": "https://e.com/a", "source_id": "s", "title": "t"}
+    t = threading.Thread(target=lambda: c.enrich_content(raw), daemon=True)
+    t.start(); t.join(2)
+    assert not t.is_alive(), "enrich 同步回调升级死锁"
+    assert raw.get("_drop") is True
+    assert [r.type for r in dl.requests] == ["http", "browser"]
+    pg.record_failure.assert_not_called()
+    c.stop()
+
+
+def test_fetch_parse_item_http_not_found_raises_without_browser(monkeypatch):
+    c = Crawler({"app": {"timezone": "Asia/Shanghai"}, "crawler": {}, "storage": {}},
+                pg_db=_pg(), host_policy=HostChannelPolicy(seed_domains=set()))
+    dl = _SeqDL({("https://e.com/a", "http"): DownloadResponse(
+        ok=False, error="HTTP 404", error_kind="http_not_found")})
+    monkeypatch.setattr(c, "_get_main_downloader", lambda: dl)
+    with pytest.raises(Exception, match="页面下载失败"):
+        c._fetch_parse_item("https://e.com/a")
+    assert [r.type for r in dl.requests] == ["http"]
+    c.stop()

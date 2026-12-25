@@ -52,6 +52,8 @@ def _item_get(item: Any, key: str, default: Any = None) -> Any:
     return getattr(item, key, default)
 
 
+DROP_KINDS = frozenset({"site_shell", "http_blocked", "http_not_found"})
+
 _QUALITY_FLAGS_RE = re.compile(r"^Low quality content \(flags:\s*(.*)\)$")
 
 
@@ -389,11 +391,16 @@ class Crawler:
     ) -> Tuple[Optional[dict], str, str]:
         """Parse with quality gate. Returns ``(result, error_kind, error)``.
 
-        Judgment order is fixed: hard_fail first (parse_low_quality), then
-        None / empty markdown (parse_empty). Missing ``quality`` key passes.
+        Judgment order is fixed: drop first (site_shell), then hard_fail
+        (parse_low_quality), then None / empty markdown (parse_empty).
+        Missing ``quality`` key passes.
         """
         result = self.parser.parse(source_id, html, url)
         quality = (result.get("quality") or {}) if isinstance(result, dict) else {}
+        if quality.get("drop"):
+            flags = quality.get("flags") or []
+            error = f"Site shell (flags: {', '.join(flags)})"
+            return None, "site_shell", error
         if quality.get("hard_fail"):
             flags = quality.get("flags") or []
             error = f"Low quality content (flags: {', '.join(flags)})"
@@ -405,7 +412,9 @@ class Crawler:
     def _should_escalate(self, current_type: str, error_kind: str) -> bool:
         return (
             current_type == "http"
-            and error_kind in ("waf_challenge", "parse_empty", "parse_low_quality")
+            and error_kind in ("waf_challenge", "parse_empty",
+                               "parse_low_quality", "site_shell",
+                               "http_blocked")
         )
 
     def _note_type_failure(
@@ -817,6 +826,11 @@ class Crawler:
                     self._resubmit_main_browser(batch, art, is_retry, kind)
                     return
                 self._note_type_failure(url, art.type, kind)
+                if kind in DROP_KINDS:
+                    self._handle_main_drop(
+                        batch, art, resp.error or "HTML download failed",
+                        kind, is_retry)
+                    return
                 self._handle_main_failure(
                     batch, art, resp.error or "HTML download failed",
                     kind, is_retry)
@@ -833,6 +847,9 @@ class Crawler:
                 else:
                     print(f"[Crawler] {error}: {url}")
                 self._note_type_failure(url, art.type, kind)
+                if kind in DROP_KINDS:
+                    self._handle_main_drop(batch, art, error, kind, is_retry)
+                    return
                 self._handle_main_failure(
                     batch, art, error, kind, is_retry,
                     quality_flags=_quality_flags_from_error(error) or None)
@@ -915,6 +932,36 @@ class Crawler:
         with batch.lock:
             if art.state != "persisted":
                 art.state = "failed"
+
+    def _handle_main_drop(
+        self, batch, art, error: str, error_kind: str, is_retry: bool,
+    ) -> None:
+        art.error = error
+        art.error_kind = error_kind
+        url = _item_get(art.item, "url", "") or ""
+        if self._stopping():
+            with batch.lock:
+                if art.state != "persisted":
+                    art.state = "stopped"
+            return
+        if is_retry or art.task_id is not None:
+            if art.task_id is not None:
+                try:
+                    pg = self._get_pg_db()
+                    pg.mark_failure_completed(art.task_id)
+                    if _item_get(art.item, "refetch_article_id", None) is None and url:
+                        pg.delete_empty_article_by_url(clean_url(url))
+                except Exception as e:
+                    print(f"[Crawler] drop cleanup error: {e}")
+            print(f"[Crawler] Dropped ({error_kind}): {url}")
+            with batch.lock:
+                if art.state != "persisted":
+                    art.state = "dropped"
+            return
+        print(f"[Crawler] Dropped ({error_kind}): {url}")
+        with batch.lock:
+            if art.state != "persisted":
+                art.state = "dropped"
 
     def _process_inline_article(self, batch, art, is_retry: bool) -> None:
         if self._stopping():
@@ -1110,6 +1157,10 @@ class Crawler:
                     state["pending"] += 1
             if can_escalate:
                 _submit(item, raw, "browser")
+                return
+            if kind in DROP_KINDS:
+                if isinstance(raw, dict):
+                    raw["_drop"] = True
                 return
             self._record_content_fetch_failure(
                 item, error, kind, quality_flags=quality_flags)
@@ -2569,6 +2620,8 @@ class Crawler:
 
                 if rows:
                     self.enrich_content(*rows)
+                    rows = [r for r in rows
+                            if not (isinstance(r, dict) and r.get("_drop"))]
 
                     news_data = self._rows_to_newsdata(rows, date_str)
                     result = pg_db.save_news_data(

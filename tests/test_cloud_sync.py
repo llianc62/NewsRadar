@@ -95,3 +95,37 @@ def test_sync_from_cloud_passes_shard_date_to_rows(monkeypatch):
     c.sync_from_cloud()
 
     assert captured["date_str"] == "2026-11-30"
+
+
+def test_sync_from_cloud_filters_dropped_rows(monkeypatch):
+    c = _make_crawler()
+    storage = MagicMock()
+    storage.list_objects.return_value = ["db/2026-11-30/103055.db"]
+    storage.download_to_temp.return_value = "/nonexistent/tmp.db"
+    monkeypatch.setattr("storage.s3.S3Client.init_by_config", lambda cfg: storage)
+
+    pg = MagicMock()
+    pg.get_latest_cloud_sync_date.return_value = None
+    pg.save_news_data.return_value = {"processed": 1, "skipped": 0}
+    monkeypatch.setattr(c, "_get_pg_db", lambda: pg)
+    monkeypatch.setattr(
+        c, "_read_sqlite_db",
+        lambda path: [
+            {"url": "https://x/a", "source_id": "s"},
+            {"url": "https://x/b", "source_id": "s"},
+        ],
+    )
+
+    def fake_enrich(*rows, **kw):
+        rows[0]["_drop"] = True
+
+    monkeypatch.setattr(c, "enrich_content", fake_enrich)
+    captured = {}
+
+    def fake_rows(rows, date_str):
+        captured["urls"] = [r["url"] for r in rows]
+        return MagicMock()
+
+    monkeypatch.setattr(c, "_rows_to_newsdata", fake_rows)
+    c.sync_from_cloud()
+    assert captured["urls"] == ["https://x/b"]
