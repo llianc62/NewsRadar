@@ -1,6 +1,7 @@
 # coding=utf-8
 """Downloader error classification and strict WAF response detection."""
 
+import pytest
 import requests
 
 from news.downloader import (
@@ -110,7 +111,7 @@ def test_http_2xx_waf_returns_error_kind_without_retry(monkeypatch):
         d.close()
 
 
-def test_http_404_classified_http_4xx(monkeypatch):
+def test_http_404_classified_not_found_single_attempt(monkeypatch):
     calls = {"n": 0}
 
     class Resp:
@@ -130,7 +131,68 @@ def test_http_404_classified_http_4xx(monkeypatch):
     d = Downloader({}, max_workers=1)
     try:
         r = d.submit(DownloadRequest(url="https://e.com/a", kind="html")).result(timeout=2)
-        assert not r.ok and r.error_kind == "http_4xx" and calls["n"] == 3
+        assert not r.ok and r.error_kind == "http_not_found" and calls["n"] == 1
+    finally:
+        d.close()
+
+
+@pytest.mark.parametrize("status,kind", [
+    (401, "http_blocked"), (403, "http_blocked"), (451, "http_blocked"),
+    (404, "http_not_found"), (410, "http_not_found"),
+    (429, "rate_limited"), (400, "http_4xx"), (500, "http_5xx"),
+    (None, "unknown"),
+])
+def test_classify_http_status(status, kind):
+    from news.downloader import classify_http_status
+    assert classify_http_status(status) == kind
+
+
+def test_http_blocked_single_attempt(monkeypatch):
+    calls = {"n": 0}
+
+    class Resp:
+        status_code = 403
+        headers = {"Content-Type": "text/html"}
+        text = "<html>Forbidden</html>"
+
+        def raise_for_status(self):
+            raise requests.exceptions.HTTPError("403 Client Error: Forbidden")
+
+    def fake_get(self, url, **kw):
+        calls["n"] += 1
+        return Resp()
+
+    monkeypatch.setattr("news.downloader.requests.Session.get", fake_get)
+    monkeypatch.setattr("news.downloader._sleep_interruptible", lambda *a, **k: None)
+    d = Downloader({}, max_workers=1)
+    try:
+        r = d.submit(DownloadRequest(url="https://e.com/a", kind="html")).result(timeout=2)
+        assert not r.ok and r.error_kind == "http_blocked" and calls["n"] == 1
+    finally:
+        d.close()
+
+
+def test_http_429_rate_limited_retries_three_times(monkeypatch):
+    calls = {"n": 0}
+
+    class Resp:
+        status_code = 429
+        headers = {"Content-Type": "text/html"}
+        text = "<html>slow down</html>"
+
+        def raise_for_status(self):
+            raise requests.exceptions.HTTPError("429 Client Error: Too Many Requests")
+
+    def fake_get(self, url, **kw):
+        calls["n"] += 1
+        return Resp()
+
+    monkeypatch.setattr("news.downloader.requests.Session.get", fake_get)
+    monkeypatch.setattr("news.downloader._sleep_interruptible", lambda *a, **k: None)
+    d = Downloader({}, max_workers=1)
+    try:
+        r = d.submit(DownloadRequest(url="https://e.com/a", kind="html")).result(timeout=2)
+        assert not r.ok and r.error_kind == "rate_limited" and calls["n"] == 3
     finally:
         d.close()
 
