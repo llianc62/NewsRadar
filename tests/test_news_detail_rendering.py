@@ -51,6 +51,25 @@ def test_multiple_standalone_images_each_get_own_figure():
     assert html.count('loading="lazy"') == 2
 
 
+def test_generic_alt_image_has_no_figcaption():
+    for alt in ("image", "Image", "图片", " 图片 ", "image.png", "img", "error-img", "在这里插入图片描述"):
+        html = _markdown_filter(f"![{alt}](https://example.com/a.jpg)")
+        assert "article-figure" in html
+        assert "<figcaption>" not in html
+        assert f'alt="{alt}"' in html
+
+
+def test_real_alt_image_keeps_figcaption():
+    html = _markdown_filter("![K图 NVDA_0](https://example.com/a.jpg)")
+    assert "<figcaption>K图 NVDA_0</figcaption>" in html
+
+
+def test_html_img_with_generic_alt_has_no_figcaption():
+    html = _markdown_filter('<p><img src="https://example.com/a.jpg" alt="image" /></p>')
+    assert "article-figure" in html
+    assert "<figcaption>" not in html
+
+
 def test_inline_image_stays_in_paragraph_with_lazy():
     html = str(_markdown_filter("前文 ![小图](https://cdn/i.png) 后文"))
     assert "<figure" not in html

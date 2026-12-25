@@ -61,6 +61,10 @@ _md_renderer = mistune.create_markdown(
 _IMG_TAG_RE = re.compile(r"<img\b[^>]*>")
 _STANDALONE_IMG_P_RE = re.compile(r"<p>\s*(<img\b[^>]*>)\s*</p>")
 _IMG_ALT_RE = re.compile(r'\balt="([^"]*)"')
+_GENERIC_CAPTION_ALTS = frozenset({
+    "image", "img", "图片", "图像", "image.png", "photo", "figure",
+    "error-img", "在这里插入图片描述", "飞书文档 - 图片",
+})
 
 _VIDEO_MIME_TYPES = {
     ".mp4": "video/mp4",
@@ -124,9 +128,10 @@ def _figure_standalone_images(html: str) -> str:
     def _figure(m: re.Match) -> str:
         tag = m.group(1)
         alt = _IMG_ALT_RE.search(tag)
+        alt_text = alt.group(1).strip() if alt else ""
         caption = ""
-        if alt and alt.group(1).strip():
-            caption = f"<figcaption>{alt.group(1)}</figcaption>"
+        if alt_text and alt_text.lower() not in _GENERIC_CAPTION_ALTS:
+            caption = f"<figcaption>{alt_text}</figcaption>"
         return f'<figure class="article-figure">{tag}{caption}</figure>'
     return _STANDALONE_IMG_P_RE.sub(_figure, html)
 
