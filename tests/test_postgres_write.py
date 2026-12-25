@@ -289,3 +289,26 @@ class TestImageOriginRegistrationBranches:
         assert db.update_article_full(
             article_id=1, content="![x](https://img/a.jpg)") is True
         assert captured == [("https://img/a.jpg", "https://e/2")]
+
+
+def test_delete_empty_article_by_url_skips_when_article_absent_or_has_content(db, mock_cursor):
+    mock_cursor.fetchone.return_value = None
+    assert db.delete_empty_article_by_url("https://e/a") is False
+    assert mock_cursor.execute.call_count == 1
+    sql, params = capture_sql(mock_cursor)
+    assert "SELECT 1 FROM news_articles" in sql
+    assert "TRIM(content) = ''" in sql and params == ("https://e/a",)
+
+
+def test_delete_empty_article_by_url_deletes_derived_then_article(db, mock_cursor):
+    mock_cursor.fetchone.return_value = (1,)
+    mock_cursor.rowcount = 1
+    assert db.delete_empty_article_by_url("https://e/a") is True
+    sqls = [c[0][0] for c in mock_cursor.execute.call_args_list]
+    assert len(sqls) == 6
+    assert "DELETE FROM news_distilled WHERE url" in sqls[1]
+    assert "DELETE FROM news_embeddings WHERE url" in sqls[2]
+    assert "DELETE FROM failed_tasks WHERE context->>'url'" in sqls[3]
+    assert "DELETE FROM image_origins WHERE referer" in sqls[4]
+    assert "DELETE FROM news_articles WHERE url" in sqls[5]
+    assert "TRIM(content) = ''" in sqls[5]
