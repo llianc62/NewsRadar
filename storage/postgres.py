@@ -3046,27 +3046,24 @@ class PostgreSQL:
 
         ``delete_news`` only removes news_articles; there are no cascades for
         news_distilled / news_embeddings / failed_tasks / image_origins.
+        The guarded article DELETE runs first so a concurrent content write
+        yields zero deletes of derived rows.
         """
         with self.get_conn() as conn:
             with conn.cursor() as cur:
                 cur.execute(
-                    "SELECT 1 FROM news_articles WHERE url = %s "
-                    "AND (content IS NULL OR TRIM(content) = '') LIMIT 1",
+                    "DELETE FROM news_articles WHERE url = %s "
+                    "AND (content IS NULL OR TRIM(content) = '')",
                     (url,),
                 )
-                if cur.fetchone() is None:
+                if cur.rowcount <= 0:
                     return False
                 cur.execute("DELETE FROM news_distilled WHERE url = %s", (url,))
                 cur.execute("DELETE FROM news_embeddings WHERE url = %s", (url,))
                 cur.execute(
                     "DELETE FROM failed_tasks WHERE context->>'url' = %s", (url,))
                 cur.execute("DELETE FROM image_origins WHERE referer = %s", (url,))
-                cur.execute(
-                    "DELETE FROM news_articles WHERE url = %s "
-                    "AND (content IS NULL OR TRIM(content) = '')",
-                    (url,),
-                )
-                return cur.rowcount > 0
+                return True
 
     def set_sentiment_score(self, article_id: int, score: int) -> bool:
         """Set the sentiment score for an article (user override).
