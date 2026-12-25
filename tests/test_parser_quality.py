@@ -3,6 +3,7 @@
 from news.parser.quality import (
     assess_parse_quality,
     count_valid_media,
+    detect_site_shell,
     is_valid_media_url,
 )
 
@@ -89,3 +90,56 @@ def test_stored_content_localized_image_counts_valid():
     md = "说明文字。\n\n![](news/2026-12-22/images/a.jpg)"
     q = assess_parse_quality(md, media_mode="stored_content")
     assert q["hard_fail"] is False and "media_only_invalid" not in q["flags"]
+
+_SHELL_NAV = (
+    "首页\n资讯\n快讯\n行情\n日历\nVIP会员\n大师课\n见闻历\n关于我们\n"
+    "广告投放\n联系方式\n意见反馈\nICP备13019121号\n"
+    "违法和不良信息举报电话: 021-60675200\n用户协议\n隐私政策\n版权声明\n"
+    "版权所有\n© 2024 上海阿牛信息科技有限公司"
+)
+
+
+def test_site_shell_chrome_dom_drop():
+    q = assess_parse_quality(_SHELL_NAV)
+    assert q["drop"] is True and q["hard_fail"] is False
+    assert "site_shell" in q["flags"]
+    assert detect_site_shell(_SHELL_NAV) == (True, "site_shell")
+
+
+def test_gate_shell_drop():
+    md = "打开APP阅读全文\n扫码下载华尔街见闻APP\n[打开APP阅读](https://x)"
+    q = assess_parse_quality(md)
+    assert q["drop"] is True and "gate_shell" in q["flags"]
+    assert detect_site_shell(md) == (True, "gate_shell")
+
+
+def test_error_page_drop():
+    md = "# 404\nPage Not Found\n您访问的页面不存在\n返回首页"
+    q = assess_parse_quality(md)
+    assert q["drop"] is True and "error_page" in q["flags"]
+    assert detect_site_shell(md) == (True, "error_page")
+
+
+def test_drop_flag_absent_on_normal_article():
+    md = ("[首页](https://x) [资讯](https://x/2) [快讯](https://x/3)\n\n"
+          "公司今天发布公告称，拟以现金方式收购另一家公司股权。")
+    q = assess_parse_quality(md)
+    assert q["drop"] is False and q["hard_fail"] is False
+    assert "site_shell" not in q["flags"] and "gate_shell" not in q["flags"]
+    assert "error_page" not in q["flags"]
+
+
+def test_shell_exemptions_not_drop():
+    for md in (
+        "![](https://img.x/chart.png)\n\n今日市场涨跌一览",
+        "[视频](https://cdn.x/v.mp4)\n\n扫码下载APP\n登录注册",
+        "\n".join(["今日要闻第一条"] * 30),
+    ):
+        assert assess_parse_quality(md)["drop"] is False
+
+
+def test_drop_and_hard_fail_both_reported():
+    md = "![](data:image/png;base64,AAAA)\n\n扫码 下载APP 登录 注册"
+    q = assess_parse_quality(md)
+    assert q["drop"] is True and q["hard_fail"] is True
+    assert "media_only_invalid" in q["flags"] and "site_shell" in q["flags"]

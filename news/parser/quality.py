@@ -52,6 +52,49 @@ _LOCALIZED_PATH_RES = (
     re.compile(r"^/media/\S+"),
 )
 
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_MD_EMPH_RE = re.compile(r"[*_`~]")
+_BARE_URL_RE = re.compile(r"https?://\S+")
+_SENT_PUNCT_RE = re.compile(r"[。！？!?；;]")
+_COMMA_RE = re.compile(r"[，,]")
+
+_GATE_RE = re.compile(
+    r"(打开APP阅读|打开APP查看|APP内阅读|下载APP查看|打开APP|点击查看全文|查看全文|"
+    r"展开全文|解锁全文|继续阅读|会员专享|VIP专享|付费阅读|订阅后阅读|"
+    r"登录后查看|登录查看|登录后阅读|立即登录|免费注册|登录\s*/\s*注册)",
+    re.I,
+)
+
+_CHROME_RE = re.compile(
+    r"(ICP备[0-9A-Za-z\-]*|ICP证|公网安备|违法和不良信息(?:举报)?(?:受理和处置管理办法)?|"
+    r"举报电话[:：]?\s*[0-9\-（）()、周一到周五:：0-9\- ]*|举报邮箱[:：]?\s*[^\s，；;,]*|"
+    r"清朗[·・]?[^，。；;]*公告|网络辟谣专区|提交举报|"
+    r"用户协议|隐私政策|隐私条款|服务条款|付费内容订阅协议|商品购买协议|版权声明|版权所有|免责声明|未经允许|不得转载|"
+    r"关于我们|联系我们|广告投放|版权与商务合作|联系方式|意见反馈|商务合作|"
+    r"打开APP阅读|打开APP查看|APP内阅读|下载APP查看|点击查看全文|查看全文|展开全文|解锁全文|继续阅读|会员专享|VIP专享|付费阅读|订阅后阅读|登录后查看|登录查看|登录后阅读|立即登录|免费注册|登录\s*[/／]?\s*注册|登录|注册|APP下载|下载[^\s，。]{0,8}APP|下载客户端|扫码|扫一扫|二维码|关注我们|点击关注|"
+    r"微信公众号|官方微博|微博@[^\s]*|公众号|客服|"
+    r"责任编辑[:：]?\s*\S*|责编[:：]?\s*\S*|原创|"
+    r"Copyright|All Rights Reserved|Privacy Policy|Terms of Service|"
+    r"展开更多|阅读原文|分享到|上一篇|下一篇|相关阅读|推荐阅读|热点推荐|"
+    r"首页|资讯|快讯|行情|日历|APP|VIP会员|大师课|见闻历|法律信息|网站举报|点击这里)",
+    re.I,
+)
+
+_ERROR_PAGE_RE = re.compile(
+    r"(404\s*(警告|错误|Not Found|页面|找不到)|404警告|404错误|Page\s+Not\s+Found|"
+    r"页面不存在|内容不存在|文章不存在|页面已删除|该页面不存在|您访问的页面|"
+    r"很抱歉[^。]{0,12}(找不到|不存在)|Access Denied|未知领域|Forbidden\s*</|\b403 Forbidden\b)",
+    re.I,
+)
+
+_STRONG_RE = re.compile(
+    r"(未经允许|不得转载|版权所有|免责声明|ICP备|公网安备|举报电话|举报邮箱|"
+    r"违法和不良信息|APP下载|下载[^\s，。]{0,8}APP|下载客户端|"
+    r"登录\s*[/／]?\s*注册|扫码|扫一扫|打开APP阅读|打开APP查看|"
+    r"用户协议|隐私政策|Copyright|All Rights Reserved)",
+    re.I,
+)
+
 
 # ── 基础助手 ─────────────────────────────────────────────────────
 
@@ -172,6 +215,119 @@ def visible_text_len(markdown: str) -> int:
     return len(text)
 
 
+def _shell_clean_nonlink(s: str) -> str:
+    s = _MD_IMAGE_RE.sub(" ", s or "")
+    s = _MD_LINK_RE.sub(" ", s)
+    s = _HTML_IMG_RE.sub(" ", s)
+    s = _HTML_VIDEO_RE.sub(" ", s)
+    s = _HTML_TAG_RE.sub(" ", s)
+    s = _BARE_URL_RE.sub(" ", s)
+    s = _LINE_PREFIX_RE.sub("", s)
+    s = _MD_EMPH_RE.sub("", s)
+    return s
+
+
+def _shell_metrics(s: str) -> Dict[str, Any]:
+    s = s or ""
+    vis = visible_text_len(s)
+    links = list(_MD_LINK_RE.finditer(s))
+    nav_links = [m for m in links if (m.group(1) or "").strip() != "视频"]
+    link_chars = sum(
+        len(re.sub(r"\s+", "", _MD_EMPH_RE.sub("", m.group(1) or "")))
+        for m in nav_links
+    )
+    link_ratio = link_chars / vis if vis else 0
+
+    no_links = _shell_clean_nonlink(s)
+    no_links_visible = len(re.sub(r"\s+", "", no_links))
+    chrome_matches = _CHROME_RE.findall(no_links)
+    chrome_text = _CHROME_RE.sub(" ", no_links)
+    free_text = re.sub(r"\s+", "", chrome_text)
+    free_len = len(free_text)
+
+    prose_lines = 0
+    for raw in no_links.splitlines():
+        free = _CHROME_RE.sub(" ", raw)
+        free = re.sub(r"[\w.+-]+@[\w-]+\.[\w.-]+", " ", free)
+        free = re.sub(r"0\d{2,3}[- ]?\d{7,8}|021-\d+", " ", free)
+        core = re.findall(r"[\u4e00-\u9fffA-Za-z0-9]", free)
+        if len(core) < 6:
+            continue
+        if _SENT_PUNCT_RE.search(raw):
+            prose_lines += 1
+            continue
+        if len(core) >= 12 and _COMMA_RE.search(raw):
+            prose_lines += 1
+
+    lines = [ln.strip() for ln in s.splitlines() if ln.strip()]
+    link_only_lines = 0
+    for ln in lines:
+        x = _MD_IMAGE_RE.sub(" ", ln)
+        if _MD_LINK_RE.search(x):
+            rem = _MD_LINK_RE.sub(" ", x)
+            rem = re.sub(r"[\s\*#>\-•·|]+", "", rem)
+            if len(rem) <= 2:
+                link_only_lines += 1
+    link_only_ratio = link_only_lines / len(lines) if lines else 0
+    chrome_ratio = 1 - free_len / no_links_visible if no_links_visible else 0
+
+    has_video = "[视频]" in s or bool(_HTML_VIDEO_RE.search(s))
+    has_image = bool(_MD_IMAGE_RE.search(s) or _HTML_IMG_RE.search(s))
+    gate = bool(_GATE_RE.search(s))
+
+    return dict(
+        vis=vis,
+        link_ratio=round(link_ratio, 2),
+        link_only_ratio=round(link_only_ratio, 2),
+        free_len=free_len,
+        chrome_ratio=round(chrome_ratio, 2),
+        chrome_terms=len(set(x.lower() for x in chrome_matches)),
+        prose_lines=prose_lines,
+        error=bool(_ERROR_PAGE_RE.search(s)),
+        gate=gate,
+        has_video=has_video,
+        has_image=has_image,
+    )
+
+
+def detect_site_shell(markdown: str) -> Tuple[bool, str]:
+    """返回 (是否非正文壳, flag)。flag ∈ {"", "site_shell", "gate_shell", "error_page"}。"""
+    a = _shell_metrics(markdown)
+    content = markdown or ""
+
+    if a["error"]:
+        m = _ERROR_PAGE_RE.search(content)
+        if m and m.start() < 120 and a["vis"] < 500:
+            return True, "error_page"
+
+    if a["gate"] and a["prose_lines"] == 0 and a["vis"] < 250:
+        return True, "gate_shell"
+
+    if a["vis"] <= 0:
+        return False, ""
+    if a["prose_lines"] > 0:
+        return False, ""
+    if a["has_video"]:
+        return False, ""
+    if a["has_image"] and a["chrome_ratio"] < 0.4 and not a["gate"]:
+        return False, ""
+    if a["free_len"] >= 120:
+        return False, ""
+
+    if (a["link_ratio"] >= 0.5
+            or a["link_only_ratio"] >= 0.4
+            or a["chrome_ratio"] >= 0.5):
+        return True, "site_shell"
+
+    if _STRONG_RE.search(content) and a["vis"] < 120:
+        return True, "site_shell"
+
+    if a["chrome_terms"] >= 3 and a["chrome_ratio"] >= 0.3 and a["free_len"] < 60:
+        return True, "site_shell"
+
+    return False, ""
+
+
 # ── 质量判据 ─────────────────────────────────────────────────────
 
 
@@ -243,8 +399,13 @@ def assess_parse_quality(
     if boiler_hit and not footer_only_noise:
         flags.append("suspect_noise")
 
+    drop, drop_flag = detect_site_shell(markdown)
+    if drop:
+        flags.append(drop_flag)
+
     return {
         "hard_fail": hard_fail,
         "kind": "parse_low_quality" if hard_fail else "",
         "flags": flags,
+        "drop": drop,
     }
