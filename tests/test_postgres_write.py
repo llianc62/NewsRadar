@@ -292,23 +292,34 @@ class TestImageOriginRegistrationBranches:
 
 
 def test_delete_empty_article_by_url_skips_when_article_absent_or_has_content(db, mock_cursor):
-    mock_cursor.fetchone.return_value = None
+    mock_cursor.rowcount = 0
     assert db.delete_empty_article_by_url("https://e/a") is False
     assert mock_cursor.execute.call_count == 1
     sql, params = capture_sql(mock_cursor)
-    assert "SELECT 1 FROM news_articles" in sql
+    assert "DELETE FROM news_articles WHERE url" in sql
     assert "TRIM(content) = ''" in sql and params == ("https://e/a",)
 
 
-def test_delete_empty_article_by_url_deletes_derived_then_article(db, mock_cursor):
-    mock_cursor.fetchone.return_value = (1,)
+def test_delete_empty_article_by_url_deletes_article_then_derived(db, mock_cursor):
     mock_cursor.rowcount = 1
     assert db.delete_empty_article_by_url("https://e/a") is True
     sqls = [c[0][0] for c in mock_cursor.execute.call_args_list]
-    assert len(sqls) == 6
+    assert len(sqls) == 5
+    assert "DELETE FROM news_articles WHERE url" in sqls[0]
+    assert "TRIM(content) = ''" in sqls[0]
     assert "DELETE FROM news_distilled WHERE url" in sqls[1]
     assert "DELETE FROM news_embeddings WHERE url" in sqls[2]
     assert "DELETE FROM failed_tasks WHERE context->>'url'" in sqls[3]
     assert "DELETE FROM image_origins WHERE referer" in sqls[4]
-    assert "DELETE FROM news_articles WHERE url" in sqls[5]
-    assert "TRIM(content) = ''" in sqls[5]
+
+
+def test_delete_empty_article_by_url_concurrent_content_skips_derived(db, mock_cursor):
+    # 主表受守卫 DELETE 命中 0（并发写正文/无空行）→ 不碰派生四表
+    mock_cursor.rowcount = 0
+    assert db.delete_empty_article_by_url("https://e/a") is False
+    sqls = [c[0][0] for c in mock_cursor.execute.call_args_list]
+    assert len(sqls) == 1
+    assert "DELETE FROM news_articles WHERE url" in sqls[0]
+    assert not any(
+        t in sqls[0] for t in ("news_distilled", "news_embeddings",
+                               "failed_tasks", "image_origins"))
