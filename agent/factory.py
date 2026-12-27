@@ -198,8 +198,10 @@ class AgentFactory:
         retrieval_config: dict | None = None,
         session_handover_config: dict | None = None,
         extraction_config: dict | None = None,
+        context_config: dict | None = None,
     ):
         self._models_config = models_config
+        self._context_config = context_config or {}
         self._db = db
         self.cold_store = cold_store
         self._user_id = user_id or "owner"

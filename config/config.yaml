@@ -364,7 +364,19 @@ web:
   host: "0.0.0.0"
   port: 8000
 
+# P2 分层上下文预算（顶层主配置 = 工作上下文预算 W；校验失败会拒绝启动）
+context:
+  working_budget_preset: "128k"   # 96k | 128k | 192k | 256k | 384k
+  # working_budget_tokens: 128000 # 高级自定义 W（覆盖预设，仍走统一校验）
+  fixed_overhead_tokens: 8000     # F 固定开销缺省预算
+  trigger_ratio: 0.5              # T = floor(trigger_ratio * W)
+  top_n_turns: 2                  # Top N 全保真轮数：1 | 2 | 3（禁止 0）
+  summary_merge_min_blocks: 2
+  summary_merge_max_depth: 2
+  max_blocks_per_compaction: 2
+
 agent:
+  # 以下旧压缩配置仅保留加载/启动兼容，P2 新上下文路径不再读取。
   window_size: 20            # raw 轮数上限(自适应收缩起点)
   max_context_tokens: 128000 # LLM 上下文物理上限
   compress_threshold: 0.7    # 高水位: 触发压缩/停手
@@ -383,6 +395,11 @@ agent:
       model: deepseek-flash
       base_url: "https://api.deepseek.com"
       api_key: ""
+      context_window_tokens: 1000000  # W_model 物理窗口（仅硬上限）
+      max_output_tokens: 8000         # R_out
+      safety_tokens: 8000             # R_safe
+      # budget:                       # per-model 覆盖顶层 context.* 任意键
+      #   top_n_turns: 3
     quick:
       protocol: openai
       model: deepseek-flash

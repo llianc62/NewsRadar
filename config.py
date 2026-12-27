@@ -337,6 +337,35 @@ def _load_models_config(agent_section: Dict) -> dict:
             "base_url": _get_env_str(f"{env_prefix}_BASE_URL") or cfg.get("base_url", ""),
             "api_key": _get_env_str(f"{env_prefix}_API_KEY") or cfg.get("api_key", ""),
         }
+        for key in ("context_window_tokens", "max_output_tokens",
+                    "safety_tokens"):
+            if cfg.get(key) is not None:
+                result[name][key] = cfg[key]
+        if isinstance(cfg.get("budget"), dict):
+            result[name]["budget"] = dict(cfg["budget"])
+    return result
+
+
+_DEFAULT_CONTEXT_CONFIG = {
+    "working_budget_preset": "128k",
+    "fixed_overhead_tokens": 8000,
+    "trigger_ratio": 0.5,
+    "top_n_turns": 2,
+    "summary_merge_min_blocks": 2,
+    "summary_merge_max_depth": 2,
+    "max_blocks_per_compaction": 2,
+}
+
+
+def _load_context_config(raw: Dict) -> Dict:
+    """Top-level P2 working-context budget config (per-model overrides live
+    under ``agent.models.<alias>.budget``). Values are validated by
+    ``BudgetConfig.from_config`` when built; loader preserves raw values."""
+    context = raw.get("context", {}) or {}
+    result = dict(_DEFAULT_CONTEXT_CONFIG)
+    for key, value in context.items():
+        if value is not None:
+            result[key] = value
     return result
 
 
@@ -572,6 +601,7 @@ def load_config(path: str = "config/config.yaml") -> Dict[str, Any]:
         "analyzer": _load_analyzer_config(raw),
         "batch_distill": _load_batch_distill_config(raw),
         "agent": _load_agent_config(raw),
+        "context": _load_context_config(raw),
         "blob": _load_blob_config(raw),
         "retention": _load_retention_config(raw),
         "redaction": _load_redaction_config(raw),
