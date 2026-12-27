@@ -419,7 +419,7 @@ git commit -m "feat(agent): migrate to canonical facts and history indexing"
 - `SessionHandoverService(db, require_owner=True)`:
   - `async handover(session_id: int, target_agent_id: str, actor: str, caller_agent_id: str | None = None) -> dict`
   - `can_initiate(session_id: int, caller_agent_id: str | None, actor: str) -> bool`
-- HTTP: `POST /api/agent/sessions/{session_id}/handover` body `{"target_agent_id": str}`; returns 200 `{session_id, owner_agent_id}`; 400 for main session, unknown session or missing/invalid target definition (definition existence only; `agent_definitions` has no enabled column); 403 when caller not allowed. Route derives actor from `request.state.actor` if present, else `"owner"` for the existing single-user web deployment; service checks `require_owner` against that actor. 403 route test sets `request.state.actor` to a non-owner identity; service-level 403 is also covered directly.
+- HTTP: `POST /api/agent/sessions/{session_id}/handover` body `{"target_agent_id": str}`; returns 200 `{session_id, owner_agent_id}`; 404 for unknown session; 400 for main session or missing/invalid target definition (definition existence only; `agent_definitions` has no enabled column); 403 when caller not allowed. Route derives actor from `request.state.actor` if present, else `"owner"` for the existing single-user web deployment; service checks `require_owner` against that actor. 403 route test sets `request.state.actor` to a non-owner identity; service-level 403 is also covered directly.
 
 - [ ] **Step 1: Write failing tests**
 
