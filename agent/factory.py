@@ -25,12 +25,11 @@ from .facts import FactService
 from .retrieval import RetrievalService
 from .tools.retrieval_tools import build_retrieval_tools
 from .memory import (
-    USER_MEMORY_ID,
     LongTermMemory,
     Memory,
     MemoryExtractor,
-    PgMemoryStorage,
     ShortTermMemory,
+    migrate_legacy_memories,
 )
 from .model_hub import ModelHub
 from .data import AgentDefinition, _chunk_text, current_ctx
@@ -251,7 +250,12 @@ class AgentFactory:
         self._register_retrieval_tools()
         # web 层经 app.state.agent_factory.memory_extractor 消费
         self.memory_extractor = MemoryExtractor(
-            db, models_config, embedding=self._embedding_client)
+            db, models_config, embedding=self._embedding_client,
+            fact_service=self.fact_service,
+            retrieval_service=self.retrieval_service,
+            interval_minutes=int(self._extraction_cfg.get(
+                "interval_minutes", 5)),
+        )
         # 默认助手常驻包活（daemon 启动 ensure_default_agent 后挂载）：
         # web/微信/推送三端都持有 factory，经这三个属性共享——单一事实源
         self.default_agent: DefaultAgent | None = None
@@ -287,6 +291,12 @@ class AgentFactory:
         if self.cold_store is not None:
             await self.cold_store.replay_outbox()
             await self.cold_store.reconcile_interrupted_turns()
+        try:
+            await migrate_legacy_memories(
+                self._db, self.fact_service, self.retrieval_service)
+        except Exception:
+            logger.exception("legacy agent_memories migration failed")
+        self.memory_extractor.start_timer()
         spec = parse_task_spec_file(_MAIN_TASK_SPEC_PATH, self._models_config)
         self._main_task_specs = [spec] if spec is not None else []
         for cfg, label in ((self._mcp_cfg, "MCP"),
@@ -321,6 +331,7 @@ class AgentFactory:
         释放客户端会让其长期 owner 任务正常退出,否则 shutdown 的
         gather 会等到超时。子进程由 daemon 的 supervisor 负责。
         """
+        await self.memory_extractor.stop_timer()
         clients, self._mcp_clients = self._mcp_clients, []
         for client in clients:
             try:
@@ -427,27 +438,18 @@ class AgentFactory:
             logger.exception("默认助手种子行写入失败;记忆提炼将无法归属默认助手")
 
     def _build_memory(self, defn: AgentDefinition) -> Memory:
-        """按 ``memory_type`` 装配记忆模块。
-
-        ``"short"`` -> 会话级 ``ShortTermMemory``（也读全局画像；
-        id 缺省时用 "0" 占位,与存量消息约定一致）；
-        否则角色级 ``LongTermMemory``（默认助手与自定义角色通用,
-        含上一会话小结与角色记忆,隔离在各 defn.id 名下）。
-        两者都持 ``db``，并注入语义检索用的 embedding 客户端。
-        """
+        """装配记忆模块：两种类型都只注入 canonical facts，历史按需检索。"""
         if defn.memory_type == "short":
             return ShortTermMemory(
                 self._db, window_size=self._window_size,
                 agent_id=defn.id or "0",
-                mem_storage=PgMemoryStorage(self._db, USER_MEMORY_ID),
-                embedding=self._embedding_client,
                 cold_store=self.cold_store, user_id=self._user_id,
+                fact_service=self.fact_service,
             )
         return LongTermMemory(
-            self._db, PgMemoryStorage(self._db, defn.id),
-            memory_id=defn.id, window_size=self._window_size,
-            agent_id=defn.id, embedding=self._embedding_client,
-            cold_store=self.cold_store, user_id=self._user_id,
+            self._db, memory_id=defn.id, window_size=self._window_size,
+            agent_id=defn.id, cold_store=self.cold_store,
+            user_id=self._user_id, fact_service=self.fact_service,
         )
 
     def _full_prompt(self, defn: AgentDefinition) -> str:

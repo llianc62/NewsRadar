@@ -373,7 +373,7 @@ class TestAgentFactoryBuild:
         assert agent.memory._memory_id == defn.id
         assert agent.memory._agent_id == defn.id
         assert agent.memory._window_size == 7
-        assert agent.memory._mem_storage._memory_id == defn.id
+        assert agent.memory._fact_service is factory.fact_service
         # 压缩参数落在 Agent(→ Context)
         assert agent._summarize is not None
         assert agent._compress_threshold == 0.6
@@ -387,8 +387,8 @@ class TestAgentFactoryBuild:
         assert ctx.min_window == 1
 
     def test_short_memory_reads_user_profile_with_embedding(self, monkeypatch):
-        """默认助手装配全局画像存储 + 语义检索 embedding。"""
-        from agent.memory import USER_MEMORY_ID, ShortTermMemory
+        """默认助手装配 FactService；embedding 由检索服务持有。"""
+        from agent.memory import ShortTermMemory
 
         monkeypatch.setenv("KNOWLEDGE_EMBEDDING_API_KEY", "sk-embed-test")
         models = {"default": {"protocol": "openai", "model": "gpt-4o-mini", "api_key": "sk-test"}}
@@ -401,8 +401,8 @@ class TestAgentFactoryBuild:
         ))
 
         assert isinstance(agent.memory, ShortTermMemory)
-        assert agent.memory._mem_storage._memory_id == USER_MEMORY_ID
-        assert agent.memory._embedding is factory.embedding
+        assert agent.memory._fact_service is factory.fact_service
+        assert factory.retrieval_service._embedding is factory.embedding
         assert factory.embedding is not None
 
     def test_long_memory_gets_embedding_client(self, monkeypatch):
@@ -416,7 +416,8 @@ class TestAgentFactoryBuild:
             id="a1", name="角色", system_prompt="x",
         ))
 
-        assert agent.memory._embedding is factory.embedding
+        assert agent.memory._fact_service is factory.fact_service
+        assert factory.retrieval_service._embedding is factory.embedding
 
     def test_embedding_none_without_api_key(self, monkeypatch):
         monkeypatch.delenv("KNOWLEDGE_EMBEDDING_API_KEY", raising=False)
@@ -428,7 +429,7 @@ class TestAgentFactoryBuild:
         agent = factory.build(AgentDefinition(id="a1", name="角色", system_prompt="x"))
 
         assert factory.embedding is None
-        assert agent.memory._embedding is None
+        assert factory.retrieval_service._embedding is None
 
     def test_build_creates_default_agent(self):
         """build() creates a DefaultAgent from an AgentDefinition."""
@@ -989,14 +990,13 @@ class _StubLLM:
 
 
 def _e2e_db(this_rows=None, summary=None, facts=None) -> MagicMock:
-    """Fake db:只提供 LongTermMemory.load/save 触及的方法。"""
+    """Fake db:只提供 Memory.load/save 与 FactService 触及的方法。"""
     db = MagicMock()
     db.get_agent_messages.return_value = this_rows or []
-    # 画像查询 (USER_MEMORY_ID, 3) 与小结查询 (memory_id, 1, "summary") 分派
+    db.list_active_facts.return_value = facts or []
     db.get_recent_memories.side_effect = lambda memory_id, limit=5, memory_type=None: (
-        (summary or []) if memory_type == "summary" else (facts or [])
+        (summary or []) if memory_type == "summary" else []
     )
-    # 向量库为空（回填未完成）→ 加载侧应落词面检索兜底
     db.search_memories_semantic.return_value = []
     db.get_agent_knowledge.return_value = None
     return db
@@ -1022,7 +1022,7 @@ def _models_cfg() -> dict:
 
 @pytest.mark.asyncio
 async def test_role_agent_full_chain():
-    """角色 agent 全链路:build -> activate -> chat_stream,跨会话不漏进本会话。"""
+    """角色 agent 全链路:build -> activate -> chat_stream,只注入 canonical facts。"""
     db = _e2e_db(
         this_rows=[
             {"role": "user", "content": "本会话问题"},
@@ -1032,6 +1032,10 @@ async def test_role_agent_full_chain():
             "memory_type": "summary",
             "content": "旧会话小结：用户在问白酒。",
         }],
+        facts=[
+            {"fact_id": "f1", "scope": "__user__", "content": "用户偏好价值投资"},
+            {"fact_id": "f2", "scope": "agent-9", "content": "巴菲特偏好价值投资"},
+        ],
     )
     factory = AgentFactory(
         _models_cfg(), db, Registry(), base_prompt="# 基座提示",
@@ -1042,7 +1046,6 @@ async def test_role_agent_full_chain():
     )
 
     agent = factory.build(defn)
-    agent.memory._embedding = None  # 本测试不依赖真实 embedding 服务,走词面兜底
 
     # 角色记忆 + 压缩能力 + prompt 拼接
     assert isinstance(agent.memory, LongTermMemory)
@@ -1063,19 +1066,18 @@ async def test_role_agent_full_chain():
     ]
     assert all("旧会话" not in c["content"] for c in agent.get_conversation())
 
-    # 每轮相关记忆检索经 load_turn 注入(activate 时 user_input 为空,不检索)
-    agent.memory._mem_storage.search = AsyncMock(
-        return_value=[{"memory_type": "fact", "content": "巴菲特偏好价值投资"}]
-    )
+    # activate 时注入 global + role facts（旧用户画像/相关记忆块不再出现）
+    facts_blocks = [b for b in agent._ctx.memories if b.source == "facts"]
+    assert len(facts_blocks) == 1
+    assert facts_blocks[0].order == 5
+    assert "用户偏好价值投资" in facts_blocks[0].content
+    assert "巴菲特偏好价值投资" in facts_blocks[0].content
+    assert facts_blocks[0].content.index("用户偏好价值投资") < \
+        facts_blocks[0].content.index("巴菲特偏好价值投资")
+    assert not any(b.title == "相关记忆" for b in agent._ctx.memories)
 
     async for _ in agent.chat_stream("你好"):
         pass
-
-    # 本轮检索结果进入 ctx.memories(order=10)
-    related = [b for b in agent._ctx.memories if b.title == "相关记忆"]
-    assert len(related) == 1
-    assert related[0].order == 10
-    assert "巴菲特偏好价值投资" in related[0].content
 
     # assistant 落库带真实 agent_id;user 由 web 层落库,不在此
     calls = db.save_agent_message.call_args_list
@@ -1085,19 +1087,24 @@ async def test_role_agent_full_chain():
     assert calls[-1].kwargs.get("agent_id") == "agent-9"
     assert calls[-1].args[2] == client.reply
 
-    # LLM 首条 system 是基座 + 角色拼接,并含本轮相关记忆块
+    # LLM 首条 system 是基座 + 角色拼接,并含 facts 块
     assert client.last_messages[0]["role"] == "system"
     assert "# 基座提示" in client.last_messages[0]["content"]
     assert "你是巴菲特" in client.last_messages[0]["content"]
     assert any(
+        m["role"] == "system" and "长期事实" in m["content"]
+        and "用户偏好价值投资" in m["content"]
+        for m in client.last_messages
+    )
+    assert not any(
         m["role"] == "system" and "相关记忆" in m["content"]
         for m in client.last_messages
     )
 
 
 @pytest.mark.asyncio
-async def test_role_agent_prior_session_summary_e2e():
-    """上一会话小结只经 ctx.memories 注入 LLM,ctx.messages 保持纯净。"""
+async def test_role_agent_prior_session_summary_not_injected():
+    """上一会话小结已降级为可检索索引，不再默认注入 LLM。"""
     db = _e2e_db(
         this_rows=[],
         summary=[{
@@ -1111,21 +1118,14 @@ async def test_role_agent_prior_session_summary_e2e():
 
     await agent.activate("5")
 
-    # 跨会话内容不得进入 ctx.messages
     assert agent._ctx.messages == []
-
     msgs = agent.executor._build_llm_messages(agent._ctx)
-    recall = [
-        m for m in msgs
-        if m["role"] == "system" and "上一会话小结" in m["content"]
-    ]
-    assert len(recall) == 1
-    assert "计划持续跟踪龙头" in recall[0]["content"]
-
-    # LLM 收到的 user/assistant 消息里没有上一会话原文
-    for m in msgs:
-        if m["role"] in ("user", "assistant"):
-            assert "上一会话" not in m["content"]
+    assert not any(
+        m["role"] == "system" and "上一会话小结" in m["content"]
+        for m in msgs
+    )
+    # 旧表读取不再发生
+    db.get_recent_memories.assert_not_called()
 
 # ── spec 文件解析（Task 1） ─────────────────────────────────────
 

@@ -192,6 +192,10 @@ class NewsRadarDaemon:
                 timezone=self.config["app"]["timezone"],
                 cold_store=cold_store,
                 user_id=str(agent_cfg.get("user_id") or "owner"),
+                facts_config=self.config.get("facts", {}),
+                retrieval_config=self.config.get("retrieval", {}),
+                session_handover_config=self.config.get("session_handover", {}),
+                extraction_config=self.config.get("extraction", {}),
             )
             await agent_factory.start()
         except BaseException:

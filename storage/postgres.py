@@ -2223,6 +2223,18 @@ class PostgreSQL:
             for r in rows
         ]
 
+    def reset_extraction_cursor(self, session_id: int,
+                                before_message_id: int) -> None:
+        """Rewind a session cursor for dead-letter replay (best effort)."""
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """UPDATE memory_extract_cursor
+                       SET last_message_id = %s
+                       WHERE session_id = %s""",
+                    (max(0, int(before_message_id) - 1), session_id),
+                )
+
     def commit_extraction_progress(self, session_id: int, last_message_id: int,
                                    chunks: list[dict] | None = None) -> None:
         with self.get_conn() as conn:

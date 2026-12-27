@@ -174,6 +174,7 @@ class RetrievalService:
     async def prepare_summary_chunks(
         self, user_id: str, session_id: int, agent_id: str, content: str,
         message_start_id: int | None, message_end_id: int | None,
+        source_kind: str = "session_summary",
     ) -> list[dict]:
         text = self._redact(content)
         if not text.strip():
@@ -188,7 +189,7 @@ class RetrievalService:
             prepared.append({
                 "user_id": user_id, "session_id": int(session_id),
                 "agent_id": str(agent_id or USER_SCOPE),
-                "source_kind": "session_summary",
+                "source_kind": source_kind,
                 "source_message_ids": sources,
                 "message_start_id": message_start_id,
                 "message_end_id": message_end_id,
@@ -211,6 +212,17 @@ class RetrievalService:
         chunks = await self.prepare_summary_chunks(
             user_id, session_id, agent_id, content,
             message_start_id, message_end_id)
+        if not chunks:
+            return 0
+        inserted = await asyncio.to_thread(
+            self._db.insert_retrieval_chunks, chunks)
+        return int(inserted if isinstance(inserted, int) else len(chunks))
+
+    async def index_legacy_summary(self, user_id: str, session_id: int,
+                                   agent_id: str, content: str) -> int:
+        chunks = await self.prepare_summary_chunks(
+            user_id, session_id, agent_id, content, None, None,
+            source_kind="legacy_summary")
         if not chunks:
             return 0
         inserted = await asyncio.to_thread(
