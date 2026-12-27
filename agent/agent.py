@@ -71,6 +71,7 @@ class DefaultAgent:
         summarize=None,
         compress_target: float = 0.5,
         min_window: int = 2,
+        observer=None,
     ):
         if running_mode not in ("strict", "normal", "loose"):
             raise ValueError(f"Invalid running_mode: {running_mode}")
@@ -82,6 +83,7 @@ class DefaultAgent:
         self._summarize = summarize
         self._compress_target = compress_target
         self._min_window = min_window
+        self._observer = observer
         self._ctx_summary = ""            # 摘要镜像:activate 重建 ctx 仍存续
         self._ctx_summarized_turns = 0
         self.brain = ModelHub(config=config)
@@ -131,6 +133,7 @@ class DefaultAgent:
             window_size=self._window_size,
             _summary=self._ctx_summary,
             _summarized_turns=self._ctx_summarized_turns,
+            observer=self._observer,
         )
 
     async def _get_or_create_ctx(

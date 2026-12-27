@@ -31,6 +31,7 @@ from .memory import (
 )
 from .model_hub import ModelHub
 from .data import AgentDefinition, _chunk_text
+from .observability import UsageObserver
 from .tools import Registry
 from .tools.tools import setup_builtin_tools
 
@@ -302,6 +303,7 @@ class AgentFactory:
             compress_target=self._compress_target,
             min_window=self._min_window,
             window_size=self._window_size,
+            observer=UsageObserver(self._db),
         )
         if defn.tasks:
             from .tasks import AgentTaskRunner

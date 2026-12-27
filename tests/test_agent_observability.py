@@ -108,3 +108,107 @@ def test_extract_usage_from_metadata_and_fallback():
         "prompt_tokens": 0, "completion_tokens": 0,
         "cached_tokens": 0, "total_tokens": 0,
     }
+
+
+class RecordingObserver(UsageObserver):
+    def __init__(self):
+        self.usage_calls = []
+        self.event_calls = []
+
+    async def record_usage(self, ctx, **kwargs):
+        self.usage_calls.append((ctx, kwargs))
+
+    async def record_event(self, ctx, event, **kwargs):
+        self.event_calls.append((ctx, event, kwargs))
+
+
+@pytest.mark.asyncio
+async def test_react_step_records_chat_usage():
+    from langchain_core.messages import AIMessage
+    from agent.executor import ReActExecutor
+    from agent.memory import NullMemory
+
+    class Client:
+        async def chat(self, **kwargs):
+            return AIMessage(content="answer", usage_metadata={
+                "input_tokens": 123, "output_tokens": 45,
+                "total_tokens": 168,
+                "input_token_details": {"cache_read": 20},
+            })
+
+    class Hub:
+        def get(self, name):
+            return Client()
+
+        def get_model_version(self, name):
+            return "deepseek-flash"
+
+    obs = RecordingObserver()
+    ctx = Context(user_input="hi", system_prompt="sys", observer=obs)
+    ex = ReActExecutor(brain=Hub(), memory=NullMemory())
+    await ex._react_step(ctx, Client(), [{"name": "t"}], "deepseek-flash")
+    assert len(obs.usage_calls) == 1
+    _, kw = obs.usage_calls[0]
+    assert kw["purpose"] == "chat"
+    assert kw["usage"]["prompt_tokens"] == 123
+    assert kw["usage"]["completion_tokens"] == 45
+    assert kw["usage"]["cached_tokens"] == 20
+    assert kw["context_breakdown"]["total"] > 0
+
+
+@pytest.mark.asyncio
+async def test_stream_records_one_chat_usage():
+    from langchain_core.messages import AIMessageChunk
+    from agent.executor import ReActExecutor
+    from agent.memory import NullMemory
+
+    class Hub:
+        def get(self, name):
+            return self
+
+        def get_model_version(self, name):
+            return "deepseek-flash"
+
+        async def chat_stream(self, messages, **kwargs):
+            yield AIMessageChunk(content="hi")
+            yield AIMessageChunk(content="", usage_metadata={
+                "input_tokens": 11, "output_tokens": 2, "total_tokens": 13,
+            })
+
+    obs = RecordingObserver()
+    ctx = Context(user_input="hi", observer=obs)
+    ex = ReActExecutor(brain=Hub(), memory=NullMemory())
+    _ = [x async for x in ex.run_stream(ctx)]
+    assert len(obs.usage_calls) == 1
+    assert obs.usage_calls[0][1]["usage"]["prompt_tokens"] == 11
+
+
+@pytest.mark.asyncio
+async def test_tool_result_records_event():
+    from agent.executor import ReActExecutor
+    from agent.memory import NullMemory
+
+    class Tools:
+        def get_schemas(self):
+            return []
+
+        async def execute(self, name, args, running_mode="normal"):
+            return "tool output " * 10
+
+    obs = RecordingObserver()
+    ctx = Context(user_input="hi", observer=obs)
+    ex = ReActExecutor(brain=None, memory=NullMemory(), tools=Tools())
+    await ex._execute_tool({"name": "t", "args": {}, "id": "c1"}, ctx)
+    assert obs.event_calls[-1][1] == "tool_result"
+    assert obs.event_calls[-1][2]["detail"]["name"] == "t"
+    assert obs.event_calls[-1][2]["tokens"] > 0
+
+
+@pytest.mark.asyncio
+async def test_default_agent_ctx_gets_observer():
+    from agent.agent import DefaultAgent
+
+    obs = RecordingObserver()
+    agent = DefaultAgent(config={}, observer=obs)
+    ctx = await agent._make_ctx("hi", "s1", "default")
+    assert ctx.observer is obs

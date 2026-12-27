@@ -64,6 +64,23 @@ def _tool_calls_to_api(tool_calls: list[dict]) -> list[dict]:
     ]
 
 
+async def _record_chat_call(ctx: Context, ai: Any, tool_schemas, started: float,
+                            model_version: str) -> None:
+    """Record one chat call's usage; observation failures never affect the run."""
+    if getattr(ctx, "observer", None) is None:
+        return
+    try:
+        from .observability import context_breakdown, extract_usage
+        await ctx.observer.record_usage(
+            ctx, purpose="chat", model=model_version,
+            usage=extract_usage(ai),
+            latency_ms=int((time.monotonic() - started) * 1000),
+            context_breakdown=context_breakdown(ctx, tool_schemas),
+        )
+    except Exception as e:
+        logger.warning("agent observation failed: %s", e)
+
+
 def _ai_usage_to_dict(ai: Any) -> dict:
     """将 ``AIMessage.usage_metadata`` 转为兼容的 usage dict。"""
     um = getattr(ai, "usage_metadata", None)
@@ -359,6 +376,7 @@ class ReActExecutor(Executor):
             except Exception as e: logger.warning("before_chat hook: %s", e)
 
         llm_messages = self._build_llm_messages(ctx)
+        started = time.monotonic()
         ai = await self._call_llm(client, llm_messages, tool_schemas, ctx)
 
         for h in self._hooks:
@@ -372,6 +390,7 @@ class ReActExecutor(Executor):
             ctx.last_input_tokens = usage.get("prompt_tokens", 0)
             ctx.total_input_tokens += usage.get("prompt_tokens", 0)
             ctx.total_output_tokens += usage.get("completion_tokens", 0)
+        await _record_chat_call(ctx, ai, tool_schemas, started, model_version)
         return ai, tool_calls, finish_reason
 
     @staticmethod
@@ -486,6 +505,20 @@ class ReActExecutor(Executor):
         for h in self._hooks:
             try: await h.after_tool(tool_msg, ctx)
             except Exception as e: logger.warning("after_tool hook: %s", e)
+        if getattr(ctx, "observer", None) is not None:
+            try:
+                from .observability import estimate_tokens
+                await ctx.observer.record_event(
+                    ctx, "tool_result",
+                    tokens=estimate_tokens(content),
+                    detail={
+                        "name": name, "success": tr.success,
+                        "retries": tr.retries, "timing_ms": tr.timing_ms,
+                        "content_chars": len(content),
+                    },
+                )
+            except Exception as e:
+                logger.warning("agent observation failed: %s", e)
         return tool_msg
 
     # ── 三阶段:finalize + run/run_stream (Task 9) ──────────────
@@ -607,6 +640,7 @@ class ReActExecutor(Executor):
 
             agg = None
             chunks: list[str] = []
+            started = time.monotonic()
             try:
                 for attempt in range(self._llm_max_retries + 1):
                     try:
@@ -646,6 +680,7 @@ class ReActExecutor(Executor):
                     Message(role="assistant", content=None, model_used=model_version)
                 )
                 return
+            await _record_chat_call(ctx, ai, tool_schemas, started, model_version)
             for h in self._hooks:
                 try: await h.after_chat(ctx, ai)
                 except Exception as e: logger.warning("after_chat hook: %s", e)
@@ -765,11 +800,13 @@ class DirectExecutor(ReActExecutor):
             except Exception as e: logger.warning("before_chat hook: %s", e)
 
         llm_messages = self._build_llm_messages(ctx)
+        started = time.monotonic()
         ai = await self._call_llm(client, llm_messages, None, ctx)
         content = _chunk_text(ai)
         for h in self._hooks:
             try: await h.after_chat(ctx, ai)
             except Exception as e: logger.warning("after_chat hook: %s", e)
 
+        await _record_chat_call(ctx, ai, None, started, model_version)
         ctx.messages.append(Message(role="assistant", content=content or None, model_used=model_version))
         ctx.step_count = 1
