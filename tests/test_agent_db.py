@@ -326,3 +326,43 @@ class TestSemanticMemorySearch:
         sql, params = capture_sql(mock_cursor)
         assert "UPDATE agent_memories SET embedding = %s::vector WHERE id = %s" in sql
         assert params == (_vec_to_str([0.1, 0.2]), "11111111-1111-1111-1111-111111111111")
+
+class TestRecordAgentUsage:
+    def test_inserts_usage_and_returns_id(self, pg_agent):
+        cur = pg_agent._pool.getconn.return_value.cursor.return_value.__enter__.return_value
+        cur.fetchone.return_value = [9]
+        result = pg_agent.record_agent_usage(
+            "94", "deepseek-flash", "chat",
+            prompt_tokens=1200, completion_tokens=80, cached_tokens=300,
+            latency_ms=456, context_breakdown={"system": 100, "total": 1200},
+            ephemeral=False,
+        )
+        assert result == 9
+        sql, params = capture_sql(cur)
+        assert "INSERT INTO agent_usage" in sql
+        assert params[0] == "94"
+        assert params[1] == "deepseek-flash"
+        assert params[2] == "chat"
+        assert params[3] == 1200
+        assert params[4] == 80
+        assert params[5] == 300
+        assert params[6] == 456
+        assert getattr(params[7], "adapted", params[7]) == {"system": 100, "total": 1200}
+        assert params[8] is False
+
+
+class TestRecordAgentContextEvent:
+    def test_inserts_event_and_returns_id(self, pg_agent):
+        cur = pg_agent._pool.getconn.return_value.cursor.return_value.__enter__.return_value
+        cur.fetchone.return_value = [10]
+        result = pg_agent.record_agent_context_event(
+            "94", "compaction", tokens=128000, latency_ms=90,
+            detail={"phase": "trigger", "summarize_calls": 1},
+        )
+        assert result == 10
+        sql, params = capture_sql(cur)
+        assert "INSERT INTO agent_context_events" in sql
+        assert params[:4] == ("94", "compaction", 128000, 90)
+        assert getattr(params[4], "adapted", params[4]) == {
+            "phase": "trigger", "summarize_calls": 1,
+        }

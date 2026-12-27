@@ -695,6 +695,48 @@ class PostgreSQL:
                         last_message_id BIGINT NOT NULL
                     );
                 """)
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS agent_usage (
+                        id BIGSERIAL PRIMARY KEY,
+                        session_id TEXT NOT NULL DEFAULT '',
+                        model TEXT NOT NULL DEFAULT '',
+                        purpose TEXT NOT NULL DEFAULT 'chat',
+                        prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                        completion_tokens INTEGER NOT NULL DEFAULT 0,
+                        cached_tokens INTEGER NOT NULL DEFAULT 0,
+                        latency_ms INTEGER NOT NULL DEFAULT 0,
+                        context_breakdown JSONB NOT NULL DEFAULT '{}'::jsonb,
+                        ephemeral BOOLEAN NOT NULL DEFAULT false,
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    );
+                """)
+                cur.execute("""
+                    CREATE INDEX IF NOT EXISTS idx_agent_usage_created
+                        ON agent_usage(created_at DESC);
+                """)
+                cur.execute("""
+                    CREATE INDEX IF NOT EXISTS idx_agent_usage_session
+                        ON agent_usage(session_id, created_at DESC);
+                """)
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS agent_context_events (
+                        id BIGSERIAL PRIMARY KEY,
+                        session_id TEXT NOT NULL DEFAULT '',
+                        event TEXT NOT NULL,
+                        tokens INTEGER NOT NULL DEFAULT 0,
+                        latency_ms INTEGER NOT NULL DEFAULT 0,
+                        detail JSONB NOT NULL DEFAULT '{}'::jsonb,
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    );
+                """)
+                cur.execute("""
+                    CREATE INDEX IF NOT EXISTS idx_agent_context_events_created
+                        ON agent_context_events(created_at DESC);
+                """)
+                cur.execute("""
+                    CREATE INDEX IF NOT EXISTS idx_agent_context_events_session
+                        ON agent_context_events(session_id, created_at DESC);
+                """)
                 # ── 知识库（Phase 3，pgvector 语义检索） ────────────────
                 # pgvector 扩展（pgvector/pgvector:pg16 镜像预装，trusted，
                 # 非 superuser 的库 owner 可直接 CREATE EXTENSION）
@@ -1012,6 +1054,54 @@ class PostgreSQL:
                     )
             conn.commit()
             return msg_id
+        finally:
+            self._pool.putconn(conn)
+
+    def record_agent_usage(
+        self, session_id: str, model: str, purpose: str,
+        prompt_tokens: int, completion_tokens: int,
+        cached_tokens: int = 0, latency_ms: int = 0,
+        context_breakdown: dict | None = None,
+        ephemeral: bool = False,
+    ) -> int:
+        conn = self._pool.getconn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """INSERT INTO agent_usage
+                       (session_id, model, purpose, prompt_tokens, completion_tokens,
+                        cached_tokens, latency_ms, context_breakdown, ephemeral)
+                       VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                       RETURNING id""",
+                    (session_id, model, purpose, prompt_tokens, completion_tokens,
+                     cached_tokens, latency_ms,
+                     psycopg2.extras.Json(context_breakdown or {}), ephemeral),
+                )
+                row_id = cur.fetchone()[0]
+            conn.commit()
+            return row_id
+        finally:
+            self._pool.putconn(conn)
+
+    def record_agent_context_event(
+        self, session_id: str, event: str,
+        tokens: int = 0, latency_ms: int = 0,
+        detail: dict | None = None,
+    ) -> int:
+        conn = self._pool.getconn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """INSERT INTO agent_context_events
+                       (session_id, event, tokens, latency_ms, detail)
+                       VALUES (%s, %s, %s, %s, %s)
+                       RETURNING id""",
+                    (session_id, event, tokens, latency_ms,
+                     psycopg2.extras.Json(detail or {})),
+                )
+                row_id = cur.fetchone()[0]
+            conn.commit()
+            return row_id
         finally:
             self._pool.putconn(conn)
 
