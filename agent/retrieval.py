@@ -50,15 +50,21 @@ class RetrievalService:
                  chunk_max_tokens: int = 800,
                  snippet_max_tokens: int = 120,
                  read_max_tokens: int = 8000,
-                 cold_store=None):
-        self._db = db
-        self._redactor = redactor or Redactor()
-        self._embedding = embedding
-        self._allow_main_session_read = bool(allow_main_session_read)
-        self._chunk_max_tokens = max(16, int(chunk_max_tokens))
-        self._snippet_max_tokens = max(8, int(snippet_max_tokens))
-        self._read_max_tokens = max(1, int(read_max_tokens))
-        self._cold_store = cold_store
+                 cold_store=None,
+                 rrf_k: int = 60,
+                 top_k: int = 5,
+                 backfill_batch_size: int = 32):
+         self._db = db
+         self._redactor = redactor or Redactor()
+         self._embedding = embedding
+         self._allow_main_session_read = bool(allow_main_session_read)
+         self._chunk_max_tokens = max(16, int(chunk_max_tokens))
+         self._snippet_max_tokens = max(8, int(snippet_max_tokens))
+         self._read_max_tokens = max(1, int(read_max_tokens))
+         self._cold_store = cold_store
+         self.rrf_k = max(1, int(rrf_k))
+         self.top_k = max(1, int(top_k))
+         self.backfill_batch_size = max(1, int(backfill_batch_size))
 
     # ── text helpers ────────────────────────────────────────────────
 
@@ -388,7 +394,59 @@ class RetrievalService:
                     if (r.get("source_kind") == source_kind)]
         return [r for r in (rows or []) if isinstance(r, dict)]
 
-    async def search(self, ctx, query: str, limit: int = 5,
+    async def _search_semantic_kind(
+        self, user_id: str, sessions: list[int],
+        query_embedding: list[float], limit: int, source_kind: str,
+    ) -> list[dict]:
+        fn = self._db.search_retrieval_chunks_semantic
+        try:
+            rows = await asyncio.to_thread(
+                fn, user_id, sessions, query_embedding, limit,
+                source_kind=source_kind)
+        except TypeError:
+            rows = await asyncio.to_thread(
+                fn, user_id, sessions, query_embedding, limit)
+            rows = [r for r in (rows or [])
+                    if (r.get("source_kind") == source_kind)]
+        return [r for r in (rows or []) if isinstance(r, dict)]
+
+    @staticmethod
+    def _chunk_identity(row: dict) -> tuple:
+        chunk_id = row.get("chunk_id")
+        if chunk_id:
+            return ("id", str(chunk_id))
+        return (
+            "key",
+            int(row.get("session_id") or 0),
+            tuple(int(i) for i in (row.get("source_message_ids") or [])),
+            row.get("source_kind"),
+            row.get("offset_start"),
+            row.get("offset_end"),
+            row.get("content"),
+        )
+
+    @staticmethod
+    def _created_timestamp(value) -> float:
+        if not value:
+            return 0.0
+        try:
+            if isinstance(value, datetime):
+                dt = value
+            else:
+                dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+        except (TypeError, ValueError):
+            return 0.0
+
+    @staticmethod
+    def _identity_sort_key(identity: tuple) -> str:
+        if identity and identity[0] == "id":
+            return identity[1]
+        return repr(identity)
+
+    async def search(self, ctx, query: str, limit: int | None = None,
                      time_from: str | None = None,
                      time_to: str | None = None,
                      scope: str = "auto") -> dict:
@@ -404,59 +462,129 @@ class RetrievalService:
                     "error": "no_access", "sessions": []}
         tokens = jieba.lcut(query or "")
         tokens = [t.strip() for t in tokens if t.strip()]
-        limit_n = max(1, int(limit))
+        limit_n = max(1, int(limit) if limit is not None else self.top_k)
         fetch_limit = max(limit_n * 2, limit_n)
+        channel_kinds = ("message", "session_summary", "legacy_summary")
         # Query channels separately so high-scoring summaries cannot push
         # direct message matches out of the SQL LIMIT window.
-        message_rows = await self._search_chunk_kind(
-            user_id, sessions, tokens, fetch_limit, "message")
-        summary_rows: list[dict] = []
-        for kind in ("session_summary", "legacy_summary"):
-            summary_rows.extend(await self._search_chunk_kind(
-                user_id, sessions, tokens, fetch_limit, kind))
-        rows = [*message_rows, *summary_rows]
+        keyword_channels: list[tuple[str, list[dict]]] = []
+        for kind in channel_kinds:
+            keyword_channels.append((kind, await self._search_chunk_kind(
+                user_id, sessions, tokens, fetch_limit, kind)))
+
+        semantic_channels: list[tuple[str, list[dict]]] = []
+        semantic_used = False
+        semantic_error: str | None = None
+        semantic_fn = getattr(
+            self._db, "search_retrieval_chunks_semantic", None)
+        if self._embedding is not None and callable(semantic_fn):
+            try:
+                vectors = await asyncio.to_thread(
+                    self._embedding.embed, [query])
+                query_vector: list[float] | None = None
+                if isinstance(vectors, (list, tuple)) and len(vectors) == 1 \
+                        and vectors[0]:
+                    query_vector = [float(x) for x in vectors[0]]
+                if not query_vector:
+                    semantic_error = "empty embedding vector"
+                    logger.warning(
+                        "retrieval semantic search skipped: empty embedding")
+                else:
+                    for kind in channel_kinds:
+                        semantic_channels.append((kind, await
+                            self._search_semantic_kind(
+                                user_id, sessions, query_vector,
+                                fetch_limit, kind)))
+                    semantic_used = True
+            except Exception as e:  # noqa: BLE001 - keyword always fallback
+                semantic_used = False
+                semantic_channels = []
+                semantic_error = str(e) or e.__class__.__name__
+                logger.warning(
+                    "retrieval semantic search failed, falling back to "
+                    "keyword: %s", e)
+
+        all_rows = [
+            r for _, rows in (*keyword_channels, *semantic_channels)
+            for r in rows
+        ]
         need_ids: list[int] = []
-        for r in rows:
+        for r in all_rows:
             need_ids.extend(int(i) for i in (r.get("source_message_ids") or []))
         cold_by_id: dict[int, dict] = {}
         if need_ids:
             cold_rows = await asyncio.to_thread(
                 self._db.get_cold_messages_by_ids, list(dict.fromkeys(need_ids)))
             cold_by_id = {int(r["id"]): r for r in (cold_rows or []) if r}
+
+        keyword_hits = 0
+        semantic_hits = 0
+        merged: dict[tuple, dict] = {}
+        origin_channels = [
+            ("keyword", rows, kind) for kind, rows in keyword_channels
+        ] + [
+            ("semantic", rows, kind) for kind, rows in semantic_channels
+        ]
+        for origin, rows, fallback_kind in origin_channels:
+            rank = 0
+            for r in rows:
+                if not self._chunk_allowed(
+                        r, current, cold_by_id, caller_agent, caller_owner):
+                    continue
+                if not self._in_time(r.get("created_at"),
+                                     time_from, time_to):
+                    continue
+                rank += 1
+                if origin == "keyword":
+                    keyword_hits += 1
+                else:
+                    semantic_hits += 1
+                identity = self._chunk_identity(r)
+                contribution = 1.0 / (self.rrf_k + rank)
+                current_entry = merged.get(identity)
+                if current_entry is not None:
+                    current_entry["score"] += contribution
+                else:
+                    merged[identity] = {
+                        "identity": identity,
+                        "row": r,
+                        "fallback_kind": fallback_kind,
+                        "score": contribution,
+                    }
+
+        ordered = sorted(
+            merged.values(),
+            key=lambda item: (
+                -item["score"],
+                0 if (item["row"].get("source_kind")
+                      or item["fallback_kind"]) == "message" else 1,
+                -self._created_timestamp(item["row"].get("created_at")),
+                self._identity_sort_key(item["identity"]),
+            ),
+        )
         hits: list[dict] = []
-        seen: set[tuple] = set()
-        for r in rows:
+        for item in ordered[:limit_n]:
+            r = item["row"]
             sid = int(r.get("session_id") or 0)
-            if not self._chunk_allowed(
-                    r, current, cold_by_id, caller_agent, caller_owner):
-                continue
-            if not self._in_time(r.get("created_at"), time_from, time_to):
-                continue
             ids = list(r.get("source_message_ids") or [])
             first = cold_by_id.get(int(ids[0])) if ids else None
-            key = (sid, tuple(ids), r.get("content"))
-            if key in seen:
-                continue
-            seen.add(key)
             snippet = self._snippet(r.get("content") or "")
             hits.append({
                 "message_ids": [int(i) for i in ids],
                 "turn_id": first.get("turn_id") if first else None,
                 "session_id": sid,
-                "kind": r.get("source_kind") or "message",
+                "kind": r.get("source_kind") or item["fallback_kind"],
                 "role": first.get("role") if first else None,
                 "agent": first.get("agent_id") if first else r.get("agent_id"),
                 "timestamp": r.get("created_at"),
                 "snippet": snippet,
                 "token_count": r.get("token_count") or estimate_tokens(snippet),
-                "score": r.get("score", 0.0),
+                "score": float(item["score"]),
             })
-            if len(hits) >= int(limit):
-                break
         if not hits:
             cold_rows = await asyncio.to_thread(
                 self._db.search_cold_messages, user_id, sessions,
-                query, max(int(limit) * 2, int(limit)))
+                query, max(limit_n * 2, limit_n))
             for row in cold_rows or []:
                 if not isinstance(row, dict):
                     continue
@@ -478,7 +606,7 @@ class RetrievalService:
                     "token_count": row.get("token_count") or estimate_tokens(snippet),
                     "score": 0.0,
                 })
-                if len(hits) >= int(limit):
+                if len(hits) >= limit_n:
                     break
         lines = [
             SAFETY_MARKER.rstrip("\n"),
@@ -493,9 +621,89 @@ class RetrievalService:
         await self._record_event(
             ctx, "retrieval_search", estimate_tokens(query),
             {"hits": len(hits), "sessions": len(sessions),
-             "tokens": len(tokens)})
+             "tokens": len(tokens), "keyword_hits": keyword_hits,
+             "semantic_hits": semantic_hits, "semantic_used": semantic_used,
+             "semantic_error": semantic_error, "rrf_k": self.rrf_k})
         return {"hits": hits, "text": "\n".join(lines),
                 "sessions": sessions}
+
+    async def backfill_embeddings(self, limit: int | None = None) -> dict:
+        skipped = {"processed": 0, "updated": 0, "failed": 0, "skipped": True}
+        if self._embedding is None:
+            return skipped
+        fetch_fn = getattr(
+            self._db, "get_retrieval_chunks_without_embedding", None)
+        update_fn = getattr(
+            self._db, "update_retrieval_chunk_embeddings", None)
+        if not callable(fetch_fn) or not callable(update_fn):
+            return skipped
+        fetch_n = max(1, int(limit)) if limit is not None else \
+            self.backfill_batch_size
+        try:
+            rows = await asyncio.to_thread(fetch_fn, fetch_n)
+        except Exception as e:  # noqa: BLE001 - non-fatal backfill
+            logger.warning("retrieval embedding backfill fetch failed: %s", e)
+            return {"processed": 0, "updated": 0, "failed": 0,
+                    "skipped": False}
+        rows = [
+            r for r in (rows or [])
+            if isinstance(r, dict) and r.get("chunk_id")
+            and str(r.get("content") or "").strip()
+        ]
+        processed = 0
+        updated = 0
+        failed = 0
+        model = self._embedding_model()
+        batch_size = self.backfill_batch_size
+        for start in range(0, len(rows), batch_size):
+            batch = rows[start:start + batch_size]
+            processed += len(batch)
+            texts = [str(r.get("content") or "") for r in batch]
+            try:
+                vectors = await asyncio.to_thread(self._embedding.embed, texts)
+            except Exception as e:  # noqa: BLE001 - rows stay NULL
+                logger.warning(
+                    "retrieval embedding backfill failed (%d chunks): %s",
+                    len(batch), e)
+                failed += len(batch)
+                continue
+            if not isinstance(vectors, (list, tuple)) \
+                    or len(vectors) != len(batch):
+                logger.warning(
+                    "retrieval embedding backfill returned invalid batch")
+                failed += len(batch)
+                continue
+            valid_rows: list[tuple[str, list[float], str]] = []
+            for row, vec in zip(batch, vectors):
+                if vec is None:
+                    failed += 1
+                    continue
+                try:
+                    vector = [float(x) for x in vec]
+                except (TypeError, ValueError):
+                    failed += 1
+                    continue
+                if not vector:
+                    failed += 1
+                    continue
+                valid_rows.append((str(row["chunk_id"]), vector, model))
+            if not valid_rows:
+                continue
+            try:
+                result = await asyncio.to_thread(update_fn, valid_rows)
+            except Exception as e:  # noqa: BLE001 - rows stay NULL
+                logger.warning(
+                    "retrieval embedding backfill update failed: %s", e)
+                failed += len(valid_rows)
+                continue
+            if isinstance(result, int):
+                applied = max(0, min(result, len(valid_rows)))
+            else:
+                applied = len(valid_rows)
+            updated += applied
+            failed += len(valid_rows) - applied
+        return {"processed": processed, "updated": updated,
+                "failed": failed, "skipped": False}
 
     async def _full_content(self, row: dict) -> str:
         content = row.get("content") or ""

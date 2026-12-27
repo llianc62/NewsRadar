@@ -37,11 +37,30 @@ def _chunk(cid, sid, agent, message_ids, content="热点内容", kind="message",
     }
 
 
+class FakeEmbedding:
+    def __init__(self, vector=None, error=None):
+        self.model = "embed-x"
+        self.calls = []
+        self.vector = vector or [0.5, 0.5]
+        self.error = error
+
+    def embed(self, texts):
+        self.calls.append(list(texts))
+        if self.error is not None:
+            raise self.error
+        return [list(self.vector) for _ in texts]
+
+
 class FakeDB:
-    def __init__(self, sessions=None, messages=None, chunks=None):
+    def __init__(self, sessions=None, messages=None, chunks=None,
+                 semantic_chunks=None, backfill_chunks=None):
         self.sessions = sessions or {}
         self.messages = messages or []
         self.chunks = chunks or []
+        self.semantic_chunks = semantic_chunks or []
+        self.backfill_chunks = backfill_chunks or []
+        self.semantic_calls = []
+        self.updates = []
         self.inserted = []
         self.events = []
 
@@ -78,6 +97,34 @@ class FakeDB:
                 out.append(c)
         out.sort(key=lambda c: c.get("score", 0.0), reverse=True)
         return out[:limit]
+
+    def search_retrieval_chunks_semantic(self, user_id, session_ids,
+                                         query_embedding, limit,
+                                         source_kind=None):
+        self.semantic_calls.append(
+            (list(query_embedding), source_kind))
+        out = [
+            c for c in self.semantic_chunks
+            if c["user_id"] == user_id and c["session_id"] in session_ids
+            and (source_kind is None
+                 or c.get("source_kind") == source_kind)
+        ]
+        return out[:limit]
+
+    def get_retrieval_chunks_without_embedding(self, limit=50):
+        return [
+            c for c in self.backfill_chunks
+            if not c.get("embedding")
+        ][:limit]
+
+    def update_retrieval_chunk_embeddings(self, rows):
+        for chunk_id, vec, model in rows:
+            self.updates.append((chunk_id, list(vec), model))
+            for c in self.backfill_chunks:
+                if c["chunk_id"] == chunk_id:
+                    c["embedding"] = list(vec)
+                    c["embedding_model"] = model
+        return len(rows)
 
     def search_cold_messages(self, user_id, session_ids, query, limit):
         return [
@@ -356,3 +403,258 @@ async def test_search_merges_summary_and_message_hits_without_masking():
     assert "session_summary" in kinds
     assert "legacy_summary" in kinds
     assert len(merged["hits"]) == 4
+
+
+@pytest.mark.asyncio
+async def test_search_rrf_merges_keyword_and_semantic():
+    db = FakeDB(
+        sessions={2: {"owner_agent_id": "role-a"}},
+        messages=[
+            _msg(11, 2, "user", "0", "关键词内容"),
+            _msg(12, 2, "user", "0", "语义内容"),
+        ],
+        chunks=[_chunk("c1", 2, "role-a", [11], "热点 关键词命中")],
+        semantic_chunks=[
+            _chunk("c2", 2, "role-a", [12], "语义命中"),
+            _chunk("c1", 2, "role-a", [11], "热点 关键词命中"),
+        ],
+    )
+    emb = FakeEmbedding()
+    svc = RetrievalService(db, embedding=emb, rrf_k=60)
+    result = await svc.search(ctx(agent="role-a", sid=2), "热点", limit=5)
+    ids = [h["message_ids"] for h in result["hits"]]
+    assert sorted(ids) == [[11], [12]]
+    assert len(ids) == 2  # c1 found by both channels appears once
+    by_id = {h["message_ids"][0]: h for h in result["hits"]}
+    assert by_id[11]["score"] == pytest.approx(1 / 61 + 1 / 62)
+    assert by_id[12]["score"] == pytest.approx(1 / 61)
+    assert emb.calls == [["热点"]]
+    assert len(db.semantic_calls) == 3
+    assert all(vec == [0.5, 0.5] for vec, _ in db.semantic_calls)
+    search_event = [
+        e for e in db.events if e["event"] == "retrieval_search"][-1]
+    assert search_event["detail"]["semantic_used"] is True
+    assert search_event["detail"]["semantic_hits"] == 2
+    assert search_event["detail"]["keyword_hits"] == 1
+    assert search_event["detail"]["rrf_k"] == 60
+    assert search_event["detail"]["semantic_error"] is None
+
+
+@pytest.mark.asyncio
+async def test_search_embedding_error_falls_back_to_keyword():
+    db = FakeDB(
+        sessions={2: {"owner_agent_id": "role-a"}},
+        messages=[_msg(11, 2, "user", "0", "关键词内容")],
+        chunks=[_chunk("c1", 2, "role-a", [11], "热点 关键词命中")],
+        semantic_chunks=[_chunk("c2", 2, "role-a", [11], "语义命中")],
+    )
+    baseline = await RetrievalService(db).search(
+        ctx(agent="role-a", sid=2), "热点", limit=5)
+    failing = FakeEmbedding(error=RuntimeError("embed down"))
+    result = await RetrievalService(db, embedding=failing).search(
+        ctx(agent="role-a", sid=2), "热点", limit=5)
+    assert result["hits"] == baseline["hits"]
+    assert db.semantic_calls == []
+    search_event = [
+        e for e in db.events if e["event"] == "retrieval_search"][-1]
+    assert search_event["detail"]["semantic_used"] is False
+    assert "embed down" in search_event["detail"]["semantic_error"]
+    assert search_event["detail"]["semantic_hits"] == 0
+
+
+@pytest.mark.asyncio
+async def test_search_empty_embedding_falls_back_to_keyword():
+    db = FakeDB(
+        sessions={2: {"owner_agent_id": "role-a"}},
+        messages=[_msg(11, 2, "user", "0", "关键词内容")],
+        chunks=[_chunk("c1", 2, "role-a", [11], "热点 关键词命中")],
+    )
+    base_db = FakeDB(
+        sessions={2: {"owner_agent_id": "role-a"}},
+        messages=[_msg(11, 2, "user", "0", "关键词内容")],
+        chunks=[_chunk("c1", 2, "role-a", [11], "热点 关键词命中")],
+    )
+    baseline = await RetrievalService(base_db).search(
+        ctx(agent="role-a", sid=2), "热点", limit=5)
+
+    class EmptyEmbedding(FakeEmbedding):
+        def embed(self, texts):
+            self.calls.append(list(texts))
+            return [[] for _ in texts]
+
+    result = await RetrievalService(
+        db, embedding=EmptyEmbedding()).search(
+        ctx(agent="role-a", sid=2), "热点", limit=5)
+    assert result["hits"] == baseline["hits"]
+    assert db.semantic_calls == []
+    search_event = [
+        e for e in db.events if e["event"] == "retrieval_search"][-1]
+    assert search_event["detail"]["semantic_used"] is False
+    assert search_event["detail"]["semantic_error"]
+
+
+@pytest.mark.asyncio
+async def test_search_semantic_db_error_falls_back_to_keyword():
+    class SemanticBoomDB(FakeDB):
+        def search_retrieval_chunks_semantic(self, *a, **kw):
+            raise RuntimeError("semantic sql failed")
+
+    db = SemanticBoomDB(
+        sessions={2: {"owner_agent_id": "role-a"}},
+        messages=[_msg(11, 2, "user", "0", "关键词内容")],
+        chunks=[_chunk("c1", 2, "role-a", [11], "热点 关键词命中")],
+    )
+    result = await RetrievalService(
+        db, embedding=FakeEmbedding()).search(
+        ctx(agent="role-a", sid=2), "热点", limit=5)
+    assert [h["message_ids"] for h in result["hits"]] == [[11]]
+    search_event = [
+        e for e in db.events if e["event"] == "retrieval_search"][-1]
+    assert search_event["detail"]["semantic_used"] is False
+    assert "semantic sql failed" in search_event["detail"]["semantic_error"]
+
+
+@pytest.mark.asyncio
+async def test_search_rrf_ranks_each_channel_independently():
+    db = FakeDB(
+        sessions={2: {"owner_agent_id": "role-a"}},
+        messages=[
+            _msg(11, 2, "user", "0", "k1"),
+            _msg(12, 2, "user", "0", "k2"),
+            _msg(13, 2, "user", "0", "s-only"),
+        ],
+        chunks=[
+            _chunk("k1", 2, "role-a", [11], "热点 k1", score=0.9),
+            _chunk("k2", 2, "role-a", [12], "热点 k2", score=0.8),
+        ],
+        semantic_chunks=[
+            _chunk("s-only", 2, "role-a", [13], "s-only", score=0.1),
+            _chunk("k2", 2, "role-a", [12], "k2", score=0.2),
+        ],
+    )
+    svc = RetrievalService(db, embedding=FakeEmbedding(), rrf_k=60)
+    result = await svc.search(ctx(agent="role-a", sid=2), "热点", limit=5)
+    by_id = {h["message_ids"][0]: h for h in result["hits"]}
+    assert by_id[12]["score"] == pytest.approx(2 / 62)
+    assert by_id[11]["score"] == pytest.approx(1 / 61)
+    assert by_id[13]["score"] == pytest.approx(1 / 61)
+    assert result["hits"][0]["message_ids"] == [12]
+
+
+@pytest.mark.asyncio
+async def test_search_rrf_message_beats_summary_at_equal_score():
+    db = FakeDB(
+        sessions={2: {"owner_agent_id": "role-a"}},
+        messages=[_msg(11, 2, "user", "0", "消息命中")],
+        chunks=[
+            _chunk("s1", 2, "role-a", [1], "热点 摘要命中",
+                   kind="session_summary", score=0.99),
+            _chunk("m1", 2, "role-a", [11], "热点 消息命中",
+                   kind="message", score=0.01),
+        ],
+    )
+    result = await RetrievalService(db).search(
+        ctx(agent="role-a", sid=2), "热点", limit=2)
+    assert [h["kind"] for h in result["hits"]] == [
+        "message", "session_summary"]
+    assert result["hits"][0]["score"] == result["hits"][1]["score"]
+
+
+@pytest.mark.asyncio
+async def test_search_acl_filters_before_rrf_ranking():
+    db = FakeDB(
+        sessions={
+            1: {"owner_agent_id": "role-a"},
+            2: {"owner_agent_id": "role-a"},
+        },
+        messages=[
+            _msg(11, 2, "assistant", "role-b", "别人的回答"),
+            _msg(12, 2, "assistant", "role-a", "我的回答"),
+        ],
+        chunks=[
+            _chunk("bad", 2, "role-b", [11], "热点 别人的回答", score=0.9),
+            _chunk("good", 2, "role-a", [12], "热点 我的回答", score=0.1),
+        ],
+    )
+    result = await RetrievalService(db).search(
+        ctx(agent="role-a", sid=1), "热点", limit=5)
+    assert [h["message_ids"] for h in result["hits"]] == [[12]]
+    assert result["hits"][0]["score"] == pytest.approx(1 / 61)
+
+
+@pytest.mark.asyncio
+async def test_backfill_embeddings_updates_null_rows_only():
+    db = FakeDB(backfill_chunks=[
+        {"chunk_id": "c1", "content": "内容一", "embedding": None},
+        {"chunk_id": "c2", "content": "内容二", "embedding": None},
+        {"chunk_id": "c3", "content": "已有", "embedding": [0.1]},
+    ])
+    emb = FakeEmbedding(vector=[0.25, 0.75])
+    svc = RetrievalService(db, embedding=emb, backfill_batch_size=2)
+    result = await svc.backfill_embeddings()
+    assert result == {
+        "processed": 2, "updated": 2, "failed": 0, "skipped": False}
+    assert emb.calls == [["内容一", "内容二"]]
+    assert db.updates == [
+        ("c1", [0.25, 0.75], "embed-x"),
+        ("c2", [0.25, 0.75], "embed-x"),
+    ]
+    again = await svc.backfill_embeddings()
+    assert again["processed"] == 0
+    assert again["updated"] == 0
+    assert len(db.updates) == 2
+
+
+@pytest.mark.asyncio
+async def test_backfill_embeddings_skipped_without_embedding_or_db_method():
+    db = FakeDB(backfill_chunks=[
+        {"chunk_id": "c1", "content": "内容一", "embedding": None},
+    ])
+    assert await RetrievalService(db).backfill_embeddings() == {
+        "processed": 0, "updated": 0, "failed": 0, "skipped": True}
+    assert db.updates == []
+
+    class NoBackfillDB:
+        pass
+
+    svc = RetrievalService(NoBackfillDB(), embedding=FakeEmbedding())
+    assert await svc.backfill_embeddings() == {
+        "processed": 0, "updated": 0, "failed": 0, "skipped": True}
+
+
+@pytest.mark.asyncio
+async def test_backfill_embeddings_failure_leaves_rows_null_and_counts():
+    db = FakeDB(backfill_chunks=[
+        {"chunk_id": "c1", "content": "内容一", "embedding": None},
+        {"chunk_id": "c2", "content": "内容二", "embedding": None},
+    ])
+    svc = RetrievalService(
+        db, embedding=FakeEmbedding(error=RuntimeError("down")),
+        backfill_batch_size=2)
+    result = await svc.backfill_embeddings()
+    assert result == {
+        "processed": 2, "updated": 0, "failed": 2, "skipped": False}
+    assert db.updates == []
+    assert all(not c.get("embedding") for c in db.backfill_chunks)
+
+    second = RetrievalService(
+        db, embedding=FakeEmbedding(vector=[0.4]), backfill_batch_size=2)
+    ok = await second.backfill_embeddings()
+    assert ok == {
+        "processed": 2, "updated": 2, "failed": 0, "skipped": False}
+    assert len(db.updates) == 2
+
+
+@pytest.mark.asyncio
+async def test_search_ephemeral_never_embeds_or_backfills():
+    db = FakeDB(
+        sessions={2: {"owner_agent_id": "role-a"}},
+        messages=[_msg(11, 2, "user", "0", "内容")],
+    )
+    emb = FakeEmbedding()
+    svc = RetrievalService(db, embedding=emb)
+    result = await svc.search(
+        ctx(agent="role-a", sid=2, persist=False), "热点")
+    assert result["error"] == "unavailable"
+    assert emb.calls == []
+    assert db.semantic_calls == []

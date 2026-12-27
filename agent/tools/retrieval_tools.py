@@ -35,7 +35,10 @@ class SearchHistoryTool(_RetrievalTool):
                 "type": "object",
                 "properties": {
                     "query": {"type": "string", "description": "检索关键词"},
-                    "limit": {"type": "integer", "default": 5},
+                    "limit": {
+                        "type": "integer",
+                        "default": int(getattr(self._service, "top_k", 5)),
+                    },
                     "time_from": {"type": "string", "default": ""},
                     "time_to": {"type": "string", "default": ""},
                     "scope": {
@@ -50,13 +53,24 @@ class SearchHistoryTool(_RetrievalTool):
         )
 
     async def execute_with_context(self, tool_ctx: ToolContext,
-                                   query: str = "", limit: int = 5,
+                                   query: str = "",
+                                   limit: int | None = None,
                                    time_from: str = "", time_to: str = "",
                                    scope: str = "auto", **_: Any) -> str:
         if not getattr(tool_ctx.ctx, "persist", True):
             return "[Policy] 工具 'search_history' 在临时/报告轮不可用"
+        default_limit = int(getattr(self._service, "top_k", 5) or 5)
+        if limit is None:
+            effective_limit = default_limit
+        else:
+            try:
+                effective_limit = int(limit)
+            except (TypeError, ValueError):
+                effective_limit = default_limit
+            if effective_limit <= 0:
+                effective_limit = default_limit
         res = await self._service.search(
-            tool_ctx.ctx, query, limit=int(limit or 5),
+            tool_ctx.ctx, query, limit=effective_limit,
             time_from=time_from or None, time_to=time_to or None,
             scope=scope or "auto")
         return res.get("text") or ""

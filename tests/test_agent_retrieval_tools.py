@@ -142,6 +142,29 @@ async def test_search_history_returns_marker_and_read_writes_event():
 
 
 @pytest.mark.asyncio
+async def test_search_history_uses_service_top_k_when_limit_omitted():
+    class RecordingService:
+        top_k = 3
+
+        def __init__(self):
+            self.calls = []
+
+        async def search(self, ctx, query, limit=5, **kwargs):
+            self.calls.append((query, limit))
+            return {"text": "ok"}
+
+    service = RecordingService()
+    tool = SearchHistoryTool(service)
+    ctx = Context(session_id="2", agent_id="role-a", user_id="owner")
+    tctx = ToolContext("owner", "2", "role-a", ctx, 100)
+    assert await tool.execute_with_context(tctx, query="热点") == "ok"
+    assert await tool.execute_with_context(
+        tctx, query="热点", limit=2) == "ok"
+    assert service.calls == [("热点", 3), ("热点", 2)]
+    assert tool.get_def().input_schema["properties"]["limit"]["default"] == 3
+
+
+@pytest.mark.asyncio
 async def test_tool_context_passes_remaining_budget_from_executor():
     fake_tool = _FakeTool()
     reg = Registry()
