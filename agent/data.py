@@ -101,6 +101,7 @@ class ToolResult:
     name: str
     args: dict
     result: str = ""
+    raw_result: str = ""
     error: str = ""
     timing_ms: int = 0
     retries: int = 0
@@ -120,10 +121,14 @@ class Context:
     running_mode: str = "normal"
     persist: bool = True              # False = 本轮零落库，水位仍推进
     memories: list[MemoryBlock] = field(default_factory=list)
+    agent_id: str = "0"
+    user_id: str = "owner"
 
     # ── 执行区 ─────────────────────────────────
     messages: list[Message] = field(default_factory=list)
     step_count: int = 0
+    turn_id: int | None = None
+    turn_start_index: int = 0
 
     # ── token 状态 ─────────────────────────────
     total_input_tokens: int = 0
