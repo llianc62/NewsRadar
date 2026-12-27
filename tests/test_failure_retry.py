@@ -531,6 +531,8 @@ class TestFailedTasksDedupIndex:
             [True],    # migration 011 unique
             [True],    # migration 011 extract cursor
             [True],    # migration 012 image_origins table exists
+            ["bigint"],  # migration 013: agent_messages.id bigint
+            [False],   # migration 013: no legacy rows missing turn_id
         ]
         pg_db.init_schema()
 
