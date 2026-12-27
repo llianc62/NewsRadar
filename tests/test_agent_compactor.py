@@ -367,6 +367,50 @@ async def test_canceled_turn_still_schedules_synchronously_and_manual_below_trig
 
 
 @pytest.mark.asyncio
+async def test_block_summarizer_records_usage_through_observer():
+    from langchain_core.messages import AIMessage
+    from agent.factory import _build_block_summarizer
+    from agent.observability import UsageObserver
+
+    class UsageDB(FakeBlockDB):
+        def __init__(self):
+            super().__init__([_block(1)])
+            self.usage = []
+
+        def record_agent_usage(self, *args, **kwargs):
+            self.usage.append((args, kwargs))
+            return len(self.usage)
+
+        def record_agent_context_event(self, *args, **kwargs):
+            return 1
+
+    class Client:
+        async def chat(self, messages, **kwargs):
+            return AIMessage(content="阶段摘要", usage_metadata={
+                "input_tokens": 30, "output_tokens": 5, "total_tokens": 35})
+
+    class Hub:
+        def get(self, name):
+            return Client()
+
+        def get_model_version(self, name):
+            return "stub"
+
+    db = UsageDB()
+    budget = _budget()
+    active = ActiveContext(db, budget, TokenCounter())
+    comp = Compactor(
+        db, budget, _build_block_summarizer(Hub()), active,
+        TokenCounter(), observer=UsageObserver(db))
+    result = await comp.run_compaction("1", user_id="owner", trigger="manual")
+    assert result["summarized"] == 1
+    assert db.usage
+    args, _ = db.usage[0]
+    assert args[2] == "summarize"
+    assert args[3] == 30 and args[4] == 5
+
+
+@pytest.mark.asyncio
 async def test_rebuild_summary_explicit_and_close_cancels_tasks():
     summarize = FakeSummarize(reply="重建摘要")
     db, _, comp = _compactor([_block(1, state="compressed")], summarize)

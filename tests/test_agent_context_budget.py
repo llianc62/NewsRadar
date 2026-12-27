@@ -95,6 +95,31 @@ def test_token_counter_deterministic():
     assert tc.estimate_blocks(blocks) == tc.estimate_text("阶段摘要")
 
 
+def test_loader_preserves_model_window_and_budget_overrides(tmp_path):
+    from config import load_config as _load
+
+    p = tmp_path / "cfg.yaml"
+    p.write_text(
+        "context:\n"
+        "  working_budget_preset: 96k\n"
+        "agent:\n"
+        "  models:\n"
+        "    default:\n"
+        "      protocol: openai\n"
+        "      model: m\n"
+        "      api_key: k\n"
+        "      context_window_tokens: 200000\n"
+        "      budget:\n"
+        "        top_n_turns: 3\n",
+        encoding="utf-8",
+    )
+    cfg = _load(str(p))
+    b = BudgetConfig.from_config(cfg)
+    assert b.working_budget_tokens == 96000
+    assert b.top_n_turns == 3
+    assert b.model_window_tokens == 200000
+
+
 @pytest.fixture
 def load_config():
     from config import load_config as _load

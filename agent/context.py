@@ -448,8 +448,7 @@ class ActiveContext:
         except Exception as e:  # noqa: BLE001
             logger.warning("load completed turns failed: %s", e)
             return []
-        return [r for r in _as_rows(rows) if isinstance(r, (dict,))]
-        # non-dict row objects are tolerated as-is below
+        return [r for r in _as_rows(rows) if isinstance(r, dict)]
 
     async def _load_blocks(self, ctx: Any, sid: int) -> list[dict]:
         fn = getattr(self._db, "list_context_blocks", None)
@@ -631,7 +630,9 @@ class ActiveContext:
 
         msgs = self._system_messages(ctx)
         blocks_tokens = 0
-        for block in blocks:
+        for block in sorted(blocks, key=lambda b: (
+                _int_or_none(b.get("ordinal")) or 0,
+                _int_or_none(b.get("block_id")) or 0)):
             text = str(block.get("summary") or "")
             content = f"## 历史阶段摘要\n{text}"
             msgs.append({"role": "system", "content": content})
@@ -845,10 +846,21 @@ class Compactor:
             return False
         last = int(getattr(ctx, "last_input_tokens", 0) or 0)
         if last <= 0:
-            if self._active_context is not None:
-                est = self._active_context.estimate_input_tokens_sync(ctx)
+            sync_est = getattr(
+                self._active_context, "estimate_input_tokens_sync", None)
+            if callable(sync_est):
+                est = int(sync_est(ctx))
             else:
-                est = int(getattr(ctx, "total_input_tokens", 0) or 0)
+                system = self.token_counter.estimate_text(
+                    getattr(ctx, "system_prompt", "") or "")
+                facts = sum(
+                    self.token_counter.estimate_text(
+                        f"## {mb.title}\n{mb.content}")
+                    for mb in (getattr(ctx, "memories", []) or []))
+                messages = self.token_counter.estimate_messages(
+                    list(getattr(ctx, "messages", []) or []))
+                est = (max(self.budget.fixed_overhead_tokens, system)
+                       + facts + messages)
             if est < self.budget.trigger_tokens:
                 return False
         elif last < self.budget.trigger_tokens:
