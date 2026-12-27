@@ -865,6 +865,37 @@ class PostgreSQL:
                     cur.execute(statement)
                 conn.commit()
 
+                # Migration 015: P2 layered context blocks (idempotent).
+                for statement in (
+                    """CREATE TABLE IF NOT EXISTS context_blocks (
+                        block_id BIGSERIAL PRIMARY KEY,
+                        session_id INTEGER NOT NULL,
+                        user_id TEXT NOT NULL DEFAULT 'owner',
+                        ordinal INTEGER NOT NULL,
+                        state TEXT NOT NULL
+                            CHECK (state IN ('raw', 'compressed', 'merged')),
+                        message_start_id BIGINT,
+                        message_end_id BIGINT,
+                        turn_start_id BIGINT,
+                        turn_end_id BIGINT,
+                        token_count INTEGER NOT NULL DEFAULT 0,
+                        summary TEXT NOT NULL DEFAULT '',
+                        source_block_ids BIGINT[] NOT NULL DEFAULT '{}',
+                        summarizer_version TEXT NOT NULL DEFAULT '',
+                        merge_depth INTEGER NOT NULL DEFAULT 0,
+                        active BOOLEAN NOT NULL DEFAULT true,
+                        replaced_by_block_id BIGINT,
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    )""",
+                    """CREATE INDEX IF NOT EXISTS idx_context_blocks_session_active
+                       ON context_blocks(session_id, active, ordinal)""",
+                    """CREATE INDEX IF NOT EXISTS idx_context_blocks_user_session
+                       ON context_blocks(user_id, session_id)""",
+                ):
+                    cur.execute(statement)
+                conn.commit()
+
         finally:
             self._pool.putconn(conn)
 
@@ -1177,6 +1208,10 @@ class PostgreSQL:
                 cur.execute(
                     "DELETE FROM agent_memories WHERE session_id = %s",
                     (str(session_id),),
+                )
+                cur.execute(
+                    "DELETE FROM context_blocks WHERE session_id = %s",
+                    (session_id,),
                 )
                 cur.execute(
                     "DELETE FROM agent_sessions WHERE id = %s",
@@ -1641,6 +1676,290 @@ class PostgreSQL:
                 ]
         finally:
             self._pool.putconn(conn)
+
+    # ── Layered context blocks (P2) ────────────────────────────────
+
+    _CONTEXT_BLOCK_COLUMNS = (
+        "block_id, session_id, user_id, ordinal, state, "
+        "message_start_id, message_end_id, turn_start_id, turn_end_id, "
+        "token_count, summary, source_block_ids, summarizer_version, "
+        "merge_depth, active, replaced_by_block_id, created_at, updated_at"
+    )
+
+    _MESSAGE_ROW_COLUMNS = (
+        "m.id, m.session_id, m.turn_id, m.role, m.agent_id, m.user_id, "
+        "m.model_version, m.content, m.content_ref, m.tool_calls, "
+        "m.tool_call_id, m.tool_name, m.reasoning, m.reasoning_ref, "
+        "m.token_count, m.redacted, m.created_at"
+    )
+
+    @staticmethod
+    def _context_block_dict(row) -> dict:
+        if isinstance(row, dict):
+            return dict(row)
+        if row is None:
+            return {}
+        keys = (
+            "block_id", "session_id", "user_id", "ordinal", "state",
+            "message_start_id", "message_end_id", "turn_start_id",
+            "turn_end_id", "token_count", "summary", "source_block_ids",
+            "summarizer_version", "merge_depth", "active",
+            "replaced_by_block_id", "created_at", "updated_at",
+        )
+        out = dict(zip(keys, row))
+        if isinstance(out.get("created_at"), datetime):
+            out["created_at"] = out["created_at"].isoformat()
+        if isinstance(out.get("updated_at"), datetime):
+            out["updated_at"] = out["updated_at"].isoformat()
+        if out.get("source_block_ids") is None:
+            out["source_block_ids"] = []
+        return out
+
+    @staticmethod
+    def _cold_message_dict(row) -> dict:
+        if isinstance(row, dict):
+            return dict(row)
+        keys = (
+            "id", "session_id", "turn_id", "role", "agent_id", "user_id",
+            "model_version", "content", "content_ref", "tool_calls",
+            "tool_call_id", "tool_name", "reasoning", "reasoning_ref",
+            "token_count", "redacted", "created_at",
+        )
+        out = dict(zip(keys, row))
+        if isinstance(out.get("created_at"), datetime):
+            out["created_at"] = out["created_at"].isoformat()
+        return out
+
+    def list_context_blocks(self, session_id: int, user_id: str, *,
+                            active_only: bool = True) -> list[dict]:
+        sql = (
+            f"SELECT {self._CONTEXT_BLOCK_COLUMNS} FROM context_blocks "
+            "WHERE session_id = %s AND user_id = %s"
+        )
+        if active_only:
+            sql += " AND active = true"
+        sql += " ORDER BY ordinal ASC, block_id ASC"
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, (session_id, user_id))
+                rows = cur.fetchall() or []
+        return [self._context_block_dict(r) for r in rows]
+
+    def get_context_block(self, block_id: int) -> dict | None:
+        sql = (f"SELECT {self._CONTEXT_BLOCK_COLUMNS} FROM context_blocks "
+               "WHERE block_id = %s")
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, (block_id,))
+                row = cur.fetchone()
+        return self._context_block_dict(row) if row else None
+
+    def insert_raw_context_block(
+        self, session_id: int, user_id: str, ordinal: int,
+        message_start_id: int, message_end_id: int,
+        turn_start_id: int | None, turn_end_id: int | None,
+        token_count: int, raw_text: str,
+    ) -> dict:
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                if ordinal < 0:
+                    cur.execute(
+                        """SELECT COALESCE(MAX(ordinal) + 1, 0)
+                           FROM context_blocks
+                           WHERE session_id = %s AND user_id = %s""",
+                        (session_id, user_id),
+                    )
+                    row = cur.fetchone()
+                    ordinal = int(row[0]) if row and row[0] is not None else 0
+                cur.execute(
+                    f"""INSERT INTO context_blocks
+                        (session_id, user_id, ordinal, state,
+                         message_start_id, message_end_id,
+                         turn_start_id, turn_end_id, token_count, summary)
+                        VALUES (%s, %s, %s, 'raw', %s, %s, %s, %s, %s, %s)
+                        RETURNING {self._CONTEXT_BLOCK_COLUMNS}""",
+                    (session_id, user_id, ordinal, message_start_id,
+                     message_end_id, turn_start_id, turn_end_id,
+                     int(token_count), raw_text),
+                )
+                row = cur.fetchone()
+        return self._context_block_dict(row)
+
+    def update_context_block_summary(
+        self, block_id: int, summary: str, token_count: int,
+        summarizer_version: str,
+    ) -> bool:
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """UPDATE context_blocks
+                       SET summary = %s, token_count = %s,
+                           summarizer_version = %s,
+                           state = 'compressed', updated_at = NOW()
+                       WHERE block_id = %s
+                         AND active = true AND state = 'raw'""",
+                    (summary, int(token_count), summarizer_version, block_id),
+                )
+                return cur.rowcount > 0
+
+    def replace_context_block_summary(
+        self, block_id: int, summary: str, token_count: int,
+        summarizer_version: str,
+    ) -> bool:
+        """Admin/explicit rebuild: replace summary on any active block."""
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """UPDATE context_blocks
+                       SET summary = %s, token_count = %s,
+                           summarizer_version = %s, updated_at = NOW()
+                       WHERE block_id = %s AND active = true""",
+                    (summary, int(token_count), summarizer_version, block_id),
+                )
+                return cur.rowcount > 0
+
+    def merge_context_blocks(
+        self, session_id: int, user_id: str, source_block_ids: list[int],
+        summary: str, token_count: int, summarizer_version: str,
+        merge_depth: int, max_depth: int | None = None,
+    ) -> dict:
+        ids = [int(i) for i in (source_block_ids or [])]
+        limit_depth = 2 if max_depth is None else int(max_depth)
+        if not ids or len(ids) != len(set(ids)):
+            raise ValueError("merge requires distinct source blocks")
+        if int(merge_depth) > limit_depth:
+            raise ValueError(
+                f"merge depth {merge_depth} exceeds max depth {limit_depth}")
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"""SELECT {self._CONTEXT_BLOCK_COLUMNS}
+                        FROM context_blocks
+                        WHERE block_id = ANY(%s)
+                          AND session_id = %s AND user_id = %s
+                          AND active = true
+                        ORDER BY ordinal ASC
+                        FOR UPDATE""",
+                    (ids, session_id, user_id),
+                )
+                rows = [self._context_block_dict(r)
+                        for r in (cur.fetchall() or [])]
+                if len(rows) != len(ids):
+                    raise ValueError("merge sources must be active blocks")
+                for src in rows:
+                    if src.get("state") not in ("compressed", "merged"):
+                        raise ValueError("merge sources must be compressed")
+                    if int(src.get("merge_depth") or 0) >= int(merge_depth):
+                        raise ValueError("merge source depth >= result depth")
+                starts = [r["message_start_id"] for r in rows
+                          if r.get("message_start_id") is not None]
+                ends = [r["message_end_id"] for r in rows
+                        if r.get("message_end_id") is not None]
+                start_id = min(starts) if starts else None
+                end_id = max(ends) if ends else None
+                turn_start = rows[0].get("turn_start_id")
+                turn_end = rows[-1].get("turn_end_id")
+                ordinal = min(int(r.get("ordinal") or 0) for r in rows)
+                union: set[int] = set(ids)
+                for src in rows:
+                    for sid in (src.get("source_block_ids") or []):
+                        union.add(int(sid))
+                cur.execute(
+                    f"""INSERT INTO context_blocks
+                        (session_id, user_id, ordinal, state,
+                         message_start_id, message_end_id,
+                         turn_start_id, turn_end_id, token_count, summary,
+                         source_block_ids, summarizer_version, merge_depth)
+                        VALUES (%s, %s, %s, 'merged', %s, %s, %s, %s, %s,
+                                %s, %s, %s, %s)
+                        RETURNING {self._CONTEXT_BLOCK_COLUMNS}""",
+                    (session_id, user_id, ordinal, start_id, end_id,
+                     turn_start, turn_end, int(token_count), summary,
+                     sorted(union), summarizer_version, int(merge_depth)),
+                )
+                merged = self._context_block_dict(cur.fetchone())
+                cur.execute(
+                    """UPDATE context_blocks
+                       SET active = false, replaced_by_block_id = %s,
+                           updated_at = NOW()
+                       WHERE block_id = ANY(%s) AND active = true""",
+                    (merged["block_id"], ids),
+                )
+        return merged
+
+    def evict_context_block(self, block_id: int) -> bool:
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """UPDATE context_blocks
+                       SET active = false, updated_at = NOW()
+                       WHERE block_id = %s AND active = true""",
+                    (block_id,),
+                )
+                return cur.rowcount > 0
+
+    def max_context_block_end(self, session_id: int,
+                              user_id: str) -> int | None:
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """SELECT MAX(message_end_id) FROM context_blocks
+                       WHERE session_id = %s AND user_id = %s""",
+                    (session_id, user_id),
+                )
+                row = cur.fetchone()
+        if not row or row[0] is None:
+            return None
+        return int(row[0])
+
+    def list_completed_turn_messages(
+        self, session_id: int, *, exclude_turn_id: int | None = None,
+    ) -> list[dict]:
+        sql = (
+            f"""SELECT {self._MESSAGE_ROW_COLUMNS}
+                FROM agent_messages m
+                JOIN agent_turns t ON t.id = m.turn_id
+                WHERE m.session_id = %s
+                  AND t.state IN ('completed', 'interrupted')"""
+        )
+        params: list = [session_id]
+        if exclude_turn_id is not None:
+            sql += " AND t.id <> %s"
+            params.append(int(exclude_turn_id))
+        sql += " ORDER BY m.id ASC"
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, tuple(params))
+                rows = cur.fetchall() or []
+        return [self._cold_message_dict(r) for r in rows]
+
+    def get_context_block_messages(self, block_id: int) -> list[dict]:
+        sql = (
+            f"""SELECT {self._MESSAGE_ROW_COLUMNS}
+                FROM agent_messages m
+                JOIN context_blocks b ON b.block_id = %s
+                WHERE m.session_id = b.session_id
+                  AND m.id BETWEEN b.message_start_id AND b.message_end_id
+                ORDER BY m.id ASC"""
+        )
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, (block_id,))
+                rows = cur.fetchall() or []
+        return [self._cold_message_dict(r) for r in rows]
+
+    def get_turn_messages(self, session_id: int, turn_id: int) -> list[dict]:
+        sql = (
+            f"""SELECT {self._MESSAGE_ROW_COLUMNS}
+                FROM agent_messages m
+                WHERE m.session_id = %s AND m.turn_id = %s
+                ORDER BY m.id ASC"""
+        )
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, (session_id, turn_id))
+                rows = cur.fetchall() or []
+        return [self._cold_message_dict(r) for r in rows]
 
     def get_session_blob_refs(self, session_id: int) -> list[str]:
         conn = self._pool.getconn()
