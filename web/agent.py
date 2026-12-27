@@ -538,6 +538,37 @@ async def get_messages(request: Request, session_id: int, limit: int = 50):
     return {"messages": messages}
 
 
+# ── REST: 会话移交（owner_agent_id 转移） ──
+
+@router.post("/api/agent/sessions/{session_id}/handover")
+async def handover_session(request: Request, session_id: int,
+                           body: dict | None = None):
+    from agent.handover import SessionHandoverService
+
+    db = request.app.state.db
+    row = db.get_session_acl_row(session_id)
+    if row is None:
+        return JSONResponse({"ok": False, "error": "会话不存在"},
+                            status_code=404)
+    target = str((body or {}).get("target_agent_id") or "").strip()
+    if not target:
+        return JSONResponse({"ok": False, "error": "target_agent_id required"},
+                            status_code=400)
+    actor = getattr(request.state, "actor", "owner") or "owner"
+    cfg = getattr(request.app.state, "agent_config", {}) or {}
+    require_owner = bool(
+        (cfg.get("session_handover") or {}).get("require_owner", True))
+    service = SessionHandoverService(db, require_owner=require_owner)
+    try:
+        res = await service.handover(session_id, target, actor=actor)
+    except PermissionError as e:
+        return JSONResponse({"ok": False, "error": str(e)}, status_code=403)
+    except ValueError as e:
+        return JSONResponse({"ok": False, "error": str(e)}, status_code=400)
+    return {"session_id": session_id,
+            "owner_agent_id": res["owner_agent_id"]}
+
+
 # ── Helper: AgentDefinition → JSON-safe dict ──────────────────────
 
 

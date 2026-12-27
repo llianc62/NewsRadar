@@ -1148,7 +1148,8 @@ class PostgreSQL:
         try:
             with conn.cursor() as cur:
                 cur.execute(
-                    """SELECT id, title, message_count, created_at, updated_at
+                    """SELECT id, title, message_count, created_at,
+                              updated_at, owner_agent_id
                        FROM agent_sessions
                        ORDER BY updated_at DESC
                        LIMIT %s OFFSET %s""",
@@ -1160,6 +1161,8 @@ class PostgreSQL:
                         "id": r[0], "title": r[1], "message_count": r[2],
                         "created_at": r[3].isoformat() if r[3] else None,
                         "updated_at": r[4].isoformat() if r[4] else None,
+                        "owner_agent_id": (
+                            str(r[5] or "0") if len(r) > 5 else "0"),
                     }
                     for r in rows
                 ]
