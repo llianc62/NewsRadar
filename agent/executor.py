@@ -198,7 +198,8 @@ class Executor(ABC):
         ...
 
     async def _exec_tool_with_policy(
-        self, tools, name: str, args: dict, running_mode: str = "normal"
+        self, tools, name: str, args: dict, running_mode: str = "normal",
+        tool_context=None,
     ) -> str:
         """执行工具调用，带策略拦截。"""
         from .tools import Registry
@@ -218,7 +219,8 @@ class Executor(ABC):
             if self._approval_callback:
                 decision = await self._approval_callback(tool.get_def(), args)
                 if decision.get("approved"):
-                    return await tools.execute(name, args)
+                    return await tools.execute(
+                        name, args, tool_context=tool_context)
                 return (
                     f"[Policy] 工具调用被拒绝: "
                     f"{decision.get('reason', '需要人工审批')}"
@@ -228,7 +230,7 @@ class Executor(ABC):
                 f"但未配置审批回调"
             )
 
-        return await tools.execute(name, args)
+        return await tools.execute(name, args, tool_context=tool_context)
 
     @staticmethod
     def _check_policy(tool, running_mode: str = "normal") -> PolicyResult:
@@ -414,7 +416,9 @@ class ReActExecutor(Executor):
         )
 
     async def _loop(self, ctx: Context) -> None:
-        tool_schemas = self._tools.get_schemas() if self._tools else None
+        tool_schemas = (
+            self._tools.get_schemas(persist=ctx.persist)
+            if self._tools else None)
         client = self._brain.get(ctx.model_name or "default")
         model_version = self._brain.get_model_version(ctx.model_name or "default")
         tool_rounds = 0
@@ -477,11 +481,31 @@ class ReActExecutor(Executor):
                 if new is not None: args = new
             except Exception as e: logger.warning("before_tool hook: %s", e)
 
+        from .tools import Registry
+        from .tools.base import ToolContext
+        if not getattr(ctx, "persist", True) and isinstance(self._tools, Registry):
+            t = self._tools.get_tool(name)
+            if t is not None and not getattr(t, "ephemeral_allowed", True):
+                return Message(
+                    role="tool", tool_call_id=tc.get("id", ""),
+                    content=f"[Policy] 工具 '{name}' 在临时/报告轮不可用",
+                    name=name,
+                )
+        budget = int(ctx.compress_threshold * ctx.max_context_tokens)
+        tool_ctx = ToolContext(
+            user_id=str(getattr(ctx, "user_id", "") or "owner"),
+            session_id=str(getattr(ctx, "session_id", "") or ""),
+            agent_id=str(getattr(ctx, "agent_id", "") or "0"),
+            ctx=ctx,
+            remaining_budget=max(0, budget - ctx.last_input_tokens),
+        )
         tr = ToolResult(name=name, args=args, tool_call_id=tc.get("id", ""))
         start = time.monotonic()
         for attempt in range(self._tool_max_retries + 1):
             try:
-                raw = await self._exec_tool_with_policy(self._tools, name, args, ctx.running_mode)
+                raw = await self._exec_tool_with_policy(
+                    self._tools, name, args, ctx.running_mode,
+                    tool_context=tool_ctx)
                 tr.result = raw
                 tr.raw_result = raw
                 tr.success = True
@@ -637,7 +661,9 @@ class ReActExecutor(Executor):
         ``AIMessageChunk`` 聚合（``+`` 合并）后从 ``agg.tool_calls`` 还原工具
         调用——无工具调用的步即最终回答，逐 token 已流出，不再二次生成。
         """
-        tool_schemas = self._tools.get_schemas() if self._tools else None
+        tool_schemas = (
+            self._tools.get_schemas(persist=ctx.persist)
+            if self._tools else None)
         client = self._brain.get(ctx.model_name or "default")
         model_version = self._brain.get_model_version(ctx.model_name or "default")
         tool_rounds = 0

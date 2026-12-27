@@ -21,6 +21,9 @@ import yaml
 
 from .agent import DefaultAgent
 from .executor import ReActExecutor
+from .facts import FactService
+from .retrieval import RetrievalService
+from .tools.retrieval_tools import build_retrieval_tools
 from .memory import (
     USER_MEMORY_ID,
     LongTermMemory,
@@ -192,11 +195,19 @@ class AgentFactory:
         timezone: str | None = None,
         cold_store=None,
         user_id: str = "owner",
+        facts_config: dict | None = None,
+        retrieval_config: dict | None = None,
+        session_handover_config: dict | None = None,
+        extraction_config: dict | None = None,
     ):
         self._models_config = models_config
         self._db = db
         self.cold_store = cold_store
         self._user_id = user_id or "owner"
+        self._facts_cfg = facts_config or {}
+        self._retrieval_cfg = retrieval_config or {}
+        self._handover_cfg = session_handover_config or {}
+        self._extraction_cfg = extraction_config or {}
         self._registry = registry if registry is not None else setup_builtin_tools()
         self._mcp_cfg = mcp_cfg
         self._mcp_weixin_cfg = mcp_weixin_cfg
@@ -216,6 +227,28 @@ class AgentFactory:
         self._runner_tasks: list[asyncio.Task] = []
         # 记忆/知识库共用的 embedding 客户端（无 key 时为 None → 词面兜底）
         self._embedding_client = self._build_embedding_client()
+        self.fact_service = FactService(
+            db,
+            max_tokens=int(self._facts_cfg.get("max_tokens", 3000)),
+            conflict_threshold=int(self._facts_cfg.get(
+                "consolidate_conflict_threshold", 3)),
+            interval_hours=int(self._facts_cfg.get(
+                "consolidate_interval_hours", 24)),
+            llm_chat=_make_llm_chat(models_config),
+        )
+        self.retrieval_service = RetrievalService(
+            db, embedding=self._embedding_client,
+            allow_main_session_read=bool(self._retrieval_cfg.get(
+                "allow_main_session_read", False)),
+            chunk_max_tokens=int(self._retrieval_cfg.get(
+                "chunk_max_tokens", 800)),
+            snippet_max_tokens=int(self._retrieval_cfg.get(
+                "snippet_max_tokens", 120)),
+            read_max_tokens=int(self._retrieval_cfg.get(
+                "read_max_tokens", 8000)),
+            cold_store=self.cold_store,
+        )
+        self._register_retrieval_tools()
         # web 层经 app.state.agent_factory.memory_extractor 消费
         self.memory_extractor = MemoryExtractor(
             db, models_config, embedding=self._embedding_client)
@@ -265,6 +298,23 @@ class AgentFactory:
                 raise RuntimeError(f"{label} 工具注册失败: 3 次尝试仍失败")
             self._mcp_clients.append(client)
 
+    def _register_retrieval_tools(self) -> None:
+        existing = set(self._registry.list_tools())
+        for tool in build_retrieval_tools(self.retrieval_service):
+            name = tool.get_def().name
+            if name not in existing:
+                self._registry.add_tool(tool)
+                existing.add(name)
+
+    def _attach_retrieval_tools(self, tools: Registry) -> None:
+        existing = set(tools.list_tools())
+        for name in ("search_history", "read_history"):
+            if name in existing:
+                continue
+            tool = self._registry.get_tool(name)
+            if tool is not None:
+                tools.add_tool(tool)
+
     async def close(self) -> None:
         """关闭共享 MCP 连接(幂等;失败只记录,不抛)。
 
@@ -301,6 +351,7 @@ class AgentFactory:
             # 缓存启动时解析的 spec：rebuild 不重读文件，运行期改坏不影响归档
             defn = replace(defn, tasks=self._main_task_specs)
         tools = self._resolve_tools(defn.tools)
+        self._attach_retrieval_tools(tools)
         knowledge, _kb_namespace = self._resolve_knowledge(defn.knowledge_id)
         brain = ModelHub(self._models_config)
         memory = self._build_memory(defn)
@@ -462,6 +513,17 @@ def load_base_prompt() -> str:
     text = path.read_text(encoding="utf-8").strip()
     print("[Agent] Base prompt loaded from agent/Agent.md.")
     return text
+
+
+def _make_llm_chat(models_config: dict):
+    """Build the consolidation chat closure from the ``default`` model slot."""
+    hub = ModelHub(models_config)
+
+    async def chat(messages: list[dict]) -> str:
+        ai = await hub.get("default").chat(messages=messages)
+        return _chunk_text(ai)
+
+    return chat
 
 
 async def start_mcp_server(module: str, mcp_cfg: dict) -> subprocess.Popen:

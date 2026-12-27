@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from .base import BaseTool
+from .base import BaseTool, ContextAwareTool, ToolContext
 
 if TYPE_CHECKING:
     from agent.mcp.client import MCPClient
@@ -68,19 +68,26 @@ class Registry:
                 level = (level_map or {}).get(name, 1)
                 self._tools[name] = MCPTool(session, t, level=level)
 
-    def get_schemas(self) -> list[dict]:
+    def get_schemas(self, persist: bool = True) -> list[dict]:
         """返回所有工具的 OpenAI format schema 列表。
 
         输出格式兼容 OpenAI / Anthropic function calling。
+        ``persist=False``（报告/ephemeral 轮）过滤掉
+        ``ephemeral_allowed=False`` 的工具。
         """
-        return [self._to_openai_schema(tool) for tool in self._tools.values()]
+        return [
+            self._to_openai_schema(tool) for tool in self._tools.values()
+            if persist or getattr(tool, "ephemeral_allowed", True)
+        ]
 
-    async def execute(self, name: str, args: dict) -> str:
+    async def execute(self, name: str, args: dict,
+                      tool_context: ToolContext | None = None) -> str:
         """执行工具调用。
 
         Args:
             name: 工具名
             args: 参数字典
+            tool_context: 可选运行时上下文（context-aware 工具使用）
 
         Returns:
             工具执行结果的文本
@@ -91,6 +98,14 @@ class Registry:
         tool = self._tools.get(name)
         if not tool:
             raise KeyError(f"Tool '{name}' not found in registry")
+        if tool_context is not None:
+            ephemeral = not getattr(tool_context.ctx, "persist", True)
+            if ephemeral and not getattr(tool, "ephemeral_allowed", True):
+                return f"[Policy] 工具 '{name}' 在临时/报告轮不可用"
+            if isinstance(tool, ContextAwareTool):
+                return await tool.execute_with_context(tool_context, **args)
+        if isinstance(tool, ContextAwareTool):
+            return "[Error] 该工具需要运行时上下文，不能直接调用"
         return await tool.execute(**args)
 
     def get_tool(self, name: str) -> BaseTool | None:

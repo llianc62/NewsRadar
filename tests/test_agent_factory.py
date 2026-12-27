@@ -495,7 +495,9 @@ class TestAgentFactoryBuild:
         agent = factory.build(defn)
 
         assert agent is not None
-        assert agent.tools.list_tools() == []
+        # P1: 检索工具作为系统工具注入所有普通 agent，不受 defn.tools 白名单影响
+        assert set(agent.tools.list_tools()) == {
+            "search_history", "read_history"}
 
     def test_build_with_multiple_tools(self):
         """build() resolves multiple tools from the global registry."""
