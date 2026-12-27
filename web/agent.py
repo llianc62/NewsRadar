@@ -576,6 +576,8 @@ async def compact_session(request: Request, session_id: int):
         "evicted": int(result.get("evicted", 0)),
         "error": result.get("error"),
     }
+
+
 # ── REST: 会话移交（owner_agent_id 转移） ──
 
 @router.post("/api/agent/sessions/{session_id}/handover")

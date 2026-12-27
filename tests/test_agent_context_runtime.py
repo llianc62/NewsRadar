@@ -1,6 +1,8 @@
 """P2 Task 5: runtime wiring, compaction scheduling, manual route, guards."""
 import asyncio
 import dataclasses
+import threading
+import time
 from unittest.mock import MagicMock
 
 import pytest
@@ -376,6 +378,70 @@ def _turn_rows(tid, interrupted=False):
          "role": "assistant", "content": f"答复{tid}{filler}",
          "tool_calls": None, "reasoning": "思考"},
     ]
+
+
+class _ConcurrentDB(ViewDB):
+    """Models the DB advisory-lock + waterline skip in insert_raw."""
+
+    def __init__(self, rows):
+        super().__init__(rows)
+        self._lock = threading.Lock()
+        self.inserted = []
+
+    def max_context_block_end(self, session_id, user_id):
+        with self._lock:
+            return super().max_context_block_end(session_id, user_id)
+
+    def insert_raw_context_block(self, session_id, user_id, ordinal,
+                                 message_start_id, message_end_id,
+                                 turn_start_id, turn_end_id, token_count,
+                                 raw_text):
+        with self._lock:
+            time.sleep(0.01)
+            end = super().max_context_block_end(session_id, user_id)
+            if (end is not None and message_start_id is not None
+                    and int(message_start_id) <= int(end)):
+                return None
+            blk = super().insert_raw_context_block(
+                session_id, user_id, ordinal, message_start_id,
+                message_end_id, turn_start_id, turn_end_id, token_count,
+                raw_text)
+            self.inserted.append(blk["block_id"])
+            return blk
+
+
+@pytest.mark.asyncio
+async def test_concurrent_materialization_serializes_without_duplicates():
+    rows = []
+    for tid in (1, 2, 3, 4):
+        rows.extend(_turn_rows(tid))
+    db = _ConcurrentDB(rows)
+    budget = _budget()
+
+    # Two independent ActiveContext instances (separate processes/factories).
+    a1 = ActiveContext(db, budget, TokenCounter())
+    a2 = ActiveContext(db, budget, TokenCounter())
+    ctx1 = Context(user_input="q", session_id="1", turn_id=9, persist=True,
+                   messages=[Message(role="user", content="q")])
+    ctx2 = Context(user_input="q", session_id="1", turn_id=9, persist=True,
+                   messages=[Message(role="user", content="q")])
+    await asyncio.gather(a1.build_messages(ctx1), a2.build_messages(ctx2))
+    assert len(db.blocks) == 2
+    assert [b["turn_start_id"] for b in db.blocks] == [1, 2]
+    assert len({(b["message_start_id"], b["message_end_id"])
+                for b in db.blocks}) == 2
+
+    # Same ActiveContext re-entrant/concurrent ensure calls also dedupe.
+    db2 = _ConcurrentDB(rows)
+    active = ActiveContext(db2, budget, TokenCounter())
+    ctx = Context(user_input="q", session_id="1", turn_id=9, persist=True,
+                  messages=[Message(role="user", content="q")])
+    results = await asyncio.gather(
+        active.ensure_top_n_blocks(ctx),
+        active.ensure_top_n_blocks(ctx),
+    )
+    assert sorted(results) == [0, 2]
+    assert len(db2.blocks) == 2
 
 
 @pytest.mark.asyncio

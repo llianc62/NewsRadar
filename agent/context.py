@@ -421,6 +421,7 @@ class ActiveContext:
         self._db = db
         self.budget = budget
         self.token_counter = token_counter or TokenCounter()
+        self._materialize_locks: dict[str, asyncio.Lock] = {}
 
     # ── DB read helpers ─────────────────────────────────────────
 
@@ -515,6 +516,11 @@ class ActiveContext:
         sid = self._valid(ctx)
         if sid is None or self._db is None:
             return 0
+        lock = self._materialize_locks.setdefault(str(sid), asyncio.Lock())
+        async with lock:
+            return await self._ensure_top_n_blocks_locked(ctx, sid)
+
+    async def _ensure_top_n_blocks_locked(self, ctx: Any, sid: int) -> int:
         rows = await self._load_completed(
             ctx, sid, getattr(ctx, "turn_id", None))
         turns = self._group_turns(rows)
@@ -560,14 +566,15 @@ class ActiveContext:
             turn_start = _int_or_none(_row_get(first_turn[0], "turn_id"))
             turn_end = _int_or_none(_row_get(last_turn[-1], "turn_id"))
             try:
-                await asyncio.to_thread(
+                inserted = await asyncio.to_thread(
                     insert, sid, self._user_id(ctx), -1,
                     _turn_first_id(first_turn), _turn_last_id(last_turn),
                     turn_start, turn_end, token_count, raw_text)
             except Exception as e:  # noqa: BLE001 - keep turns in Top N
                 logger.warning("materialize raw context block failed: %s", e)
                 break
-            created += 1
+            if inserted is not None:
+                created += 1
         return created
 
     # ── View assembly ───────────────────────────────────────────
@@ -831,6 +838,7 @@ class Compactor:
         self._locks: dict[str, asyncio.Lock] = {}
         self._tasks: dict[str, asyncio.Task] = {}
         self.last_fallback: str | None = None
+        self.wait_timeout: float = 30.0
 
     # ── scheduling ──────────────────────────────────────────────
 
@@ -906,8 +914,9 @@ class Compactor:
         return not (isinstance(res, dict) and res.get("error"))
 
     async def await_pending(self, session_id: str,
-                            timeout: float = 30.0) -> bool:
+                            timeout: float | None = None) -> bool:
         key = str(session_id)
+        wait = self.wait_timeout if timeout is None else timeout
         task = self._tasks.get(key)
         if task is None:
             self.last_fallback = None
@@ -917,7 +926,7 @@ class Compactor:
             self.last_fallback = None if ok else "sync"
             return ok
         try:
-            await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
+            await asyncio.wait_for(asyncio.shield(task), timeout=wait)
         except asyncio.TimeoutError:
             self.last_fallback = "sync"
             return False
@@ -940,12 +949,22 @@ class Compactor:
         self._tasks.clear()
 
     async def manual_compact(self, session_id: str,
-                             user_id: str = "owner") -> dict:
+                             user_id: str = "owner", *,
+                             timeout: float | None = None) -> dict:
         key = str(session_id)
         task = self._tasks.get(key)
         if task is not None and not task.done():
+            wait = self.wait_timeout if timeout is None else timeout
             try:
-                await asyncio.shield(task)
+                await asyncio.wait_for(asyncio.shield(task), timeout=wait)
+            except asyncio.TimeoutError:
+                return {
+                    "triggered": False, "summarized": 0, "merged": 0,
+                    "evicted": 0,
+                    "error": f"timeout waiting for in-flight compaction ({wait}s)",
+                }
+            except asyncio.CancelledError:
+                raise
             except Exception:  # noqa: BLE001 - proceed to manual pass
                 pass
         return await self.run_compaction(

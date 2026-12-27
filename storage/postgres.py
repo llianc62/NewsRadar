@@ -892,6 +892,10 @@ class PostgreSQL:
                        ON context_blocks(session_id, active, ordinal)""",
                     """CREATE INDEX IF NOT EXISTS idx_context_blocks_user_session
                        ON context_blocks(user_id, session_id)""",
+                    """CREATE UNIQUE INDEX IF NOT EXISTS
+                       idx_context_blocks_session_ordinal
+                       ON context_blocks(session_id, ordinal)
+                       WHERE active = true""",
                 ):
                     cur.execute(statement)
                 conn.commit()
@@ -1759,18 +1763,34 @@ class PostgreSQL:
         message_start_id: int, message_end_id: int,
         turn_start_id: int | None, turn_end_id: int | None,
         token_count: int, raw_text: str,
-    ) -> dict:
+    ) -> dict | None:
+        """Serialize materialization per session; skip already-covered ranges.
+
+        The advisory xact lock + waterline read + insert all run in one
+        transaction so concurrent builders cannot double-materialize the same
+        overflow turns or race on ``MAX(ordinal) + 1``. Returns None when the
+        range is already covered by an existing block (active or inactive).
+        """
         with self.get_conn() as conn:
             with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT pg_advisory_xact_lock(%s)", (int(session_id),))
+                cur.execute(
+                    """SELECT COALESCE(MAX(ordinal) + 1, 0),
+                              MAX(message_end_id)
+                       FROM context_blocks
+                       WHERE session_id = %s AND user_id = %s""",
+                    (session_id, user_id),
+                )
+                row = cur.fetchone()
+                max_ordinal = (int(row[0])
+                               if row and row[0] is not None else 0)
+                max_end = row[1] if row and len(row) > 1 else None
+                if (max_end is not None and message_start_id is not None
+                        and int(message_start_id) <= int(max_end)):
+                    return None
                 if ordinal < 0:
-                    cur.execute(
-                        """SELECT COALESCE(MAX(ordinal) + 1, 0)
-                           FROM context_blocks
-                           WHERE session_id = %s AND user_id = %s""",
-                        (session_id, user_id),
-                    )
-                    row = cur.fetchone()
-                    ordinal = int(row[0]) if row and row[0] is not None else 0
+                    ordinal = max_ordinal
                 cur.execute(
                     f"""INSERT INTO context_blocks
                         (session_id, user_id, ordinal, state,
@@ -1783,7 +1803,7 @@ class PostgreSQL:
                      int(token_count), raw_text),
                 )
                 row = cur.fetchone()
-        return self._context_block_dict(row)
+        return self._context_block_dict(row) if row else None
 
     def update_context_block_summary(
         self, block_id: int, summary: str, token_count: int,
@@ -1833,6 +1853,8 @@ class PostgreSQL:
         with self.get_conn() as conn:
             with conn.cursor() as cur:
                 cur.execute(
+                    "SELECT pg_advisory_xact_lock(%s)", (int(session_id),))
+                cur.execute(
                     f"""SELECT {self._CONTEXT_BLOCK_COLUMNS}
                         FROM context_blocks
                         WHERE block_id = ANY(%s)
@@ -1864,6 +1886,15 @@ class PostgreSQL:
                 for src in rows:
                     for sid in (src.get("source_block_ids") or []):
                         union.add(int(sid))
+                # Deactivate sources before inserting the merged row so the
+                # partial UNIQUE(session_id, ordinal) WHERE active constraint
+                # allows the merged block to keep the oldest ordinal.
+                cur.execute(
+                    """UPDATE context_blocks
+                       SET active = false, updated_at = NOW()
+                       WHERE block_id = ANY(%s) AND active = true""",
+                    (ids,),
+                )
                 cur.execute(
                     f"""INSERT INTO context_blocks
                         (session_id, user_id, ordinal, state,
@@ -1880,9 +1911,8 @@ class PostgreSQL:
                 merged = self._context_block_dict(cur.fetchone())
                 cur.execute(
                     """UPDATE context_blocks
-                       SET active = false, replaced_by_block_id = %s,
-                           updated_at = NOW()
-                       WHERE block_id = ANY(%s) AND active = true""",
+                       SET replaced_by_block_id = %s, updated_at = NOW()
+                       WHERE block_id = ANY(%s)""",
                     (merged["block_id"], ids),
                 )
         return merged
@@ -1900,6 +1930,12 @@ class PostgreSQL:
 
     def max_context_block_end(self, session_id: int,
                               user_id: str) -> int | None:
+        """High-water mark for materialization, intentionally over all states.
+
+        Includes inactive/evicted blocks: eviction means forgetting, so an
+        evicted message range must never be re-materialized into new raw
+        blocks on a later build.
+        """
         with self.get_conn() as conn:
             with conn.cursor() as cur:
                 cur.execute(

@@ -411,6 +411,28 @@ async def test_block_summarizer_records_usage_through_observer():
 
 
 @pytest.mark.asyncio
+async def test_manual_compact_times_out_waiting_in_flight_without_killing():
+    gate = asyncio.Event()
+    summarize = FakeSummarize()
+    summarize.delay_event = gate
+    db, sumfn, comp = _compactor([_block(1)], summarize)
+    ctx = Context(session_id="1", persist=True,
+                  last_input_tokens=comp.budget.trigger_tokens)
+    assert comp.maybe_schedule(ctx) is True
+    await asyncio.sleep(0.01)  # in-flight background task starts summarize
+    result = await comp.manual_compact("1", timeout=0.01)
+    assert result["triggered"] is False
+    assert "timeout" in (result["error"] or "").lower()
+    assert result["summarized"] == 0
+    task = comp._tasks["1"]
+    assert not task.done()  # in-flight task was not killed
+    gate.set()
+    assert await comp.await_pending("1", timeout=1.0) is True
+    assert db.blocks[1]["state"] == "compressed"
+    await comp.close()
+
+
+@pytest.mark.asyncio
 async def test_rebuild_summary_explicit_and_close_cancels_tasks():
     summarize = FakeSummarize(reply="重建摘要")
     db, _, comp = _compactor([_block(1, state="compressed")], summarize)

@@ -69,6 +69,9 @@ def test_context_blocks_migration_creates_table():
     assert "CREATE TABLE IF NOT EXISTS context_blocks" in sql
     assert "merge_depth INTEGER NOT NULL DEFAULT 0" in sql
     assert "idx_context_blocks_session_active" in sql
+    assert "CREATE UNIQUE INDEX IF NOT EXISTS" in sql
+    assert "ON context_blocks(session_id, ordinal)" in sql
+    assert "WHERE active = true" in sql
     assert "state IN ('raw', 'compressed', 'merged')" in sql
 
 
@@ -108,9 +111,21 @@ def test_insert_raw_block_assigns_ordinal_and_returns_row(pg_agent):
     assert blk["block_id"] == 9 and blk["ordinal"] == 3
     assert blk["state"] == "raw" and blk["summary"] == "用户: q\n助手: a"
     sql = _sql(pg_agent)
+    assert "pg_advisory_xact_lock" in sql
     assert "SELECT COALESCE(MAX(ordinal) + 1, 0)" in sql
+    assert "MAX(message_end_id)" in sql
     assert "INSERT INTO context_blocks" in sql
     assert "'raw'" in sql
+
+
+def test_insert_raw_block_skips_already_covered_range(pg_agent):
+    pg_agent._cursor.fetchone.return_value = [4, 20]
+    result = pg_agent.insert_raw_context_block(
+        1, "owner", -1, 15, 20, 2, 2, 5, "重复范围")
+    assert result is None
+    sql = _sql(pg_agent)
+    assert "pg_advisory_xact_lock" in sql
+    assert "INSERT INTO context_blocks" not in sql
 
 
 def test_update_summary_only_raw_active_and_returns_rowcount(pg_agent):
@@ -146,9 +161,12 @@ def test_merge_context_blocks_marks_sources_inactive(pg_agent):
     assert merged["state"] == "merged"
     assert merged["source_block_ids"] == [10, 11]
     sql = _sql(pg_agent)
+    assert "pg_advisory_xact_lock" in sql
     assert "FOR UPDATE" in sql
     assert "UPDATE context_blocks" in sql and "replaced_by_block_id" in sql
     assert "active = false" in sql
+    # sources must be deactivated before merge insert (partial unique ordinal)
+    assert sql.index("SET active = false") < sql.index("'merged'")
 
 
 def test_merge_rejects_bad_sources_and_depth(pg_agent):
