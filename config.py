@@ -351,7 +351,44 @@ def _load_agent_config(raw: dict) -> dict:
         "memory_enabled": agent.get("memory_enabled", True),
         "compression_strategy": agent.get("compression_strategy", "window"),
         "default_model": agent.get("default_model", "quick"),
+        "user_id": str(agent.get("user_id") or "owner"),
+        "cold_outbox_dir": str(
+            agent.get("cold_outbox_dir") or "data/agent_cold_outbox"),
         "models": _load_models_config(agent),
+    }
+
+
+def _to_positive_int(value, default: int) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _load_blob_config(raw: Dict) -> Dict:
+    blob = raw.get("blob", {}) or {}
+    return {
+        "threshold_tokens": _to_positive_int(
+            blob.get("threshold_tokens", 8000), 8000),
+    }
+
+
+def _load_retention_config(raw: Dict) -> Dict:
+    retention = raw.get("retention", {}) or {}
+    return {
+        "message_days": _to_positive_int(
+            retention.get("message_days", 365), 365),
+        "tool_reasoning_days": _to_positive_int(
+            retention.get("tool_reasoning_days", 90), 90),
+    }
+
+
+def _load_redaction_config(raw: Dict) -> Dict:
+    redaction = raw.get("redaction", {}) or {}
+    patterns = redaction.get("patterns", []) or []
+    return {
+        "enabled": bool(redaction.get("enabled", True)),
+        "patterns": list(patterns),
     }
 
 
@@ -487,6 +524,9 @@ def load_config(path: str = "config/config.yaml") -> Dict[str, Any]:
         "analyzer": _load_analyzer_config(raw),
         "batch_distill": _load_batch_distill_config(raw),
         "agent": _load_agent_config(raw),
+        "blob": _load_blob_config(raw),
+        "retention": _load_retention_config(raw),
+        "redaction": _load_redaction_config(raw),
         "knowledge": _load_knowledge_config(raw),
         "mcp_server": _load_mcp_server_config(raw),
         "mcp_weixin": _load_mcp_weixin_config(raw, weixin_cfg["enabled"]),
