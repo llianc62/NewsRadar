@@ -1,4 +1,6 @@
 """Tests for lifecycle methods in storage/postgres.py."""
+import re
+
 import pytest
 from unittest.mock import MagicMock, patch
 from storage.postgres import PostgreSQL
@@ -11,6 +13,50 @@ def pg_unconnected():
         "host": "localhost", "port": 5432, "database": "test",
         "user": "test", "password": "test",
     })
+
+
+class _ExistingSchemaCursor:
+    """模拟已有旧 agent_messages 表的 cursor，对缺失列建索引抛 PostgreSQL 式错误。"""
+
+    def __init__(self, columns):
+        self.columns = set(columns)
+        self.indexes = set()
+        self.executed = []
+        self.fetchone_values = []
+        self.fetchall_values = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def execute(self, sql, params=None):
+        text = str(sql)
+        self.executed.append(text)
+        if "ALTER TABLE agent_messages" in text:
+            for name in re.findall(r"ADD COLUMN IF NOT EXISTS\s+(\w+)", text):
+                self.columns.add(name)
+        match = re.search(
+            r"CREATE INDEX IF NOT EXISTS (\w+)\s+"
+            r"ON agent_messages\s*\(([^)]*)\)", text)
+        if match:
+            name, cols = match.group(1), match.group(2)
+            for col in cols.split(","):
+                col = col.strip().split()[0]
+                if col not in self.columns:
+                    raise RuntimeError(f'column "{col}" does not exist')
+            self.indexes.add(name)
+
+    def fetchone(self):
+        if self.fetchone_values:
+            return self.fetchone_values.pop(0)
+        return [True]
+
+    def fetchall(self):
+        if self.fetchall_values:
+            return self.fetchall_values.pop(0)
+        return []
 
 
 class TestConnectClose:
@@ -99,6 +145,54 @@ class TestInitSchema:
         executes = [c[0][0] for c in mock_cursor.execute.call_args_list if c[0]]
         ddl_calls = [s for s in executes if "CREATE TABLE" in str(s)]
         assert len(ddl_calls) >= 1
+
+    def test_init_existing_agent_messages_without_turn_id(self, pg_unconnected):
+        """已有 agent_messages 无 turn_id 时，先迁移加列再建依赖列索引。"""
+        pg_unconnected._pool = MagicMock()
+        mock_conn = MagicMock()
+        cursor = _ExistingSchemaCursor(
+            columns={"id", "session_id", "role", "agent_id",
+                     "model_version", "content", "created_at"})
+        cursor.fetchone_values = [
+            [True],    # _schema_ready: tables exist
+            [True],    # migration 001
+            [True],    # migration 002
+            [True],    # migration 003
+            [True],    # dedup index
+            ["jsonb"], # migration 004
+            [False],   # migration 006
+            [False],   # migration 007
+            [True],    # migration 009
+            [True],    # migration 011 embedding
+            [True],    # migration 011 constraint
+            [True],    # migration 011 cursor
+            [True],    # migration 012
+            ["bigint"],# migration 013 id
+            [False],   # migration 013 no legacy rows missing turn_id
+        ]
+        cursor.fetchall_values = [
+            [("memory_id",)],
+            [("agent_messages_role_check",
+              "CHECK (role IN ('user', 'assistant', 'tool'))")],
+        ]
+        mock_conn.cursor.return_value.__enter__.return_value = cursor
+        pg_unconnected._pool.getconn.return_value = mock_conn
+
+        pg_unconnected.init_schema()
+
+        assert "turn_id" in cursor.columns
+        assert "user_id" in cursor.columns
+        assert "idx_agent_messages_turn" in cursor.indexes
+        assert "idx_agent_messages_user_session" in cursor.indexes
+        alter_idx = next(
+            i for i, sql in enumerate(cursor.executed)
+            if "ALTER TABLE agent_messages" in sql and "turn_id" in sql
+        )
+        index_idx = next(
+            i for i, sql in enumerate(cursor.executed)
+            if "CREATE INDEX IF NOT EXISTS idx_agent_messages_turn" in sql
+        )
+        assert alter_idx < index_idx
 
     def test_init_when_schema_exists(self, pg_unconnected):
         """表存在时跳过 DDL，仍执行 migration。"""

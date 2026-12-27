@@ -830,14 +830,8 @@ class PostgreSQL:
                     CREATE INDEX IF NOT EXISTS idx_agent_messages_session_id
                         ON agent_messages(session_id, id);
                 """)
-                cur.execute("""
-                    CREATE INDEX IF NOT EXISTS idx_agent_messages_turn
-                        ON agent_messages(turn_id);
-                """)
-                cur.execute("""
-                    CREATE INDEX IF NOT EXISTS idx_agent_messages_user_session
-                        ON agent_messages(user_id, session_id);
-                """)
+                # 依赖新列（turn_id/user_id）的索引由 _run_migrations 在
+                # ADD COLUMN 迁移之后创建；旧库 CREATE TABLE 是 no-op，不能先建。
                 cur.execute("""
                     CREATE TABLE IF NOT EXISTS agent_turns (
                         id BIGSERIAL PRIMARY KEY,
