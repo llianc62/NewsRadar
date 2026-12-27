@@ -709,6 +709,52 @@ async def test_timer_start_and_stop():
 
 
 @pytest.mark.asyncio
+async def test_extractor_runs_backfill_after_extraction():
+    class FakeRetrieval:
+        def __init__(self):
+            self.calls = 0
+
+        async def backfill_embeddings(self):
+            self.calls += 1
+            return {"processed": 0, "updated": 0, "failed": 0,
+                    "skipped": False}
+
+    sessions, messages = one_session(sid=63)
+    db = FakeDB(sessions=sessions, messages=messages)
+    retrieval = FakeRetrieval()
+    extractor = MemoryExtractor(
+        db, {}, llm_chat=make_llm(json.dumps({"memories": []})),
+        retrieval_service=retrieval)
+    await extractor.poke("close", 63)
+    assert retrieval.calls == 1
+    assert db.commits
+
+    empty = FakeDB()
+    extractor2 = MemoryExtractor(
+        empty, {}, llm_chat=make_llm("{}"), retrieval_service=retrieval)
+    await extractor2.poke("timer")
+    assert retrieval.calls == 2
+
+
+@pytest.mark.asyncio
+async def test_extractor_backfill_failure_logged_not_raised(caplog):
+    class FailingRetrieval:
+        async def backfill_embeddings(self):
+            raise RuntimeError("embed down")
+
+    sessions, messages = one_session(sid=64)
+    db = FakeDB(sessions=sessions, messages=messages)
+    extractor = MemoryExtractor(
+        db, {}, llm_chat=make_llm(json.dumps({"memories": []})),
+        retrieval_service=FailingRetrieval())
+    with caplog.at_level(logging.WARNING, logger="agent.memory_extract"):
+        await extractor.poke("close", 64)
+    assert db.commits
+    assert any("backfill" in r.getMessage().lower()
+               for r in caplog.records)
+
+
+@pytest.mark.asyncio
 async def test_replay_deadletters_consolidate():
     class FakeFacts:
         def __init__(self):

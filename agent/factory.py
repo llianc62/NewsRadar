@@ -301,6 +301,10 @@ class AgentFactory:
             read_max_tokens=int(self._retrieval_cfg.get(
                 "read_max_tokens", 8000)),
             cold_store=self.cold_store,
+            rrf_k=int(self._retrieval_cfg.get("rrf_k", 60)),
+            top_k=int(self._retrieval_cfg.get("top_k", 5)),
+            backfill_batch_size=int(self._retrieval_cfg.get(
+                "backfill_batch_size", 32)),
         )
         self._register_retrieval_tools()
         # web 层经 app.state.agent_factory.memory_extractor 消费

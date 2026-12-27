@@ -995,6 +995,18 @@ class MemoryExtractor:
                     "fact consolidation check failed for %s/%s: %s",
                     self._user_id, scope, e)
 
+    async def _maybe_backfill_embeddings(self) -> dict | None:
+        service = self._retrieval_service
+        fn = getattr(service, "backfill_embeddings", None) if service else None
+        if not callable(fn):
+            return None
+        try:
+            return await fn()
+        except Exception as e:  # noqa: BLE001 - non-fatal background backfill
+            extract_logger.warning(
+                "retrieval embedding backfill failed: %s", e)
+            return None
+
     async def _run(self, reason, session_id, wait_for) -> None:
         if wait_for is not None:
             try:
@@ -1029,6 +1041,7 @@ class MemoryExtractor:
                             "still pending (session=%s)",
                             _DRAIN_MAX_PASSES, len(remaining), session_id)
                 await self._maybe_consolidate()
+                await self._maybe_backfill_embeddings()
         except Exception:
             extract_logger.exception(
                 "memory extract trigger %s (session=%s) failed",

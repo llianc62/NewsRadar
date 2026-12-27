@@ -523,6 +523,23 @@ class TestAgentFactoryBuild:
             },
         )
         assert factory._build_retrieval_embedding_client() is None
+    def test_factory_passes_retrieval_embedding_options(self, monkeypatch):
+        monkeypatch.delenv("KNOWLEDGE_EMBEDDING_API_KEY", raising=False)
+        factory = AgentFactory(
+            _models_cfg(), MagicMock(), Registry(),
+            retrieval_config={
+                "embedding_enabled": False,
+                "rrf_k": 77,
+                "top_k": 3,
+                "backfill_batch_size": 9,
+            },
+        )
+        assert factory.retrieval_service._embedding is None
+        assert factory.retrieval_service.rrf_k == 77
+        assert factory.retrieval_service.top_k == 3
+        assert factory.retrieval_service.backfill_batch_size == 9
+        assert factory.memory_extractor._embedding is None
+
     def test_retrieval_embedding_gated_by_config_false_even_with_key(
         self, monkeypatch,
     ):

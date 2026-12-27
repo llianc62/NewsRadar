@@ -205,6 +205,12 @@ class NewsRadarDaemon:
                 context_config=self.config.get("context", {}),
             )
             await agent_factory.start()
+            retrieval_embedding = getattr(
+                getattr(agent_factory, "retrieval_service", None),
+                "_embedding", None)
+            print("[Agent] retrieval embedding: "
+                  + ("enabled" if retrieval_embedding is not None
+                     else "disabled (keyword-only)"))
         except BaseException:
             await self._supervisor.stop()
             raise
