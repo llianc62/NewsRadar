@@ -212,3 +212,164 @@ async def test_default_agent_ctx_gets_observer():
     agent = DefaultAgent(config={}, observer=obs)
     ctx = await agent._make_ctx("hi", "s1", "default")
     assert ctx.observer is obs
+
+
+@pytest.mark.asyncio
+async def test_compress_records_compaction_event():
+    obs = RecordingObserver()
+
+    async def summarize(old, texts):
+        return "summary"
+
+    ctx = Context(
+        user_input="hi", session_id="94", max_context_tokens=1000,
+        summarize=summarize, window_size=2, min_window=1,
+        compress_threshold=0.9, compress_target=0.1, observer=obs,
+    )
+    ctx.last_input_tokens = 950
+    ctx.messages = [
+        Message(role="user", content="q1"),
+        Message(role="assistant", content="a1"),
+        Message(role="user", content="q2"),
+        Message(role="assistant", content="a2"),
+        Message(role="user", content="q3"),
+        Message(role="assistant", content="a3"),
+    ]
+    await ctx.compress()
+    assert len(obs.event_calls) == 1
+    _, event, kw = obs.event_calls[0]
+    assert event == "compaction"
+    assert kw["detail"]["summarize_calls"] == 1
+    assert kw["detail"]["summarize_error"] is False
+    assert kw["tokens"] == 950
+
+
+@pytest.mark.asyncio
+async def test_compress_no_event_under_threshold():
+    obs = RecordingObserver()
+    ctx = Context(user_input="hi", max_context_tokens=1000,
+                  compress_threshold=0.9, observer=obs)
+    ctx.last_input_tokens = 100
+    await ctx.compress()
+    assert obs.event_calls == []
+
+
+@pytest.mark.asyncio
+async def test_compress_summarize_error_keeps_degrade_and_records_event():
+    obs = RecordingObserver()
+
+    async def summarize(old, texts):
+        raise RuntimeError("llm down")
+
+    ctx = Context(
+        user_input="hi", session_id="94", max_context_tokens=1000,
+        summarize=summarize, window_size=2, min_window=1,
+        compress_threshold=0.9, compress_target=0.1, observer=obs,
+    )
+    ctx.last_input_tokens = 950
+    ctx.messages = [
+        Message(role="user", content="q1"),
+        Message(role="assistant", content="a1"),
+        Message(role="user", content="q2"),
+        Message(role="assistant", content="a2"),
+        Message(role="user", content="q3"),
+        Message(role="assistant", content="a3"),
+    ]
+    await ctx.compress()
+    assert ctx._summary == ""
+    assert ctx._summarized_turns == 0
+    assert len(obs.event_calls) == 1
+    detail = obs.event_calls[0][2]["detail"]
+    assert detail["summarize_error"] is True
+    assert detail["summarize_calls"] == 1
+
+
+@pytest.mark.asyncio
+async def test_compress_empty_summary_keeps_degrade_and_records_event():
+    obs = RecordingObserver()
+
+    async def summarize(old, texts):
+        return ""
+
+    ctx = Context(
+        user_input="hi", session_id="94", max_context_tokens=1000,
+        summarize=summarize, window_size=2, min_window=1,
+        compress_threshold=0.9, compress_target=0.1, observer=obs,
+    )
+    ctx.last_input_tokens = 950
+    ctx.messages = [
+        Message(role="user", content="q1"),
+        Message(role="assistant", content="a1"),
+        Message(role="user", content="q2"),
+        Message(role="assistant", content="a2"),
+        Message(role="user", content="q3"),
+        Message(role="assistant", content="a3"),
+    ]
+    await ctx.compress()
+    assert ctx._summary == ""
+    assert ctx._summarized_turns == 0
+    assert len(obs.event_calls) == 1
+    detail = obs.event_calls[0][2]["detail"]
+    assert detail["summarize_error"] is False
+    assert detail["summarize_calls"] == 1
+
+
+@pytest.mark.asyncio
+async def test_compress_without_summarizer_records_event():
+    obs = RecordingObserver()
+    ctx = Context(
+        user_input="hi", session_id="94", max_context_tokens=1000,
+        window_size=7, compress_threshold=0.9, compress_target=0.1,
+        observer=obs,
+    )
+    ctx.last_input_tokens = 950
+    ctx.messages = [
+        Message(role="user", content="q1"),
+        Message(role="assistant", content="a1"),
+    ]
+    await ctx.compress()
+    assert ctx.raw_turns == 7
+    assert len(obs.event_calls) == 1
+    detail = obs.event_calls[0][2]["detail"]
+    assert detail["no_summarizer"] is True
+    assert detail["summarize_calls"] == 0
+
+
+@pytest.mark.asyncio
+async def test_build_summarizer_records_summarize_usage():
+    from langchain_core.messages import AIMessage
+    from agent.factory import _build_summarizer
+
+    class Client:
+        async def chat(self, **kwargs):
+            return AIMessage(content="summary", usage_metadata={
+                "input_tokens": 50, "output_tokens": 7, "total_tokens": 57,
+            })
+
+    class Hub:
+        def get(self, name):
+            return Client()
+
+        def get_model_version(self, name):
+            return "deepseek-flash"
+
+    obs = RecordingObserver()
+    ctx = Context(
+        user_input="hi", session_id="94", max_context_tokens=1000,
+        summarize=_build_summarizer(Hub()), window_size=2, min_window=1,
+        compress_threshold=0.9, compress_target=0.1, observer=obs,
+    )
+    ctx.last_input_tokens = 950
+    ctx.messages = [
+        Message(role="user", content="q1"),
+        Message(role="assistant", content="a1"),
+        Message(role="user", content="q2"),
+        Message(role="assistant", content="a2"),
+        Message(role="user", content="q3"),
+        Message(role="assistant", content="a3"),
+    ]
+    await ctx.compress()
+    summaries = [kw for _, kw in obs.usage_calls if kw["purpose"] == "summarize"]
+    assert len(summaries) == 1
+    assert summaries[0]["usage"]["prompt_tokens"] == 50
+    assert summaries[0]["usage"]["completion_tokens"] == 7

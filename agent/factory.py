@@ -30,8 +30,8 @@ from .memory import (
     ShortTermMemory,
 )
 from .model_hub import ModelHub
-from .data import AgentDefinition, _chunk_text
-from .observability import UsageObserver
+from .data import AgentDefinition, _chunk_text, current_ctx
+from .observability import UsageObserver, extract_usage
 from .tools import Registry
 from .tools.tools import setup_builtin_tools
 
@@ -62,10 +62,22 @@ def _build_summarizer(hub: ModelHub):
     async def summarize(old_summary: str, overflow_texts: list[str]) -> str:
         joined = "\n\n".join(t for t in overflow_texts if t)
         user = (f"已有摘要:\n{old_summary}\n\n" if old_summary else "") + f"新增对话:\n{joined}"
+        started = time.monotonic()
         ai = await hub.get("default").chat(messages=[
             {"role": "system", "content": "你是对话摘要助手。把对话压缩成简洁要点摘要,保留结论、事实、用户偏好;不要丢关键结论。"},
             {"role": "user", "content": user},
         ])
+        ctx = current_ctx.get()
+        if ctx is not None and getattr(ctx, "observer", None) is not None:
+            try:
+                await ctx.observer.record_usage(
+                    ctx, purpose="summarize",
+                    model=hub.get_model_version("default") or "default",
+                    usage=extract_usage(ai),
+                    latency_ms=int((time.monotonic() - started) * 1000),
+                )
+            except Exception as e:
+                logger.warning("agent observation failed: %s", e)
         # 空结果原样返回(不做 or old_summary 兜底),让 compress 能检测到
         # 空摘要进而不推进水位,避免静默丢轮。
         return _chunk_text(ai)
