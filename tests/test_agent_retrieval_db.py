@@ -85,6 +85,82 @@ def test_search_chunks_source_kind_filter(pg_agent):
     assert "session_summary" in params
 
 
+def test_search_chunks_semantic_filters_user_and_uses_vector(pg_agent):
+    now = datetime.datetime(2026, 12, 28, 10, 0, 0)
+    pg_agent._cursor.fetchall.return_value = [
+        ("c1", "owner", 7, "role-a", "message", [11], 11, 11, 0, 5,
+         "热点新闻", 4, now, 0.8),
+    ]
+    rows = pg_agent.search_retrieval_chunks_semantic(
+        "owner", [7], [0.1, 0.2], 5)
+    assert rows[0]["chunk_id"] == "c1"
+    assert rows[0]["score"] == 0.8
+    sql, params = _executed(pg_agent)[-1]
+    assert "user_id = %s" in sql
+    assert "session_id = ANY(%s)" in sql
+    assert "embedding IS NOT NULL" in sql
+    assert "embedding <=> %s::vector" in sql
+    assert "ORDER BY embedding <=> %s::vector" in sql
+    assert params == ("[0.1,0.2]", "owner", [7], "[0.1,0.2]", 5)
+
+
+def test_search_chunks_semantic_source_kind_filter(pg_agent):
+    pg_agent.search_retrieval_chunks_semantic(
+        "owner", [7], [0.1, 0.2], 5, source_kind="session_summary")
+    sql, params = _executed(pg_agent)[-1]
+    assert "source_kind = %s" in sql
+    assert params == ("[0.1,0.2]", "owner", [7], "session_summary",
+                      "[0.1,0.2]", 5)
+
+
+def test_search_chunks_semantic_empty_session_list_returns_empty(pg_agent):
+    assert pg_agent.search_retrieval_chunks_semantic(
+        "owner", [], [0.1, 0.2], 5) == []
+    assert pg_agent._cursor.execute.call_count == 0
+
+
+def test_get_retrieval_chunks_without_embedding_filters_and_orders(pg_agent):
+    now = datetime.datetime(2026, 12, 28, 10, 0, 0)
+    pg_agent._cursor.fetchall.return_value = [
+        ("c1", "待回填内容", "message", 7, "owner", now),
+    ]
+    rows = pg_agent.get_retrieval_chunks_without_embedding()
+    assert rows == [{
+        "chunk_id": "c1", "content": "待回填内容",
+        "source_kind": "message", "session_id": 7,
+        "user_id": "owner", "created_at": now.isoformat(),
+    }]
+    sql, params = _executed(pg_agent)[-1]
+    assert "FROM retrieval_chunks" in sql
+    assert "embedding IS NULL" in sql
+    assert "ORDER BY created_at ASC" in sql
+    assert params == (50,)
+
+
+def test_update_retrieval_chunk_embeddings_writes_vectors(pg_agent):
+    pg_agent._cursor.rowcount = 1
+    updated = pg_agent.update_retrieval_chunk_embeddings([
+        ("c1", [0.1, 0.2], "embed-x"),
+        ("c2", [0.3, 0.4], "embed-x"),
+    ])
+    assert updated == 2
+    executed = _executed(pg_agent)
+    assert len(executed) == 2
+    for sql, params in executed:
+        assert "UPDATE retrieval_chunks" in sql
+        assert "embedding = %s::vector" in sql
+        assert "embedding_model = %s" in sql
+        assert "chunk_id = %s" in sql
+    assert executed[0][1] == ("[0.1,0.2]", "embed-x", "c1")
+    assert executed[1][1] == ("[0.3,0.4]", "embed-x", "c2")
+    pg_agent._conn.commit.assert_called_once()
+
+
+def test_update_retrieval_chunk_embeddings_empty_noop(pg_agent):
+    assert pg_agent.update_retrieval_chunk_embeddings([]) == 0
+    assert pg_agent._cursor.execute.call_count == 0
+
+
 def test_list_chunk_signatures_filters_user_and_kind(pg_agent):
     pg_agent._cursor.fetchall.return_value = [
         (7, "a1", "旧摘要", 0, 4),

@@ -900,6 +900,13 @@ class PostgreSQL:
                     cur.execute(statement)
                 conn.commit()
 
+                # Migration 016: P3 semantic retrieval HNSW index (idempotent).
+                cur.execute(
+                    """CREATE INDEX IF NOT EXISTS idx_retrieval_chunks_embedding
+                       ON retrieval_chunks USING hnsw (embedding vector_cosine_ops)"""
+                )
+                conn.commit()
+
         finally:
             self._pool.putconn(conn)
 
@@ -2583,6 +2590,95 @@ class PostgreSQL:
             }
             for r in rows
         ]
+
+    def search_retrieval_chunks_semantic(
+        self, user_id: str,
+        session_ids: list[int] | None,
+        query_embedding: list[float], limit: int,
+        source_kind: str | None = None,
+    ) -> list[dict]:
+        if session_ids is not None and not session_ids:
+            return []
+        if not query_embedding:
+            return []
+        query_vector = _vec_to_str(query_embedding)
+        sql = """SELECT chunk_id, user_id, session_id, agent_id, source_kind,
+                        source_message_ids, message_start_id, message_end_id,
+                        offset_start, offset_end, content, token_count,
+                        created_at,
+                        1 - (embedding <=> %s::vector) AS score
+                 FROM retrieval_chunks
+                 WHERE user_id = %s AND embedding IS NOT NULL"""
+        params: list = [query_vector, user_id]
+        if session_ids is not None:
+            sql += " AND session_id = ANY(%s)"
+            params.append(list(session_ids))
+        if source_kind is not None:
+            sql += " AND source_kind = %s"
+            params.append(source_kind)
+        sql += """ ORDER BY embedding <=> %s::vector, created_at DESC
+                   LIMIT %s"""
+        params.extend([query_vector, limit])
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, tuple(params))
+                rows = cur.fetchall() or []
+        return [
+            {
+                "chunk_id": str(r[0]), "user_id": r[1], "session_id": r[2],
+                "agent_id": r[3], "source_kind": r[4],
+                "source_message_ids": list(r[5] or []),
+                "message_start_id": r[6], "message_end_id": r[7],
+                "offset_start": r[8], "offset_end": r[9],
+                "content": r[10], "token_count": r[11],
+                "created_at": r[12].isoformat() if r[12] else None,
+                "score": float(r[13] or 0.0) if len(r) > 13 else 0.0,
+            }
+            for r in rows
+        ]
+
+    def get_retrieval_chunks_without_embedding(
+        self, limit: int = 50,
+    ) -> list[dict]:
+        sql = """SELECT chunk_id, content, source_kind, session_id, user_id,
+                        created_at
+                 FROM retrieval_chunks
+                 WHERE embedding IS NULL AND content <> ''
+                 ORDER BY created_at ASC, chunk_id ASC
+                 LIMIT %s"""
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, (int(limit),))
+                rows = cur.fetchall() or []
+        return [
+            {
+                "chunk_id": str(r[0]), "content": r[1],
+                "source_kind": r[2], "session_id": r[3],
+                "user_id": r[4],
+                "created_at": r[5].isoformat() if r[5] else None,
+            }
+            for r in rows
+        ]
+
+    def update_retrieval_chunk_embeddings(
+        self, rows: list[tuple[str, list[float], str]],
+    ) -> int:
+        if not rows:
+            return 0
+        total = 0
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                for chunk_id, embedding, model in rows:
+                    cur.execute(
+                        """UPDATE retrieval_chunks
+                           SET embedding = %s::vector, embedding_model = %s
+                           WHERE chunk_id = %s""",
+                        (_vec_to_str(embedding), str(model or ""), chunk_id),
+                    )
+                    rowcount = getattr(cur, "rowcount", 0)
+                    if isinstance(rowcount, int) and rowcount > 0:
+                        total += rowcount
+        return total
 
     def search_cold_messages(self, user_id: str,
                              session_ids: list[int] | None,

@@ -330,6 +330,18 @@ class TestRunMigrations:
         executes = [str(c[0][0]) for c in mock_cur.execute.call_args_list]
         assert any("idx_memories_embedding" in s for s in executes)
 
+    def test_migration_016_creates_retrieval_chunks_embedding_index(
+        self, pg_unconnected,
+    ):
+        mock_cur = self._setup_pg_for_migration(pg_unconnected, True, True)
+        pg_unconnected._run_migrations()
+        executes = [str(c[0][0]) for c in mock_cur.execute.call_args_list]
+        assert any(
+            "idx_retrieval_chunks_embedding" in s
+            and "hnsw" in s.lower()
+            and "vector_cosine_ops" in s
+            for s in executes)
+
     def test_dedup_index_rebuilds_when_old_expression(self, pg_unconnected):
         """去重索引缺失或仍是旧表达式时才 DROP+CREATE（守卫生效）。"""
         mock_cur = self._setup_pg_for_migration(pg_unconnected, True, True)
