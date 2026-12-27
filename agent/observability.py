@@ -125,6 +125,9 @@ class UsageObserver:
                 int(latency_ms),
                 context_breakdown or {},
                 ephemeral,
+                turn_id=getattr(ctx, "turn_id", None),
+                agent_id=str(getattr(ctx, "agent_id", "0") or "0"),
+                user_id=str(getattr(ctx, "user_id", "owner") or "owner"),
             )
         except Exception as e:
             logger.warning("agent observation failed: %s", e)
@@ -133,6 +136,8 @@ class UsageObserver:
         self, ctx: Context, event: str, *, tokens: int = 0,
         latency_ms: int = 0, detail: dict | None = None,
     ) -> None:
+        if not getattr(ctx, "persist", True):
+            return
         if self._db is None:
             return
         try:
@@ -143,6 +148,9 @@ class UsageObserver:
                 int(tokens),
                 int(latency_ms),
                 detail or {},
+                turn_id=getattr(ctx, "turn_id", None),
+                agent_id=str(getattr(ctx, "agent_id", "0") or "0"),
+                user_id=str(getattr(ctx, "user_id", "owner") or "owner"),
             )
         except Exception as e:
             logger.warning("agent observation failed: %s", e)

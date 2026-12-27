@@ -349,6 +349,20 @@ class TestMemoryTriggerWiring:
         assert resp.json()["id"] == 7
 
 
+class TestMessagesRoleFilter:
+    def test_get_messages_excludes_tool_rows(self, db, mock_cursor):
+        from tests.conftest_db import capture_sql
+        from web.app import create_app
+
+        mock_cursor.fetchall.return_value = []
+        app = create_app(db, {}, agent_config={})
+        resp = TestClient(app).get("/api/agent/sessions/7/messages?limit=10")
+        assert resp.status_code == 200
+        sql, params = capture_sql(mock_cursor)
+        assert "role IN ('user', 'assistant')" in sql
+        assert params == (7, 10)
+
+
 @pytest.mark.integration
 class TestAgentWebSocket:
     """Integration tests for /api/agent/ws WebSocket endpoint."""

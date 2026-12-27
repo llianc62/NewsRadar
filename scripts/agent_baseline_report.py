@@ -56,6 +56,7 @@ def main() -> int:
                     """SELECT session_id, role, content
                        FROM agent_messages
                        WHERE created_at >= NOW() - %s::interval
+                         AND role IN ('user', 'assistant')
                        ORDER BY created_at DESC
                        LIMIT 50000""",
                     (interval,),

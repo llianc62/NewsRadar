@@ -9,13 +9,30 @@ class FakeDB:
     def __init__(self):
         self.usage = []
         self.events = []
+        self.usage_record = []
+        self.event_record = []
 
-    def record_agent_usage(self, *args):
-        self.usage.append(args)
+    def record_agent_usage(self, *args, **kwargs):
+        self.usage.append((args, kwargs))
+        self.usage_record.append({
+            "session_id": args[0] if args else kwargs.get("session_id"),
+            "model": args[1] if len(args) > 1 else kwargs.get("model"),
+            "purpose": args[2] if len(args) > 2 else kwargs.get("purpose"),
+            "ephemeral": args[8] if len(args) > 8 else kwargs.get("ephemeral"),
+            "turn_id": kwargs.get("turn_id"),
+            "agent_id": kwargs.get("agent_id"),
+            "user_id": kwargs.get("user_id"),
+        })
         return len(self.usage)
 
-    def record_agent_context_event(self, *args):
-        self.events.append(args)
+    def record_agent_context_event(self, *args, **kwargs):
+        self.events.append((args, kwargs))
+        self.event_record.append({
+            "event": args[1] if len(args) > 1 else kwargs.get("event"),
+            "turn_id": kwargs.get("turn_id"),
+            "agent_id": kwargs.get("agent_id"),
+            "user_id": kwargs.get("user_id"),
+        })
         return len(self.events)
 
 
@@ -63,20 +80,30 @@ async def test_observer_records_and_swallows_errors():
                "cached_tokens": 3},
         latency_ms=5, context_breakdown={"total": 10},
     )
-    assert db.usage[0][0] == "94"
-    assert db.usage[0][2] == "chat"
-    assert db.usage[0][8] is True  # ephemeral = not persist
+    args, _ = db.usage[0]
+    assert args[0] == "94"
+    assert args[2] == "chat"
+    assert args[8] is True  # ephemeral = not persist
+
+    # Ephemeral rounds write usage only; context events are suppressed.
     await obs.record_event(
         ctx, "compaction", tokens=100, latency_ms=7,
         detail={"summarize_calls": 1},
     )
-    assert db.events[0][1] == "compaction"
+    assert db.events == []
+
+    persist_ctx = Context(session_id="94", persist=True)
+    await obs.record_event(
+        persist_ctx, "compaction", tokens=100, latency_ms=7,
+        detail={"summarize_calls": 1},
+    )
+    assert db.events[0][0][1] == "compaction"
 
     class Boom:
-        def record_agent_usage(self, *a):
+        def record_agent_usage(self, *a, **k):
             raise RuntimeError("db down")
 
-        def record_agent_context_event(self, *a):
+        def record_agent_context_event(self, *a, **k):
             raise RuntimeError("db down")
 
     await UsageObserver(Boom()).record_usage(
@@ -84,7 +111,38 @@ async def test_observer_records_and_swallows_errors():
         usage={"prompt_tokens": 1, "completion_tokens": 1, "cached_tokens": 0},
         latency_ms=1,
     )
-    await UsageObserver(Boom()).record_event(ctx, "compaction")
+    await UsageObserver(Boom()).record_event(persist_ctx, "compaction")
+
+
+@pytest.mark.asyncio
+async def test_ephemeral_event_is_not_written():
+    db = FakeDB()
+    obs = UsageObserver(db)
+    await obs.record_event(Context(session_id="94", persist=False),
+                           "tool_result", tokens=1)
+    assert db.events == []
+
+
+@pytest.mark.asyncio
+async def test_usage_passes_turn_agent_and_user_fields():
+    db = FakeDB()
+    obs = UsageObserver(db)
+    ctx = Context(session_id="94", persist=True, agent_id="role-1",
+                  user_id="owner", turn_id=3)
+    await obs.record_usage(
+        ctx, purpose="chat", model="m",
+        usage={"prompt_tokens": 1, "completion_tokens": 1},
+        latency_ms=1,
+    )
+    rec = db.usage_record[0]
+    assert rec["agent_id"] == "role-1"
+    assert rec["turn_id"] == 3
+    assert rec["user_id"] == "owner"
+
+    await obs.record_event(ctx, "tool_result", tokens=1)
+    ev = db.event_record[0]
+    assert ev["agent_id"] == "role-1" and ev["turn_id"] == 3
+    assert ev["user_id"] == "owner"
 
 
 def test_extract_usage_from_metadata_and_fallback():
