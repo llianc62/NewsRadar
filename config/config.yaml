@@ -439,6 +439,26 @@ retrieval:
   chunk_max_tokens: 800
   snippet_max_tokens: 120
   read_max_tokens: 8000
+  top_k: 5
+  rrf_k: 60
+  backfill_batch_size: 32
+  # Opt-in semantic retrieval (default off -> keyword-only). The embedding
+  # client is independent from the knowledge-base client.
+  embedding:
+    enabled: false
+    provider: openai_compatible   # openai_compatible | ollama
+    model: ""
+    base_url: ""
+    api_key: ""
+    # dim: leave unset to track KNOWLEDGE_EMBEDDING_DIM (must match the
+    # retrieval_chunks.embedding column; mismatch disables semantic search).
+    # Local Ollama example:
+    # provider: ollama
+    # model: nomic-embed-text
+    # base_url: http://127.0.0.1:11434/v1
+    # api_key: ollama
+    # dim: 768
+  # Legacy flat keys kept load-compatible:
   embedding_enabled: false
   embedding_model: ""
 session_handover:

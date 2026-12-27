@@ -433,11 +433,75 @@ def _load_facts_config(raw: Dict) -> Dict:
     }
 
 
+def _first_text(*values: Any) -> str:
+    for value in values:
+        if value is not None:
+            text = str(value).strip()
+            if text:
+                return text
+    return ""
+
+
+def _positive_int(value: Any, default: int) -> int:
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return default
+    return number if number > 0 else default
+
+
+def _default_embedding_dim() -> int:
+    try:
+        from storage.postgres import KNOWLEDGE_EMBEDDING_DIM
+
+        return int(KNOWLEDGE_EMBEDDING_DIM) or 1536
+    except Exception:  # noqa: BLE001 - import/config fallback
+        return 1536
+
+
 def _load_retrieval_config(raw: Dict) -> Dict:
     retrieval = raw.get("retrieval", {}) or {}
+    nested = retrieval.get("embedding")
+    embedding = nested if isinstance(nested, dict) else {}
     trigger = str(retrieval.get("trigger", "tool") or "tool")
     if trigger not in ("tool", "prefetch_hint"):
         trigger = "tool"
+    enabled = _parse_bool(
+        embedding.get("enabled") if "enabled" in embedding
+        else retrieval.get("embedding_enabled", False),
+        False,
+    )
+    provider = str(
+        embedding.get("provider", "openai_compatible")
+        or "openai_compatible").strip().lower()
+    if provider not in ("ollama", "openai_compatible"):
+        provider = "openai_compatible"
+    model = _first_text(
+        embedding.get("model"),
+        _get_env_str("RETRIEVAL_EMBEDDING_MODEL"),
+        retrieval.get("embedding_model"),
+    )
+    base_url = _first_text(
+        embedding.get("base_url"),
+        _get_env_str("RETRIEVAL_EMBEDDING_BASE_URL"),
+    )
+    api_key = _first_text(
+        embedding.get("api_key"),
+        _get_env_str("RETRIEVAL_EMBEDDING_API_KEY"),
+    )
+    if enabled:
+        # Legacy KNOWLEDGE_EMBEDDING_* remains a fallback only once opt-in.
+        model = model or _get_env_str("KNOWLEDGE_EMBEDDING_MODEL")
+        base_url = base_url or _get_env_str("KNOWLEDGE_EMBEDDING_BASE_URL")
+        api_key = api_key or _get_env_str("KNOWLEDGE_EMBEDDING_API_KEY")
+    dim = _positive_int(embedding.get("dim"), 0)
+    if dim <= 0:
+        dim = _positive_int(_get_env_str("RETRIEVAL_EMBEDDING_DIM"), 0)
+    if dim <= 0:
+        dim = _default_embedding_dim()
+    if provider == "ollama":
+        base_url = base_url or "http://127.0.0.1:11434/v1"
+        api_key = api_key or "ollama"
     return {
         "allow_main_session_read": _parse_bool(
             retrieval.get("allow_main_session_read", False), False),
@@ -448,9 +512,16 @@ def _load_retrieval_config(raw: Dict) -> Dict:
             retrieval.get("snippet_max_tokens", 120), 120),
         "read_max_tokens": _to_positive_int(
             retrieval.get("read_max_tokens", 8000), 8000),
-        "embedding_enabled": _parse_bool(
-            retrieval.get("embedding_enabled", False), False),
-        "embedding_model": str(retrieval.get("embedding_model", "") or ""),
+        "top_k": _positive_int(retrieval.get("top_k", 5), 5),
+        "rrf_k": _positive_int(retrieval.get("rrf_k", 60), 60),
+        "backfill_batch_size": _positive_int(
+            retrieval.get("backfill_batch_size", 32), 32),
+        "embedding_enabled": enabled,
+        "embedding_provider": provider,
+        "embedding_model": model,
+        "embedding_base_url": base_url,
+        "embedding_api_key": api_key,
+        "embedding_dim": dim,
     }
 
 

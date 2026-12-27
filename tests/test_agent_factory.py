@@ -55,6 +55,21 @@ def make_registry(tool_names: list[str]) -> Registry:
     return reg
 
 
+def retrieval_embedding_cfg(**overrides) -> dict:
+    from storage.postgres import KNOWLEDGE_EMBEDDING_DIM
+
+    cfg = {
+        "embedding_enabled": True,
+        "embedding_provider": "ollama",
+        "embedding_model": "retrieval-embed",
+        "embedding_base_url": "http://127.0.0.1:11434/v1",
+        "embedding_api_key": "ollama",
+        "embedding_dim": KNOWLEDGE_EMBEDDING_DIM,
+    }
+    cfg.update(overrides)
+    return cfg
+
+
 def make_ai(content="", tool_calls=None):
     """Create an AIMessage-like object for executor tests."""
     tcs = []
@@ -396,7 +411,7 @@ class TestAgentFactoryBuild:
         db.get_agent_knowledge.return_value = None
         factory = AgentFactory(
             models, db, make_registry([]),
-            retrieval_config={"embedding_enabled": True},
+            retrieval_config=retrieval_embedding_cfg(),
         )
 
         agent = factory.build(AgentDefinition(
@@ -405,7 +420,11 @@ class TestAgentFactoryBuild:
 
         assert isinstance(agent.memory, ShortTermMemory)
         assert agent.memory._fact_service is factory.fact_service
-        assert factory.retrieval_service._embedding is factory.embedding
+        assert factory.retrieval_service._embedding is not None
+        assert factory.retrieval_service._embedding is not factory.embedding
+        assert factory.retrieval_service._embedding.model == "retrieval-embed"
+        assert factory.memory_extractor._embedding is \
+            factory.retrieval_service._embedding
         assert factory.embedding is not None
 
     def test_long_memory_gets_embedding_client(self, monkeypatch):
@@ -415,7 +434,7 @@ class TestAgentFactoryBuild:
         db.get_agent_knowledge.return_value = None
         factory = AgentFactory(
             models, db, make_registry([]),
-            retrieval_config={"embedding_enabled": True},
+            retrieval_config=retrieval_embedding_cfg(),
         )
 
         agent = factory.build(AgentDefinition(
@@ -423,8 +442,87 @@ class TestAgentFactoryBuild:
         ))
 
         assert agent.memory._fact_service is factory.fact_service
-        assert factory.retrieval_service._embedding is factory.embedding
+        assert factory.retrieval_service._embedding is not None
+        assert factory.retrieval_service._embedding is not factory.embedding
+        assert factory.retrieval_service._embedding.model == "retrieval-embed"
 
+    def test_build_retrieval_embedding_client_returns_none_when_disabled(
+        self, monkeypatch,
+    ):
+        monkeypatch.delenv("KNOWLEDGE_EMBEDDING_API_KEY", raising=False)
+        factory = AgentFactory(
+            _models_cfg(), MagicMock(), Registry(),
+            retrieval_config={"embedding_enabled": False},
+        )
+        assert factory._build_retrieval_embedding_client() is None
+
+    def test_build_retrieval_embedding_client_uses_ollama_defaults(
+        self, monkeypatch,
+    ):
+        import agent.knowledge as knowledge
+
+        monkeypatch.delenv("KNOWLEDGE_EMBEDDING_API_KEY", raising=False)
+        captured: dict = {}
+
+        class _FakeEmbeddingClient:
+            def __init__(self, api_key="", base_url="", model=""):
+                captured.update(api_key=api_key, base_url=base_url, model=model)
+                self.api_key = api_key
+                self.base_url = base_url
+                self.model = model
+
+        monkeypatch.setattr(knowledge, "EmbeddingClient", _FakeEmbeddingClient)
+        factory = AgentFactory(
+            _models_cfg(), MagicMock(), Registry(),
+            retrieval_config=retrieval_embedding_cfg(embedding_model="bge-m3"),
+        )
+        captured.clear()
+        client = factory._build_retrieval_embedding_client()
+        assert isinstance(client, _FakeEmbeddingClient)
+        assert captured == {
+            "api_key": "ollama",
+            "base_url": "http://127.0.0.1:11434/v1",
+            "model": "bge-m3",
+        }
+
+    def test_build_retrieval_embedding_client_dimension_mismatch_returns_none(
+        self, monkeypatch, caplog,
+    ):
+        import logging
+
+        import agent.knowledge as knowledge
+        from storage.postgres import KNOWLEDGE_EMBEDDING_DIM
+
+        monkeypatch.delenv("KNOWLEDGE_EMBEDDING_API_KEY", raising=False)
+
+        class _Boom:
+            def __init__(self, *a, **k):
+                raise AssertionError("dimension mismatch must not build client")
+
+        monkeypatch.setattr(knowledge, "EmbeddingClient", _Boom)
+        cfg = retrieval_embedding_cfg(embedding_dim=KNOWLEDGE_EMBEDDING_DIM + 1)
+        with caplog.at_level(logging.WARNING):
+            factory = AgentFactory(
+                _models_cfg(), MagicMock(), Registry(), retrieval_config=cfg)
+            assert factory._build_retrieval_embedding_client() is None
+            assert factory.retrieval_service._embedding is None
+        assert any("dimension" in r.getMessage().lower()
+                   for r in caplog.records)
+
+    def test_build_retrieval_embedding_client_requires_openai_compatible_key(
+        self, monkeypatch,
+    ):
+        monkeypatch.delenv("KNOWLEDGE_EMBEDDING_API_KEY", raising=False)
+        factory = AgentFactory(
+            _models_cfg(), MagicMock(), Registry(),
+            retrieval_config={
+                "embedding_enabled": True,
+                "embedding_provider": "openai_compatible",
+                "embedding_model": "embed-x",
+                "embedding_api_key": "",
+            },
+        )
+        assert factory._build_retrieval_embedding_client() is None
     def test_retrieval_embedding_gated_by_config_false_even_with_key(
         self, monkeypatch,
     ):

@@ -279,12 +279,8 @@ class AgentFactory:
         )
         # 记忆/知识库共用的 embedding 客户端（无 key 时为 None → 词面兜底）
         self._embedding_client = self._build_embedding_client()
-        # retrieval 独立门控：embedding_enabled=false 时即使有知识库 key 也不启用
-        self._retrieval_embedding = (
-            self._embedding_client
-            if bool(self._retrieval_cfg.get("embedding_enabled", False))
-            else None
-        )
+        # retrieval 独立 embedding 客户端（与知识库客户端分离）
+        self._retrieval_embedding = self._build_retrieval_embedding_client()
         self.fact_service = FactService(
             db,
             max_tokens=int(self._facts_cfg.get("max_tokens", 3000)),
@@ -333,6 +329,52 @@ class AgentFactory:
             api_key=api_key,
             base_url=os.environ.get("KNOWLEDGE_EMBEDDING_BASE_URL", ""),
             model=os.environ.get("KNOWLEDGE_EMBEDDING_MODEL", "text-embedding-3-small"),
+        )
+
+
+    def _build_retrieval_embedding_client(self):
+        """Construct the opt-in retrieval embedding client; None if unusable."""
+        if not bool(self._retrieval_cfg.get("embedding_enabled", False)):
+            return None
+        from storage.postgres import KNOWLEDGE_EMBEDDING_DIM
+
+        raw_dim = self._retrieval_cfg.get("embedding_dim")
+        try:
+            dim = int(raw_dim) if raw_dim is not None else int(
+                KNOWLEDGE_EMBEDDING_DIM)
+        except (TypeError, ValueError):
+            dim = int(KNOWLEDGE_EMBEDDING_DIM)
+        if dim != int(KNOWLEDGE_EMBEDDING_DIM):
+            logger.warning(
+                "retrieval embedding disabled: configured dimension %s != "
+                "column dimension %s", dim, KNOWLEDGE_EMBEDDING_DIM)
+            return None
+        provider = str(
+            self._retrieval_cfg.get("embedding_provider",
+                                    "openai_compatible")
+            or "openai_compatible").strip().lower()
+        if provider not in ("ollama", "openai_compatible"):
+            provider = "openai_compatible"
+        base_url = str(
+            self._retrieval_cfg.get("embedding_base_url", "") or "")
+        api_key = str(
+            self._retrieval_cfg.get("embedding_api_key", "") or "")
+        model = str(
+            self._retrieval_cfg.get("embedding_model", "") or "")
+        if provider == "ollama":
+            base_url = base_url or "http://127.0.0.1:11434/v1"
+            api_key = api_key or "ollama"
+        elif not api_key:
+            logger.warning(
+                "retrieval embedding disabled: openai_compatible provider "
+                "requires embedding_api_key")
+            return None
+        from agent.knowledge import EmbeddingClient
+
+        return EmbeddingClient(
+            api_key=api_key,
+            base_url=base_url,
+            model=model or "text-embedding-3-small",
         )
 
     @property
