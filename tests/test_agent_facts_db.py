@@ -92,6 +92,15 @@ def test_apply_fact_operations_update_and_supersede(pg_agent):
     assert "superseded_by" in sql
 
 
+def test_list_fact_signatures_for_migration_dedup(pg_agent):
+    pg_agent._cursor.fetchall.return_value = [("__user__", "旧事实")]
+    rows = pg_agent.list_fact_signatures("owner")
+    assert rows == [{"scope": "__user__", "content": "旧事实"}]
+    sql, params = _executed(pg_agent)[-1]
+    assert "FROM agent_facts" in sql
+    assert params == ("owner",)
+
+
 def test_list_active_facts_filters_user_scope_status(pg_agent):
     now = datetime.datetime(2026, 12, 27, 10, 0, 0)
     pg_agent._cursor.fetchall.return_value = [

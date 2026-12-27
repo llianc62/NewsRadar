@@ -139,8 +139,9 @@ class RetrievalService:
 
     # ── indexing ────────────────────────────────────────────────────
 
-    async def index_messages(self, user_id: str, session_id: int,
-                             agent_id: str, rows: list[dict]) -> int:
+    async def prepare_message_chunks(self, user_id: str, session_id: int,
+                                     agent_id: str,
+                                     rows: list[dict]) -> list[dict]:
         prepared: list[dict] = []
         for row in rows or []:
             text = await self._row_text(row)
@@ -163,10 +164,18 @@ class RetrievalService:
                     "embedding_model": self._embedding_model(),
                 })
         if not prepared:
-            return 0
+            return []
         vectors = await self._embed([c["content"] for c in prepared])
         for chunk, vec in zip(prepared, vectors):
             chunk["embedding"] = vec
+        return prepared
+
+    async def index_messages(self, user_id: str, session_id: int,
+                             agent_id: str, rows: list[dict]) -> int:
+        prepared = await self.prepare_message_chunks(
+            user_id, session_id, agent_id, rows)
+        if not prepared:
+            return 0
         inserted = await asyncio.to_thread(
             self._db.insert_retrieval_chunks, prepared)
         return int(inserted if isinstance(inserted, int) else len(prepared))
@@ -365,6 +374,20 @@ class RetrievalService:
 
     # ── search / read ───────────────────────────────────────────────
 
+    async def _search_chunk_kind(self, user_id: str, sessions: list[int],
+                                 tokens: list[str], limit: int,
+                                 source_kind: str) -> list[dict]:
+        fn = self._db.search_retrieval_chunks
+        try:
+            rows = await asyncio.to_thread(
+                fn, user_id, sessions, tokens, limit,
+                source_kind=source_kind)
+        except TypeError:
+            rows = await asyncio.to_thread(fn, user_id, sessions, tokens, limit)
+            rows = [r for r in (rows or [])
+                    if (r.get("source_kind") == source_kind)]
+        return [r for r in (rows or []) if isinstance(r, dict)]
+
     async def search(self, ctx, query: str, limit: int = 5,
                      time_from: str | None = None,
                      time_to: str | None = None,
@@ -381,10 +404,17 @@ class RetrievalService:
                     "error": "no_access", "sessions": []}
         tokens = jieba.lcut(query or "")
         tokens = [t.strip() for t in tokens if t.strip()]
-        rows = await asyncio.to_thread(
-            self._db.search_retrieval_chunks, user_id, sessions, tokens,
-            max(int(limit) * 2, int(limit)))
-        rows = [r for r in (rows or []) if isinstance(r, dict)]
+        limit_n = max(1, int(limit))
+        fetch_limit = max(limit_n * 2, limit_n)
+        # Query channels separately so high-scoring summaries cannot push
+        # direct message matches out of the SQL LIMIT window.
+        message_rows = await self._search_chunk_kind(
+            user_id, sessions, tokens, fetch_limit, "message")
+        summary_rows: list[dict] = []
+        for kind in ("session_summary", "legacy_summary"):
+            summary_rows.extend(await self._search_chunk_kind(
+                user_id, sessions, tokens, fetch_limit, kind))
+        rows = [*message_rows, *summary_rows]
         need_ids: list[int] = []
         for r in rows:
             need_ids.extend(int(i) for i in (r.get("source_message_ids") or []))

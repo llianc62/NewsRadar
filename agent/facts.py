@@ -314,6 +314,8 @@ class FactService:
         facts = await asyncio.to_thread(
             self._db.list_active_facts, user_id, [scope])
         active = [f for f in (facts or []) if f.get("status") == "active"]
+        if not active:
+            return False
         text = "\n".join(
             f"- [{f.get('scope', scope)}] {f.get('content', '')}"
             for f in active)

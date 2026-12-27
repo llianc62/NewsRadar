@@ -63,16 +63,20 @@ class FakeDB:
             and row.get("owner_agent_id", "0") == owner_agent_id
         ]
 
-    def search_retrieval_chunks(self, user_id, session_ids, tokens, limit):
+    def search_retrieval_chunks(self, user_id, session_ids, tokens, limit,
+                                source_kind=None):
         q = " ".join(tokens)
         out = []
         for c in self.chunks:
             if c["user_id"] != user_id or c["session_id"] not in session_ids:
                 continue
+            if source_kind is not None and c.get("source_kind") != source_kind:
+                continue
             content = c.get("content", "")
             toks = c.get("search_tokens", content)
             if not q or any(t in content or t in toks for t in tokens):
                 out.append(c)
+        out.sort(key=lambda c: c.get("score", 0.0), reverse=True)
         return out[:limit]
 
     def search_cold_messages(self, user_id, session_ids, query, limit):
@@ -321,3 +325,34 @@ async def test_index_summary_chinese_tokens_searchable():
     await svc.index_summary("owner", 7, "role-a", "用户询问白酒板块龙头", 1, 2)
     assert db.inserted[0]["search_tokens"]
     assert "白酒" in db.inserted[0]["search_tokens"]
+
+
+@pytest.mark.asyncio
+async def test_search_merges_summary_and_message_hits_without_masking():
+    db = FakeDB(
+        sessions={2: {"owner_agent_id": "role-a"}},
+        messages=[_msg(11, 2, "user", "0", "纯消息热点内容")],
+        chunks=[
+            _chunk("s1", 2, "role-a", [1], "摘要 热点一 很高分", kind="session_summary",
+                   score=0.99),
+            _chunk("s2", 2, "role-a", [2], "摘要 热点二 很高分", kind="session_summary",
+                   score=0.98),
+            _chunk("l1", 2, "role-a", [], "旧摘要 热点三", kind="legacy_summary",
+                   score=0.97),
+            _chunk("m1", 2, "role-a", [11], "纯消息热点内容", kind="message",
+                   score=0.10),
+        ],
+    )
+    svc = RetrievalService(db)
+
+    # limit=1：即使 summary 分数更高，也必须保留纯消息命中
+    one = await svc.search(ctx(agent="role-a", sid=2), "热点", limit=1)
+    assert [h["kind"] for h in one["hits"]] == ["message"]
+    assert one["hits"][0]["message_ids"] == [11]
+
+    merged = await svc.search(ctx(agent="role-a", sid=2), "热点", limit=5)
+    kinds = [h["kind"] for h in merged["hits"]]
+    assert "message" in kinds
+    assert "session_summary" in kinds
+    assert "legacy_summary" in kinds
+    assert len(merged["hits"]) == 4

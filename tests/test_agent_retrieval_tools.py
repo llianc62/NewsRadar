@@ -67,8 +67,11 @@ class FakeDB:
                 if r["user_id"] == user_id
                 and r["owner_agent_id"] == owner_agent_id]
 
-    def search_retrieval_chunks(self, user_id, session_ids, tokens, limit):
-        return [c for c in self.chunks if c["session_id"] in session_ids]
+    def search_retrieval_chunks(self, user_id, session_ids, tokens, limit,
+                                source_kind=None):
+        return [c for c in self.chunks if c["session_id"] in session_ids
+                and (source_kind is None
+                     or c.get("source_kind") == source_kind)]
 
     def search_cold_messages(self, user_id, session_ids, query, limit):
         return []

@@ -652,7 +652,22 @@ async def extract_new_memories(
                         user_id, agent_key, ops, batch_ids)
                     applied_facts += int(res.get("applied", 0))
 
-                chunks: list[dict] | None = []
+                chunks: list[dict] = []
+                prep_msg = getattr(
+                    retrieval_service, "prepare_message_chunks", None)
+                if prep_msg is not None:
+                    prepared_msgs = prep_msg(
+                        user_id, session_id, primary_agent, batch)
+                    if inspect.isawaitable(prepared_msgs):
+                        prepared_msgs = await prepared_msgs
+                    chunks.extend(prepared_msgs or [])
+                else:
+                    idx_msg = getattr(retrieval_service, "index_messages", None)
+                    if idx_msg is not None:
+                        indexed = idx_msg(
+                            user_id, session_id, primary_agent, batch)
+                        if inspect.isawaitable(indexed):
+                            await indexed
                 summary_count = 0
                 if summary is not None:
                     summary_count = 1
@@ -664,14 +679,13 @@ async def extract_new_memories(
                             summary["content"], batch_ids[0], batch_max_id)
                         if inspect.isawaitable(prepared):
                             prepared = await prepared
-                        chunks = prepared or []
+                        chunks.extend(prepared or [])
                     else:
                         idx = retrieval_service.index_summary(
                             user_id, session_id, summary["scope"],
                             summary["content"], batch_ids[0], batch_max_id)
                         if inspect.isawaitable(idx):
                             await idx
-                        chunks = None
 
                 try:
                     await asyncio.to_thread(
@@ -702,6 +716,52 @@ async def extract_new_memories(
     return total
 
 
+def _fact_signature(scope, content) -> tuple[str, str]:
+    return (str(scope or USER_MEMORY_ID), str(content or ""))
+
+
+def _chunk_signature(chunk: dict) -> tuple:
+    return (
+        int(chunk.get("session_id") or 0),
+        str(chunk.get("agent_id") or USER_MEMORY_ID),
+        str(chunk.get("content") or ""),
+        int(chunk.get("offset_start") or 0),
+        int(chunk.get("offset_end") or 0),
+    )
+
+
+async def _existing_fact_signatures(db, user_id: str, scopes: list[str]) -> set:
+    fn = getattr(db, "list_fact_signatures", None)
+    if fn is not None:
+        rows = await asyncio.to_thread(fn, user_id)
+        return {_fact_signature(r.get("scope"), r.get("content"))
+                for r in (rows or []) if isinstance(r, dict)}
+    fn = getattr(db, "list_active_facts", None)
+    if fn is not None:
+        rows = await asyncio.to_thread(fn, user_id, scopes)
+        return {_fact_signature(r.get("scope"), r.get("content"))
+                for r in (rows or []) if isinstance(r, dict)}
+    return set()
+
+
+async def _existing_legacy_chunk_signatures(db, user_id: str) -> set:
+    fn = getattr(db, "list_chunk_signatures", None)
+    if fn is None:
+        return set()
+    try:
+        rows = await asyncio.to_thread(fn, user_id, "legacy_summary")
+    except TypeError:
+        rows = await asyncio.to_thread(fn, user_id)
+    sigs = set()
+    for r in rows or []:
+        if isinstance(r, dict):
+            sigs.add(_chunk_signature(r))
+        elif isinstance(r, (list, tuple)) and len(r) >= 5:
+            sigs.add((int(r[0]), str(r[1] or USER_MEMORY_ID), str(r[2]),
+                      int(r[3] or 0), int(r[4] or 0)))
+    return sigs
+
+
 async def migrate_legacy_memories(db, fact_service, retrieval_service) -> dict:
     """One-time idempotent migration: agent_memories -> facts + chunks."""
     state_name = "p1_legacy_agent_memories"
@@ -717,6 +777,13 @@ async def migrate_legacy_memories(db, fact_service, retrieval_service) -> dict:
         extract_logger.warning("legacy memory load failed: %s", e)
         return {"facts": 0, "summaries": 0}
     redactor = getattr(fact_service, "redactor", None) or Redactor()
+    fact_scopes = sorted({
+        str(r.get("memory_id") or USER_MEMORY_ID)
+        for r in (rows or [])
+        if isinstance(r, dict) and r.get("memory_type") == "fact"
+    })
+    existing_facts = await _existing_fact_signatures(
+        db, "owner", fact_scopes or [USER_MEMORY_ID])
     fact_ops: list[dict] = []
     summary_rows: list[dict] = []
     for row in rows or []:
@@ -728,9 +795,14 @@ async def migrate_legacy_memories(db, fact_service, retrieval_service) -> dict:
             continue
         if kind == "fact":
             redacted, _ = redactor.redact(content)
+            scope = str(row.get("memory_id") or USER_MEMORY_ID)
+            sig = _fact_signature(scope, redacted or "")
+            if sig in existing_facts:
+                continue
+            existing_facts.add(sig)
             fact_ops.append({
                 "op": "legacy",
-                "scope": str(row.get("memory_id") or USER_MEMORY_ID),
+                "scope": scope,
                 "content": redacted or "",
                 "source_message_ids": [],
                 "reason": "legacy migration",
@@ -742,6 +814,8 @@ async def migrate_legacy_memories(db, fact_service, retrieval_service) -> dict:
         res = await asyncio.to_thread(
             db.apply_fact_operations, "owner", fact_ops)
         nfacts = int(res.get("applied", len(fact_ops)))
+    existing_chunks = await _existing_legacy_chunk_signatures(db, "owner")
+    prepared_chunks: list[dict] = []
     nsummaries = 0
     for row in summary_rows:
         try:
@@ -752,15 +826,36 @@ async def migrate_legacy_memories(db, fact_service, retrieval_service) -> dict:
                 row.get("session_id"))
             continue
         agent_id = str(row.get("memory_id") or USER_MEMORY_ID)
+        content = row.get("content") or ""
+        prep = getattr(retrieval_service, "prepare_summary_chunks", None)
+        if prep is not None:
+            prepared = prep(
+                "owner", sid, agent_id, content, None, None,
+                source_kind="legacy_summary")
+            if inspect.isawaitable(prepared):
+                prepared = await prepared
+            kept = []
+            for chunk in prepared or []:
+                sig = _chunk_signature(chunk)
+                if sig in existing_chunks:
+                    continue
+                existing_chunks.add(sig)
+                kept.append(chunk)
+            if kept:
+                prepared_chunks.extend(kept)
+                nsummaries += 1
+            continue
         legacy_idx = getattr(retrieval_service, "index_legacy_summary", None)
         if legacy_idx is not None:
-            idx = legacy_idx("owner", sid, agent_id, row.get("content") or "")
+            idx = legacy_idx("owner", sid, agent_id, content)
         else:
             idx = retrieval_service.index_summary(
-                "owner", sid, agent_id, row.get("content") or "", None, None)
+                "owner", sid, agent_id, content, None, None)
         if inspect.isawaitable(idx):
             await idx
         nsummaries += 1
+    if prepared_chunks:
+        await asyncio.to_thread(db.insert_retrieval_chunks, prepared_chunks)
     await asyncio.to_thread(db.set_migration_state, state_name)
     return {"facts": nfacts, "summaries": nsummaries}
 
@@ -779,13 +874,14 @@ class MemoryExtractor:
     def __init__(self, db, models_config: dict, embedding=None, llm_chat=None,
                  *, fact_service: FactService | None = None,
                  retrieval_service: RetrievalService | None = None,
-                 interval_minutes: int = 5):
+                 interval_minutes: int = 5, user_id: str = "owner"):
         self._db = db
         self._models_config = models_config
         self._embedding = embedding
         self._llm_chat = llm_chat
         self._fact_service = fact_service
         self._retrieval_service = retrieval_service
+        self._user_id = user_id or "owner"
         self._interval_minutes = max(1, int(interval_minutes))
         self._lock = asyncio.Lock()
         self._tasks: set[asyncio.Task] = set()
@@ -866,6 +962,34 @@ class MemoryExtractor:
                     "deadletter replay failed (id=%s): %s", row.get("id"), e)
         return replayed
 
+    async def _consolidation_scopes(self) -> list[str]:
+        scopes = [USER_MEMORY_ID]
+        try:
+            defs = await asyncio.to_thread(self._db.list_agent_definitions)
+            scopes.extend(sorted({
+                str(d.id) for d in (defs or [])
+                if getattr(d, "id", None)
+            } - {USER_MEMORY_ID}))
+        except Exception as e:  # noqa: BLE001
+            extract_logger.warning("load scopes for consolidation failed: %s", e)
+        return scopes
+
+    async def _maybe_consolidate(self) -> None:
+        if self._fact_service is None:
+            return
+        for scope in await self._consolidation_scopes():
+            try:
+                needs = getattr(
+                    self._fact_service, "needs_consolidation", None)
+                if needs is not None and not await needs(
+                        self._user_id, scope):
+                    continue
+                await self._fact_service.consolidate(self._user_id, scope)
+            except Exception as e:  # noqa: BLE001
+                extract_logger.warning(
+                    "fact consolidation check failed for %s/%s: %s",
+                    self._user_id, scope, e)
+
     async def _run(self, reason, session_id, wait_for) -> None:
         if wait_for is not None:
             try:
@@ -881,7 +1005,7 @@ class MemoryExtractor:
                     pending = await asyncio.to_thread(
                         self._db.get_sessions_with_pending_cold_messages)
                     if not pending:
-                        return
+                        break
                     extract_logger.info(
                         "memory extract trigger fired (%s, session=%s): "
                         "%d session(s) pending",
@@ -891,13 +1015,15 @@ class MemoryExtractor:
                         llm_chat=self._llm_chat, embedding=self._embedding,
                         fact_service=self._fact_service,
                         retrieval_service=self._retrieval_service)
-                remaining = await asyncio.to_thread(
-                    self._db.get_sessions_with_pending_cold_messages)
-                if remaining:
-                    extract_logger.warning(
-                        "memory extract drain hit %d passes, %d session(s) "
-                        "still pending (session=%s)",
-                        _DRAIN_MAX_PASSES, len(remaining), session_id)
+                else:
+                    remaining = await asyncio.to_thread(
+                        self._db.get_sessions_with_pending_cold_messages)
+                    if remaining:
+                        extract_logger.warning(
+                            "memory extract drain hit %d passes, %d session(s) "
+                            "still pending (session=%s)",
+                            _DRAIN_MAX_PASSES, len(remaining), session_id)
+                await self._maybe_consolidate()
         except Exception:
             extract_logger.exception(
                 "memory extract trigger %s (session=%s) failed",

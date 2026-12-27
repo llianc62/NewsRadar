@@ -10,6 +10,7 @@ import pytest
 
 import agent.memory as memory_mod
 from agent.memory import MemoryExtractor, extract_new_memories
+from agent.retrieval import RetrievalService
 
 T1 = datetime(2026, 11, 24, 10, 0, 0)
 T2 = datetime(2026, 11, 24, 10, 5, 0)
@@ -22,11 +23,12 @@ class FakeDefn:
 
 
 def _row(mid, sid, role="user", agent="0", content="内容", created=T1,
-         tool_name=None, tool_call_id=None, user_id="owner"):
+         tool_name=None, tool_call_id=None, user_id="owner",
+         content_ref=None):
     return {
         "id": mid, "session_id": sid, "turn_id": 1, "role": role,
         "agent_id": agent, "user_id": user_id, "model_version": "",
-        "content": content, "content_ref": None, "tool_calls": None,
+        "content": content, "content_ref": content_ref, "tool_calls": None,
         "tool_call_id": tool_call_id, "tool_name": tool_name,
         "reasoning": None, "reasoning_ref": None, "token_count": 4,
         "redacted": True, "created_at": created,
@@ -47,6 +49,7 @@ class FakeDB:
         self.versions = []
         self.since_calls = []
         self.replayed = []
+        self.events = []
 
     def pending(self):
         return [
@@ -119,6 +122,14 @@ class FakeDB:
     def mark_deadletter_replayed(self, deadletter_id):
         self.replayed.append(deadletter_id)
 
+    def record_agent_context_event(self, session_id, event, tokens=0,
+                                   latency_ms=0, detail=None, turn_id=None,
+                                   agent_id="0", user_id="owner"):
+        self.events.append({"session_id": session_id, "event": event,
+                            "tokens": tokens, "detail": detail or {},
+                            "user_id": user_id, "agent_id": agent_id})
+        return len(self.events)
+
 
 def make_llm(reply, calls=None):
     async def llm_chat(messages):
@@ -178,7 +189,11 @@ async def test_empty_batch_still_advances_cursor():
     n = await extract_new_memories(
         db, {}, llm_chat=make_llm(json.dumps({"memories": []})))
     assert n == 0
-    assert db.commits == [(5, 4, [])]
+    assert db.commits[0][:2] == (5, 4)
+    chunks = db.commits[0][2]
+    assert len(chunks) == 4
+    assert all(c["source_kind"] == "message" for c in chunks)
+    assert [c["source_message_ids"][0] for c in chunks] == [1, 2, 3, 4]
     assert db.since_calls == [(5, 0, 200)]
 
 
@@ -339,14 +354,16 @@ async def test_summary_chunk_indexed_with_source_kind():
                           ("__user__", "用户长期做价投"))))
     assert n == 2
     chunks = db.commits[0][2]
-    assert len(chunks) == 1
-    chunk = chunks[0]
-    assert chunk["source_kind"] == "session_summary"
+    summaries = [c for c in chunks if c["source_kind"] == "session_summary"]
+    assert len(summaries) == 1
+    chunk = summaries[0]
     assert chunk["agent_id"] == "a1"
     assert chunk["message_start_id"] == 1
     assert chunk["message_end_id"] == 4
     assert chunk["session_id"] == 5
     assert chunk["content"] == "用户请巴菲特点评市场"
+    messages = [c for c in chunks if c["source_kind"] == "message"]
+    assert [c["source_message_ids"][0] for c in messages] == [1, 2, 3, 4]
 
 
 @pytest.mark.asyncio
@@ -356,7 +373,10 @@ async def test_summary_user_scope_routes_to_user_scope():
     n = await extract_new_memories(
         db, {}, llm_chat=make_llm(summary_reply("__user__", "纯助手会话小结")))
     assert n == 1
-    assert db.commits[0][2][0]["agent_id"] == "__user__"
+    summaries = [c for c in db.commits[0][2]
+                 if c["source_kind"] == "session_summary"]
+    assert len(summaries) == 1
+    assert summaries[0]["agent_id"] == "__user__"
 
 
 @pytest.mark.asyncio
@@ -368,8 +388,8 @@ async def test_summary_unknown_scope_dropped_fact_still_applied():
         db, {}, llm_chat=make_llm(summary_reply(
             "格雷厄姆", "无关小结", ("__user__", "用户长期做价投"))))
     assert n == 1
-    assert all(c is not None for c in (db.commits[0][2] or []))
-    assert len(db.commits[0][2]) == 0
+    chunks = db.commits[0][2]
+    assert chunks and all(c["source_kind"] == "message" for c in chunks)
 
 
 @pytest.mark.asyncio
@@ -411,6 +431,116 @@ async def test_char_budget_splits_batches():
     assert "用户: m1" in calls[0][1]["content"]
     assert "用户: m8" not in calls[0][1]["content"]
     assert n == 3
+
+
+@pytest.mark.asyncio
+async def test_extraction_indexes_message_chunks_with_tool_blob_and_redaction():
+    class FakeBlob:
+        def __init__(self, data):
+            self.data = data
+
+        def get_bytes(self, ref):
+            return self.data[ref]
+
+    class FakeColdStore:
+        def __init__(self):
+            self._blob = FakeBlob({
+                "blob/1": "完整正文 13800138000 热点内容".encode("utf-8"),
+            })
+
+    sessions, messages = one_session(sid=6, rows=[
+        _row(1, 6, "user", "0", "简短预览 13800138000", content_ref="blob/1"),
+        _row(2, 6, "tool", "a1", "工具结果热点", tool_name="search_news",
+             tool_call_id="tc1"),
+    ])
+    db = FakeDB(sessions=sessions, messages=messages,
+                definitions=[FakeDefn("a1", "巴菲特")])
+    retrieval = RetrievalService(db, cold_store=FakeColdStore())
+    n = await extract_new_memories(
+        db, {}, llm_chat=make_llm(
+            summary_reply("a1", "会话小结 热点", ("__user__", "用户偏好"))),
+        retrieval_service=retrieval)
+    assert n == 2
+    chunks = db.commits[0][2]
+    msg_chunks = [c for c in chunks if c["source_kind"] == "message"]
+    by_id = {c["source_message_ids"][0]: c for c in msg_chunks}
+    assert set(by_id) == {1, 2}
+    # blob 全文读取 + 先脱敏
+    assert "完整正文" in by_id[1]["content"]
+    assert "热点内容" in by_id[1]["content"]
+    assert "13800138000" not in by_id[1]["content"]
+    assert "[REDACTED:PHONE]" in by_id[1]["content"]
+    # tool 行同样入索引
+    assert "工具结果热点" in by_id[2]["content"]
+    assert by_id[2]["source_message_ids"] == [2]
+    assert any(c["source_kind"] == "session_summary" for c in chunks)
+
+
+@pytest.mark.asyncio
+async def test_extractor_triggers_consolidation_after_extraction_and_on_timer():
+    class TriggerFacts:
+        def __init__(self):
+            self.needs = []
+            self.consolidated = []
+
+        async def apply_operations(self, user_id, agent_id, ops, batch_ids):
+            return {"applied": 0, "conflicts": 0, "fact_ids": []}
+
+        async def needs_consolidation(self, user_id, scope):
+            self.needs.append((user_id, scope))
+            return scope == "__user__"
+
+        async def consolidate(self, user_id, scope):
+            self.consolidated.append((user_id, scope))
+            return {"applied": 0, "deadlettered": False}
+
+    sessions, messages = one_session(sid=61)
+    db = FakeDB(sessions=sessions, messages=messages,
+                definitions=[FakeDefn("role-a", "角色A")])
+    facts = TriggerFacts()
+    extractor = MemoryExtractor(
+        db, {}, llm_chat=make_llm(json.dumps({"memories": []})),
+        fact_service=facts, user_id="u1")
+    await extractor.poke("close", 61)
+    assert facts.needs == [("u1", "__user__"), ("u1", "role-a")]
+    assert facts.consolidated == [("u1", "__user__")]
+
+    # 无待提炼会话时，定时触发仍检查并执行 consolidation
+    facts.needs.clear()
+    facts.consolidated.clear()
+    empty_db = FakeDB(definitions=[FakeDefn("role-a", "角色A")])
+    extractor2 = MemoryExtractor(
+        empty_db, {}, llm_chat=make_llm("{}"),
+        fact_service=facts, user_id="u1")
+    await extractor2.poke("timer")
+    assert facts.needs == [("u1", "__user__"), ("u1", "role-a")]
+    assert facts.consolidated == [("u1", "__user__")]
+
+
+@pytest.mark.asyncio
+async def test_consolidation_failure_deadletters_and_keeps_facts():
+    from agent.facts import FactService
+
+    facts = [
+        {"fact_id": "f1", "user_id": "owner", "scope": "__user__",
+         "content": "喜欢 A", "status": "active", "version": 1,
+         "conflict_flag": True},
+        {"fact_id": "f2", "user_id": "owner", "scope": "__user__",
+         "content": "喜欢 B", "status": "active", "version": 1,
+         "conflict_flag": True},
+    ]
+    db = FakeDB(facts=facts)
+    fact_service = FactService(
+        db, conflict_threshold=1, interval_hours=24,
+        llm_chat=make_llm("not json"))
+    extractor = MemoryExtractor(db, {}, fact_service=fact_service)
+    await extractor.poke("timer")
+    assert len(db.deadletters) == 1
+    assert db.deadletters[0]["kind"] == "consolidate"
+    assert db.deadletters[0]["scope"] == "__user__"
+    assert [f["content"] for f in db.facts] == ["喜欢 A", "喜欢 B"]
+    assert any(e["event"] == "fact_consolidate" and
+               e["detail"].get("deadlettered") is True for e in db.events)
 
 
 @pytest.mark.asyncio

@@ -226,6 +226,12 @@ class AgentFactory:
         self._runner_tasks: list[asyncio.Task] = []
         # 记忆/知识库共用的 embedding 客户端（无 key 时为 None → 词面兜底）
         self._embedding_client = self._build_embedding_client()
+        # retrieval 独立门控：embedding_enabled=false 时即使有知识库 key 也不启用
+        self._retrieval_embedding = (
+            self._embedding_client
+            if bool(self._retrieval_cfg.get("embedding_enabled", False))
+            else None
+        )
         self.fact_service = FactService(
             db,
             max_tokens=int(self._facts_cfg.get("max_tokens", 3000)),
@@ -236,7 +242,7 @@ class AgentFactory:
             llm_chat=_make_llm_chat(models_config),
         )
         self.retrieval_service = RetrievalService(
-            db, embedding=self._embedding_client,
+            db, embedding=self._retrieval_embedding,
             allow_main_session_read=bool(self._retrieval_cfg.get(
                 "allow_main_session_read", False)),
             chunk_max_tokens=int(self._retrieval_cfg.get(
@@ -250,11 +256,12 @@ class AgentFactory:
         self._register_retrieval_tools()
         # web 层经 app.state.agent_factory.memory_extractor 消费
         self.memory_extractor = MemoryExtractor(
-            db, models_config, embedding=self._embedding_client,
+            db, models_config, embedding=self._retrieval_embedding,
             fact_service=self.fact_service,
             retrieval_service=self.retrieval_service,
             interval_minutes=int(self._extraction_cfg.get(
                 "interval_minutes", 5)),
+            user_id=self._user_id,
         )
         # 默认助手常驻包活（daemon 启动 ensure_default_agent 后挂载）：
         # web/微信/推送三端都持有 factory，经这三个属性共享——单一事实源

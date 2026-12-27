@@ -1775,6 +1775,36 @@ class PostgreSQL:
 
     # ── P1: facts / retrieval / deadletter / migration / handover ──
 
+    def list_fact_signatures(self, user_id: str) -> list[dict]:
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """SELECT scope, content FROM agent_facts
+                       WHERE user_id = %s""",
+                    (user_id,),
+                )
+                rows = cur.fetchall() or []
+        return [{"scope": r[0], "content": r[1]} for r in rows]
+
+    def list_chunk_signatures(self, user_id: str,
+                              source_kind: str = "legacy_summary") -> list[dict]:
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """SELECT session_id, agent_id, content,
+                              offset_start, offset_end
+                       FROM retrieval_chunks
+                       WHERE user_id = %s AND source_kind = %s""",
+                    (user_id, source_kind),
+                )
+                rows = cur.fetchall() or []
+        return [
+            {"session_id": int(r[0]), "agent_id": str(r[1] or "__user__"),
+             "content": r[2], "offset_start": int(r[3] or 0),
+             "offset_end": int(r[4] or 0)}
+            for r in rows
+        ]
+
     def list_active_facts(self, user_id: str, scopes: list[str]) -> list[dict]:
         with self.get_conn() as conn:
             with conn.cursor() as cur:
@@ -2156,7 +2186,8 @@ class PostgreSQL:
 
     def search_retrieval_chunks(self, user_id: str,
                                 session_ids: list[int] | None,
-                                tokens: list[str], limit: int) -> list[dict]:
+                                tokens: list[str], limit: int,
+                                source_kind: str | None = None) -> list[dict]:
         if session_ids is not None and not session_ids:
             return []
         query_text = " ".join(t for t in (tokens or []) if t)
@@ -2173,6 +2204,9 @@ class PostgreSQL:
         if session_ids is not None:
             sql += " AND session_id = ANY(%s)"
             params.append(list(session_ids))
+        if source_kind is not None:
+            sql += " AND source_kind = %s"
+            params.append(source_kind)
         sql += """ AND tsv @@ plainto_tsquery('simple', %s)
                    ORDER BY score DESC, created_at DESC
                    LIMIT %s"""

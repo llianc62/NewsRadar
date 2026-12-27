@@ -77,6 +77,26 @@ def test_search_chunks_empty_session_list_returns_empty(pg_agent):
     assert pg_agent._cursor.execute.call_count == 0
 
 
+def test_search_chunks_source_kind_filter(pg_agent):
+    pg_agent.search_retrieval_chunks(
+        "owner", [7], ["热点"], 5, source_kind="session_summary")
+    sql, params = _executed(pg_agent)[-1]
+    assert "source_kind = %s" in sql
+    assert "session_summary" in params
+
+
+def test_list_chunk_signatures_filters_user_and_kind(pg_agent):
+    pg_agent._cursor.fetchall.return_value = [
+        (7, "a1", "旧摘要", 0, 4),
+    ]
+    rows = pg_agent.list_chunk_signatures("owner", "legacy_summary")
+    assert rows == [{"session_id": 7, "agent_id": "a1",
+                     "content": "旧摘要", "offset_start": 0, "offset_end": 4}]
+    sql, params = _executed(pg_agent)[-1]
+    assert "FROM retrieval_chunks" in sql
+    assert params == ("owner", "legacy_summary")
+
+
 def test_search_cold_messages_filters_user_and_keeps_tool_rows(pg_agent):
     now = datetime.datetime(2026, 12, 27, 10, 0, 0)
     pg_agent._cursor.fetchall.return_value = [

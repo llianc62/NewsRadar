@@ -231,3 +231,35 @@ async def test_needs_consolidation_budget_conflict_or_interval():
             datetime.timezone.utc).isoformat()}
     db2.get_last_fact_consolidation = recent
     assert await svc2.needs_consolidation("owner", "__user__") is False
+
+
+@pytest.mark.asyncio
+async def test_needs_consolidation_uses_conflict_threshold_and_interval_config():
+    facts = [_fact("f1", "__user__", "A", conflict=True),
+             _fact("f2", "__user__", "B", conflict=True)]
+    db = FakeDB(facts)
+    svc_below = FactService(db, max_tokens=3000, conflict_threshold=3,
+                            interval_hours=24)
+    recent = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    db.get_last_fact_consolidation = lambda u, s: {"created_at": recent}
+    assert await svc_below.needs_consolidation("owner", "__user__") is False
+
+    svc_at = FactService(db, max_tokens=3000, conflict_threshold=2,
+                         interval_hours=24)
+    assert await svc_at.needs_consolidation("owner", "__user__") is True
+
+    old = (datetime.datetime.now(datetime.timezone.utc)
+           - datetime.timedelta(hours=25)).isoformat()
+    db.get_last_fact_consolidation = lambda u, s: {"created_at": old}
+    svc_interval = FactService(db, max_tokens=3000, conflict_threshold=10,
+                               interval_hours=24)
+    assert await svc_interval.needs_consolidation("owner", "__user__") is True
+
+    fresh = (datetime.datetime.now(datetime.timezone.utc)
+             - datetime.timedelta(hours=23)).isoformat()
+    db.get_last_fact_consolidation = lambda u, s: {"created_at": fresh}
+    assert await svc_interval.needs_consolidation("owner", "__user__") is False
+
+    db_empty = FakeDB([])
+    svc_empty = FactService(db_empty)
+    assert await svc_empty.needs_consolidation("owner", "__user__") is False

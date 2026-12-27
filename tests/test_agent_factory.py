@@ -99,13 +99,14 @@ class TestAgentFactoryInit:
         assert factory._registry is reg
 
     def test_mounts_memory_extractor(self):
-        """工厂挂载 MemoryExtractor,web 层经 app.state 消费。"""
+        """工厂挂载 MemoryExtractor,web 层经 app.state 消费；embedding 受配置门控。"""
         db = MagicMock()
         factory = AgentFactory(_models_cfg(), db, Registry())
 
         assert isinstance(factory.memory_extractor, MemoryExtractor)
         assert factory.memory_extractor._db is db
-        assert factory.memory_extractor._embedding is factory.embedding
+        assert factory.memory_extractor._embedding is None
+        assert factory.memory_extractor._user_id == "owner"
 
 
 class TestAgentFactoryStart:
@@ -387,14 +388,17 @@ class TestAgentFactoryBuild:
         assert ctx.min_window == 1
 
     def test_short_memory_reads_user_profile_with_embedding(self, monkeypatch):
-        """默认助手装配 FactService；embedding 由检索服务持有。"""
+        """默认助手装配 FactService；embedding 启用时由检索服务持有。"""
         from agent.memory import ShortTermMemory
 
         monkeypatch.setenv("KNOWLEDGE_EMBEDDING_API_KEY", "sk-embed-test")
         models = {"default": {"protocol": "openai", "model": "gpt-4o-mini", "api_key": "sk-test"}}
         db = MagicMock()
         db.get_agent_knowledge.return_value = None
-        factory = AgentFactory(models, db, make_registry([]))
+        factory = AgentFactory(
+            models, db, make_registry([]),
+            retrieval_config={"embedding_enabled": True},
+        )
 
         agent = factory.build(AgentDefinition(
             id="", name="默认助手", system_prompt="", memory_type="short",
@@ -410,7 +414,10 @@ class TestAgentFactoryBuild:
         models = {"default": {"protocol": "openai", "model": "gpt-4o-mini", "api_key": "sk-test"}}
         db = MagicMock()
         db.get_agent_knowledge.return_value = None
-        factory = AgentFactory(models, db, make_registry([]))
+        factory = AgentFactory(
+            models, db, make_registry([]),
+            retrieval_config={"embedding_enabled": True},
+        )
 
         agent = factory.build(AgentDefinition(
             id="a1", name="角色", system_prompt="x",
@@ -418,6 +425,52 @@ class TestAgentFactoryBuild:
 
         assert agent.memory._fact_service is factory.fact_service
         assert factory.retrieval_service._embedding is factory.embedding
+
+    def test_retrieval_embedding_gated_by_config_false_even_with_key(
+        self, monkeypatch,
+    ):
+        monkeypatch.setenv("KNOWLEDGE_EMBEDDING_API_KEY", "sk-embed-test")
+        models = {"default": {"protocol": "openai", "model": "gpt-4o-mini", "api_key": "sk-test"}}
+        db = MagicMock()
+        db.get_agent_knowledge.return_value = None
+        factory = AgentFactory(
+            models, db, make_registry([]),
+            retrieval_config={"embedding_enabled": False},
+        )
+        # 知识库客户端仍按 env key 构建，但 retrieval 不启用
+        assert factory.embedding is not None
+        assert factory.retrieval_service._embedding is None
+        assert factory.memory_extractor._embedding is None
+
+    def test_retrieval_embedding_enabled_without_key_is_none(self, monkeypatch):
+        monkeypatch.delenv("KNOWLEDGE_EMBEDDING_API_KEY", raising=False)
+        models = {"default": {"protocol": "openai", "model": "gpt-4o-mini", "api_key": "sk-test"}}
+        db = MagicMock()
+        db.get_agent_knowledge.return_value = None
+        factory = AgentFactory(
+            models, db, make_registry([]),
+            retrieval_config={"embedding_enabled": True},
+        )
+        assert factory.embedding is None
+        assert factory.retrieval_service._embedding is None
+        assert factory.memory_extractor._embedding is None
+
+    def test_factory_passes_consolidation_config(self):
+        models = {"default": {"protocol": "openai", "model": "gpt-4o-mini", "api_key": "sk-test"}}
+        db = MagicMock()
+        factory = AgentFactory(
+            models, db, Registry(),
+            facts_config={
+                "max_tokens": 1234,
+                "consolidate_conflict_threshold": 5,
+                "consolidate_interval_hours": 12,
+            },
+            user_id="user-7",
+        )
+        assert factory.fact_service._max_tokens == 1234
+        assert factory.fact_service._conflict_threshold == 5
+        assert factory.fact_service._interval_hours == 12
+        assert factory.memory_extractor._user_id == "user-7"
 
     def test_embedding_none_without_api_key(self, monkeypatch):
         monkeypatch.delenv("KNOWLEDGE_EMBEDDING_API_KEY", raising=False)

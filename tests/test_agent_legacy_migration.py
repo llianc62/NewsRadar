@@ -13,11 +13,16 @@ class FakeDB:
         self.state = set()
         self.fact_ops = []
         self.chunks = []
+        self.fail_insert_once = False
+        self.fail_state_once = False
 
     def get_migration_state(self, name):
         return name in self.state
 
     def set_migration_state(self, name):
+        if self.fail_state_once:
+            self.fail_state_once = False
+            raise RuntimeError("state write failed")
         self.state.add(name)
 
     def list_legacy_memories(self, memory_type=None):
@@ -29,7 +34,22 @@ class FakeDB:
         return {"applied": len(operations), "conflicts": 0,
                 "fact_ids": [f"legacy-{i}" for i in range(len(operations))]}
 
+    def list_fact_signatures(self, user_id):
+        return [{"scope": op["scope"], "content": op["content"]}
+                for op in self.fact_ops]
+
+    def list_chunk_signatures(self, user_id, source_kind="legacy_summary"):
+        return [
+            {"session_id": c["session_id"], "agent_id": c["agent_id"],
+             "content": c["content"], "offset_start": c.get("offset_start", 0),
+             "offset_end": c.get("offset_end", 0)}
+            for c in self.chunks if c.get("source_kind") == source_kind
+        ]
+
     def insert_retrieval_chunks(self, chunks):
+        if self.fail_insert_once:
+            self.fail_insert_once = False
+            raise RuntimeError("chunk insert failed")
         self.chunks.extend(chunks)
         return len(chunks)
 
@@ -109,3 +129,39 @@ async def test_legacy_migration_redacts_summary_content():
     await migrate_legacy_memories(db, FakeFacts(), RetrievalService(db))
     assert "[REDACTED:PHONE]" in db.chunks[0]["content"]
     assert "13800138000" not in db.chunks[0]["content"]
+
+
+@pytest.mark.asyncio
+async def test_legacy_migration_rerun_after_chunk_failure_no_duplicates():
+    db = FakeDB(_rows()[:3])
+    retrieval = RetrievalService(db)
+    db.fail_insert_once = True
+    with pytest.raises(RuntimeError):
+        await migrate_legacy_memories(db, FakeFacts(), retrieval)
+    assert "p1_legacy_agent_memories" not in db.state
+    assert len(db.fact_ops) == 2
+    assert db.chunks == []
+
+    second = await migrate_legacy_memories(db, FakeFacts(), retrieval)
+    assert second["facts"] == 0
+    assert second["summaries"] == 1
+    assert len(db.fact_ops) == 2
+    assert len(db.chunks) == 1
+    assert "p1_legacy_agent_memories" in db.state
+
+
+@pytest.mark.asyncio
+async def test_legacy_migration_rerun_after_state_write_failure_no_duplicates():
+    db = FakeDB(_rows()[:3])
+    retrieval = RetrievalService(db)
+    db.fail_state_once = True
+    with pytest.raises(RuntimeError):
+        await migrate_legacy_memories(db, FakeFacts(), retrieval)
+    assert len(db.fact_ops) == 2
+    assert len(db.chunks) == 1
+
+    second = await migrate_legacy_memories(db, FakeFacts(), retrieval)
+    assert second == {"facts": 0, "summaries": 0}
+    assert len(db.fact_ops) == 2
+    assert len(db.chunks) == 1
+    assert "p1_legacy_agent_memories" in db.state
