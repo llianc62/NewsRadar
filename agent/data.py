@@ -141,6 +141,9 @@ class Context:
     _summary: str = ""
     _summarized_turns: int = 0
 
+    # ── 观测 ─────────────────────────────────
+    observer: Any | None = None
+
     @property
     def final_output(self) -> str:
         """最终 assistant 输出(messages 最后一条 assistant 的 content)。"""
