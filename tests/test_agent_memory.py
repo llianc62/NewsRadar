@@ -695,11 +695,12 @@ async def test_flush_turn_through_cold_store_writes_user_row_with_agent_id(tmp_p
         def __init__(self):
             self.calls = []
 
-        def create_agent_turn(self, session_id, agent_id="0", user_id="owner"):
-            return 5
+        def begin_cold_turn(self, session_id, agent_id, user_id, record):
+            self.calls.append(("begin", session_id, agent_id, user_id, record))
+            return 5, 501
 
         def save_cold_turn(self, session_id, turn_id, agent_id, user_id, records):
-            self.calls.append((session_id, turn_id, agent_id, user_id, records))
+            self.calls.append(("save", session_id, turn_id, agent_id, user_id, records))
             return turn_id, [1, 2]
 
     class _Blob:
@@ -719,6 +720,11 @@ async def test_flush_turn_through_cold_store_writes_user_row_with_agent_id(tmp_p
     await mem.begin_turn(ctx, user_msg)
     ctx.messages = [user_msg, Message(role="assistant", content="hi")]
     await mem.save(ctx)
-    session_id, turn_id, agent_id, user_id, records = db.calls[0]
-    assert (session_id, turn_id, agent_id, user_id) == (1, 5, "role-1", "owner")
-    assert records[0]["role"] == "user" and records[0]["content"] == "hello"
+    begin_call, save_call = db.calls
+    assert begin_call[0] == "begin"
+    assert begin_call[1:4] == (1, "role-1", "owner")
+    assert begin_call[4]["role"] == "user"
+    assert begin_call[4]["content"] == "hello"
+    assert save_call[0] == "save"
+    assert save_call[1:5] == (1, 5, "role-1", "owner")
+    assert [r["role"] for r in save_call[5]] == ["assistant"]

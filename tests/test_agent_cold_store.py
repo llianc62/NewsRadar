@@ -30,7 +30,11 @@ class FakeBlob:
 class FakeDB:
     def __init__(self):
         self.records = []
+        self.messages = []
         self.turns = []
+        self.turn_states = {}
+        self.turn_users = {}
+        self.save_calls = []
         self.dirty_turns = []
         self.fail_save_times = 0
         self.save_attempts = 0
@@ -44,22 +48,46 @@ class FakeDB:
         self.cleanup_calls = []
         self.reconciled = 2
 
-    def create_agent_turn(self, session_id, agent_id="0", user_id="owner"):
+    def begin_cold_turn(self, session_id, agent_id, user_id, record):
         self.turns.append((session_id, agent_id, user_id))
-        return 10 + len(self.turns)
+        turn_id = 10 + len(self.turns)
+        msg_id = 500 + turn_id
+        self.messages.append({
+            **record, "session_id": session_id, "turn_id": turn_id,
+            "agent_id": agent_id, "user_id": user_id,
+        })
+        self.turn_states[turn_id] = "running"
+        self.turn_users[turn_id] = msg_id
+        return turn_id, msg_id
 
     def save_cold_turn(self, session_id, turn_id, agent_id, user_id, records):
         self.save_attempts += 1
+        self.save_calls.append((session_id, turn_id, agent_id, user_id,
+                                [r.get("role") for r in records]))
+        if turn_id is not None and self.turn_states.get(turn_id) == "completed":
+            return turn_id, []
         if self.fail_save_times > 0:
             self.fail_save_times -= 1
             raise RuntimeError("db down")
         if turn_id is None:
             turn_id = 99
+        existing_user = self.turn_users.get(turn_id)
         base = len(self.records) + 100
-        self.records.extend(records)
-        return turn_id, list(range(base, base + len(records)))
+        saved_ids = []
+        for rec in records:
+            if rec.get("role") == "user" and existing_user is not None:
+                continue
+            self.records.append(rec)
+            self.messages.append({
+                **rec, "session_id": session_id, "turn_id": turn_id,
+                "agent_id": agent_id, "user_id": user_id,
+            })
+            saved_ids.append(base + len(saved_ids))
+        self.turn_states[turn_id] = "completed"
+        return turn_id, saved_ids
 
     def set_agent_turn_state(self, turn_id, state, user_message_id=None):
+        self.turn_states[turn_id] = state
         if state == "dirty":
             self.dirty_turns.append(turn_id)
 
@@ -233,14 +261,95 @@ async def test_begin_turn_noop_and_failure_fallback(fake_db, fake_blob, tmp_path
     real = Context(session_id="1", agent_id="a1", user_id="owner")
     turn_id = await store.begin_turn(real, Message(role="user", content="q"))
     assert turn_id == 11 and real.turn_id == 11
+    assert real.turn_user_message_id == fake_db.turn_users[11]
     assert fake_db.turns == [(1, "a1", "owner")]
+    assert len(fake_db.messages) == 1 and fake_db.messages[0]["content"] == "q"
 
     def boom(*a, **k):
         raise RuntimeError("db down")
-    fake_db.create_agent_turn = boom
+    fake_db.begin_cold_turn = boom
     ctx = Context(session_id="1")
     assert await store.begin_turn(ctx, Message(role="user", content="q")) is None
     assert ctx.turn_id is None
+
+
+@pytest.mark.asyncio
+async def test_begin_turn_persists_redacted_user_row_immediately(fake_db, fake_blob, tmp_path):
+    store = ColdStore(fake_db, Redactor(), fake_blob, outbox_dir=str(tmp_path))
+    ctx = Context(session_id="1", agent_id="a1", user_id="u1")
+    user = Message(role="user", content="call 13800138000")
+    turn_id = await store.begin_turn(ctx, user)
+    assert turn_id == 11 and ctx.turn_id == 11
+    assert ctx.turn_user_message_id == fake_db.turn_users[11]
+    rows = fake_db.messages
+    assert len(rows) == 1
+    assert rows[0]["role"] == "user" and rows[0]["turn_id"] == 11
+    assert rows[0]["content"] == "call [REDACTED:PHONE]"
+    assert rows[0]["agent_id"] == "a1" and rows[0]["user_id"] == "u1"
+    # Simulated crash before finalize: user row remains, turn still running.
+    assert fake_db.turn_states[11] == "running"
+    assert fake_db.records == []
+
+
+@pytest.mark.asyncio
+async def test_normal_finalize_does_not_duplicate_persisted_user(fake_db, fake_blob, tmp_path):
+    store = ColdStore(fake_db, Redactor(), fake_blob, outbox_dir=str(tmp_path))
+    ctx = Context(session_id="1", agent_id="a1")
+    user = Message(role="user", content="q")
+    await store.begin_turn(ctx, user)
+    written = await store.flush_turn(
+        ctx, [user, Message(role="assistant", content="a")])
+    assert written == 1
+    assert fake_db.save_calls[-1][4] == ["assistant"]
+    assert [m["role"] for m in fake_db.messages] == ["user", "assistant"]
+    assert [r["role"] for r in fake_db.records] == ["assistant"]
+    assert ctx.turn_id is None and ctx.turn_user_message_id is None
+
+
+@pytest.mark.asyncio
+async def test_outbox_replay_does_not_duplicate_persisted_user(fake_db, fake_blob, tmp_path):
+    store = ColdStore(fake_db, Redactor(), fake_blob,
+                      outbox_dir=str(tmp_path), retry_delays=(0, 0))
+    ctx = Context(session_id="1", agent_id="a1")
+    user = Message(role="user", content="q")
+    turn_id = await store.begin_turn(ctx, user)
+    fake_db.fail_save_times = 3
+    await store.flush_turn(
+        ctx, [user, Message(role="assistant", content="a")])
+    files = list(tmp_path.glob("*.json"))
+    assert len(files) == 1
+    payload = json.loads(files[0].read_text())
+    assert payload["turn_id"] == turn_id
+    assert [r["role"] for r in payload["records"]] == ["assistant"]
+    assert [m["role"] for m in fake_db.messages] == ["user"]
+
+    restored = await store.replay_outbox()
+    assert restored == 1
+    assert [m["role"] for m in fake_db.messages] == ["user", "assistant"]
+    assert len([m for m in fake_db.messages if m["role"] == "user"]) == 1
+    assert await store.replay_outbox() == 0
+
+
+@pytest.mark.asyncio
+async def test_replay_skips_completed_turn_after_lost_ack(fake_db, fake_blob, tmp_path):
+    store = ColdStore(fake_db, Redactor(), fake_blob, outbox_dir=str(tmp_path))
+    ctx = Context(session_id="1")
+    user = Message(role="user", content="q")
+    turn_id = await store.begin_turn(ctx, user)
+    assistant_rec = store._build_record(Message(role="assistant", content="a"))
+    fake_db.save_cold_turn(1, turn_id, "0", "owner", [assistant_rec])
+    assert [m["role"] for m in fake_db.messages] == ["user", "assistant"]
+
+    payload = {
+        "session_id": 1, "turn_id": turn_id, "agent_id": "0",
+        "user_id": "owner", "created_at": "2026-12-27T00:00:00+00:00",
+        "records": [assistant_rec],
+    }
+    (tmp_path / "lost-ack.json").write_text(
+        json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    assert await store.replay_outbox() == 1
+    assert [m["role"] for m in fake_db.messages] == ["user", "assistant"]
+    assert list(tmp_path.glob("*.json")) == []
 
 
 @pytest.mark.asyncio

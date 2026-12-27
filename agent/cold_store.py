@@ -185,6 +185,7 @@ class ColdStore:
                 session_id, len(records), exc)
             raise ColdStoreError(f"cold outbox write failed: {exc}") from exc
         ctx.turn_id = None
+        ctx.turn_user_message_id = None
         observer = getattr(ctx, "observer", None)
         if observer is not None:
             try:
@@ -202,25 +203,35 @@ class ColdStore:
     # ── lifecycle ───────────────────────────────────────────────────
 
     async def begin_turn(self, ctx: Context, user_message: Message) -> int | None:
+        """Create the turn and persist its redacted user row in one transaction.
+
+        Crash before finalize therefore still leaves the user message in
+        agent_messages; flush_turn skips that already-persisted user record.
+        """
         if not getattr(ctx, "persist", True) or self._db is None:
             return None
         session_id = self._parse_session_id(getattr(ctx, "session_id", ""))
         if session_id is None:
             return None
+        ctx.turn_user_message_id = None
         try:
             await self.replay_outbox()
         except Exception as exc:  # noqa: BLE001 - never block the turn
             logger.warning("cold outbox replay failed: %s", exc)
         agent_id, user_id = self._ctx_ids(ctx)
+        record = self._build_record(user_message)
+        record["role"] = "user"
         try:
-            turn_id = await self._with_retries(
-                lambda: self._db.create_agent_turn(
-                    session_id, agent_id=agent_id, user_id=user_id))
+            await self._offload_blobs([record], user_id, session_id)
+            turn_id, user_message_id = await self._with_retries(
+                lambda: self._db.begin_cold_turn(
+                    session_id, agent_id, user_id, record))
         except Exception as exc:  # noqa: BLE001 - flush will create turn
             logger.warning(
                 "cold begin_turn failed (session=%s): %s", session_id, exc)
             return None
         ctx.turn_id = turn_id
+        ctx.turn_user_message_id = user_message_id
         return turn_id
 
     async def flush_turn(self, ctx: Context, messages: list[Message]) -> int:
@@ -232,6 +243,11 @@ class ColdStore:
             return 0
         agent_id, user_id = self._ctx_ids(ctx)
         records = [self._build_record(m) for m in messages]
+        if getattr(ctx, "turn_user_message_id", None) is not None:
+            # begin_turn already persisted this turn's user row; do not
+            # insert or outbox it again.
+            if records and records[0].get("role") == "user":
+                records = records[1:]
         try:
             await self._offload_blobs(records, user_id, session_id)
             await self._with_retries(
@@ -242,6 +258,7 @@ class ColdStore:
                 ctx, session_id, agent_id, user_id, records, exc)
             return len(records)
         ctx.turn_id = None
+        ctx.turn_user_message_id = None
         return len(records)
 
     async def replay_outbox(self) -> int:
@@ -285,6 +302,12 @@ class ColdStore:
         return restored
 
     async def reconcile_interrupted_turns(self) -> int:
+        """Reconcile turns left running by a previous crash.
+
+        Single-process / single-daemon assumption: startup marks every
+        running turn interrupted, so multiple daemons sharing one DB would
+        wrongly interrupt each other's live turns.
+        """
         if self._db is None:
             return 0
         fn = getattr(self._db, "reconcile_interrupted_turns", None)

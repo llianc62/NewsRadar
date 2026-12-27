@@ -1324,6 +1324,38 @@ class PostgreSQL:
 
     _TURN_STATES = ("running", "completed", "interrupted", "error", "dirty")
 
+    @staticmethod
+    def _insert_cold_message(cur, session_id: int, turn_id: int,
+                             rec: dict, agent_id: str,
+                             user_id: str) -> tuple[int, str]:
+        role = rec.get("role", "user")
+        content = rec.get("content") or ""
+        tool_calls = rec.get("tool_calls")
+        cur.execute(
+            """INSERT INTO agent_messages
+               (session_id, turn_id, role, content, content_ref,
+                tool_calls, tool_call_id, tool_name, reasoning,
+                reasoning_ref, token_count, redacted, agent_id,
+                model_version, user_id)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                       %s, %s, %s, %s, %s)
+               RETURNING id""",
+            (
+                session_id, turn_id, role, content,
+                rec.get("content_ref"),
+                (psycopg2.extras.Json(tool_calls)
+                 if tool_calls is not None else None),
+                rec.get("tool_call_id"), rec.get("tool_name"),
+                rec.get("reasoning"), rec.get("reasoning_ref"),
+                int(rec.get("token_count") or 0),
+                bool(rec.get("redacted", True)),
+                rec.get("agent_id") or agent_id,
+                rec.get("model_version") or "",
+                rec.get("user_id") or user_id,
+            ),
+        )
+        return cur.fetchone()[0], content
+
     def create_agent_turn(self, session_id: int, agent_id: str = "0",
                           user_id: str = "owner") -> int:
         conn = self._pool.getconn()
@@ -1363,12 +1395,74 @@ class PostgreSQL:
         finally:
             self._pool.putconn(conn)
 
+    def begin_cold_turn(self, session_id: int, agent_id: str,
+                        user_id: str, record: dict) -> tuple[int, int]:
+        """Create a running turn + persist its redacted user row atomically.
+
+        Mid-turn crashes keep this user message; returns ``(turn_id,
+        user_message_id)``.
+        """
+        rec = dict(record or {})
+        rec["role"] = "user"
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """INSERT INTO agent_turns
+                       (session_id, user_id, agent_id, state)
+                       VALUES (%s, %s, %s, 'running')
+                       RETURNING id""",
+                    (session_id, user_id, agent_id),
+                )
+                turn_id = cur.fetchone()[0]
+                message_id, content = self._insert_cold_message(
+                    cur, session_id, turn_id, rec, agent_id, user_id)
+                cur.execute(
+                    """UPDATE agent_turns
+                       SET user_message_id = %s WHERE id = %s""",
+                    (message_id, turn_id),
+                )
+                cur.execute(
+                    """UPDATE agent_sessions
+                       SET message_count = message_count + 1,
+                           updated_at = NOW()
+                       WHERE id = %s""",
+                    (session_id,),
+                )
+                if content:
+                    cur.execute(
+                        """UPDATE agent_sessions
+                           SET title = LEFT(%s, 30)
+                           WHERE id = %s
+                             AND title = '新会话'""",
+                        (content, session_id),
+                    )
+            return turn_id, message_id
+
     def save_cold_turn(self, session_id: int, turn_id: int | None,
                        agent_id: str, user_id: str,
                        records: list[dict]) -> tuple[int, list[int]]:
+        """Persist a turn's remaining records and mark it completed.
+
+        Idempotent per turn: an already-completed ``turn_id`` skips all
+        inserts (safe for outbox replay after a lost commit reply). When the
+        turn already has a user row (begin_cold_turn), duplicate user records
+        are skipped too.
+        """
         with self.get_conn() as conn:
             with conn.cursor() as cur:
-                if turn_id is None:
+                existing_user_id: int | None = None
+                if turn_id is not None:
+                    cur.execute(
+                        """SELECT state, user_message_id
+                           FROM agent_turns WHERE id = %s FOR UPDATE""",
+                        (turn_id,),
+                    )
+                    row = cur.fetchone()
+                    if row:
+                        if row[0] == "completed":
+                            return turn_id, []
+                        existing_user_id = row[1] if len(row) > 1 else None
+                else:
                     cur.execute(
                         """INSERT INTO agent_turns
                            (session_id, user_id, agent_id, state)
@@ -1380,35 +1474,18 @@ class PostgreSQL:
                 ids: list[int] = []
                 first_user_id: int | None = None
                 first_user_content = ""
+                inserted_count = 0
                 for rec in records:
                     role = rec.get("role", "user")
-                    content = rec.get("content") or ""
-                    tool_calls = rec.get("tool_calls")
-                    cur.execute(
-                        """INSERT INTO agent_messages
-                           (session_id, turn_id, role, content, content_ref,
-                            tool_calls, tool_call_id, tool_name, reasoning,
-                            reasoning_ref, token_count, redacted, agent_id,
-                            model_version, user_id)
-                           VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                                   %s, %s, %s, %s, %s)
-                           RETURNING id""",
-                        (
-                            session_id, turn_id, role, content,
-                            rec.get("content_ref"),
-                            (psycopg2.extras.Json(tool_calls)
-                             if tool_calls is not None else None),
-                            rec.get("tool_call_id"), rec.get("tool_name"),
-                            rec.get("reasoning"), rec.get("reasoning_ref"),
-                            int(rec.get("token_count") or 0),
-                            bool(rec.get("redacted", True)),
-                            rec.get("agent_id") or agent_id,
-                            rec.get("model_version") or "",
-                            rec.get("user_id") or user_id,
-                        ),
-                    )
-                    msg_id = cur.fetchone()[0]
+                    if role == "user" and (
+                            first_user_id is not None
+                            or existing_user_id is not None):
+                        continue
+                    msg_id, content = self._insert_cold_message(
+                        cur, session_id, turn_id, rec, agent_id, user_id)
                     ids.append(msg_id)
+                    if role in ("user", "assistant"):
+                        inserted_count += 1
                     if role == "user" and first_user_id is None:
                         first_user_id = msg_id
                         first_user_content = content
@@ -1418,15 +1495,12 @@ class PostgreSQL:
                            SET user_message_id = %s WHERE id = %s""",
                         (first_user_id, turn_id),
                     )
-                count = sum(
-                    1 for rec in records
-                    if rec.get("role") in ("user", "assistant"))
                 cur.execute(
                     """UPDATE agent_sessions
                        SET message_count = message_count + %s,
                            updated_at = NOW()
                        WHERE id = %s""",
-                    (count, session_id),
+                    (inserted_count, session_id),
                 )
                 if first_user_content:
                     cur.execute(
@@ -1506,6 +1580,14 @@ class PostgreSQL:
 
     def cleanup_agent_cold_memory(self, now: datetime, message_days: int,
                                   tool_days: int) -> dict:
+        """Delete/clear cold rows past TTL and return affected IDs + blob refs.
+
+        Session ``agent_sessions.ttl_override_days`` overrides BOTH TTLs:
+        NULL uses ``tool_days`` for tool rows / reasoning and ``message_days``
+        for messages / turns; a positive value replaces both defaults;
+        ``0`` means forever (never expire). Blob refs are collected before
+        deletion so ColdStore can remove the objects afterwards.
+        """
         with self.get_conn() as conn:
             with conn.cursor() as cur:
                 cur.execute(
@@ -1590,6 +1672,13 @@ class PostgreSQL:
                 }
 
     def reconcile_interrupted_turns(self) -> int:
+        """Mark leftover ``running`` turns as ``interrupted``; return count.
+
+        Single-process / single-daemon assumption: called at daemon startup
+        to reconcile turns left running by a previous crash. Multiple
+        processes/daemons sharing one DB would also interrupt other live
+        workers' running turns.
+        """
         conn = self._pool.getconn()
         try:
             with conn.cursor() as cur:

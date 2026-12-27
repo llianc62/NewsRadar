@@ -474,11 +474,12 @@ async def test_completed_web_turn_cold_store_persists_user_row(tmp_path):
         def __init__(self):
             self.calls = []
 
-        def create_agent_turn(self, session_id, agent_id="0", user_id="owner"):
-            return 5
+        def begin_cold_turn(self, session_id, agent_id, user_id, record):
+            self.calls.append(("begin", session_id, agent_id, user_id, record))
+            return 5, 501
 
         def save_cold_turn(self, session_id, turn_id, agent_id, user_id, records):
-            self.calls.append((session_id, turn_id, agent_id, user_id, records))
+            self.calls.append(("save", session_id, turn_id, agent_id, user_id, records))
             return turn_id, list(range(len(records)))
 
     class _ColdBlob:
@@ -520,11 +521,15 @@ async def test_completed_web_turn_cold_store_persists_user_row(tmp_path):
                            running_mode="normal", app_state=state)
     await ct.task
 
-    assert len(cold_db.calls) == 1
-    session_id, _turn_id, agent_id, user_id, records = cold_db.calls[0]
-    assert (session_id, agent_id, user_id) == (
-        7, web_agent.DEFAULT_ASSISTANT_ID, "owner")
-    assert records[0]["role"] == "user" and records[0]["content"] == "hi"
+    begin_call, save_call = cold_db.calls
+    assert begin_call[0] == "begin"
+    assert begin_call[1:4] == (7, web_agent.DEFAULT_ASSISTANT_ID, "owner")
+    assert begin_call[4]["role"] == "user"
+    assert begin_call[4]["content"] == "hi"
+    assert save_call[0] == "save"
+    assert save_call[1] == 7 and save_call[2] == 5
+    assert save_call[3] == web_agent.DEFAULT_ASSISTANT_ID
+    assert [r["role"] for r in save_call[5]] == ["assistant"]
     assert db.saved == []
 
 

@@ -95,9 +95,34 @@ def test_save_cold_turn_inserts_turn_and_messages(pg_agent):
     assert any(1 in c[0][1] for c in session_updates)
 
 
+def test_begin_cold_turn_persists_user_in_same_transaction(pg_agent):
+    cur = _cursor(pg_agent)
+    cur.fetchone.side_effect = [[10], [101]]
+    turn_id, msg_id = pg_agent.begin_cold_turn(7, "a1", "owner", {
+        "role": "user", "content": "hello", "content_ref": None,
+        "tool_calls": None, "tool_call_id": None, "tool_name": None,
+        "reasoning": None, "reasoning_ref": None, "token_count": 1,
+        "redacted": True, "model_version": "",
+    })
+    assert (turn_id, msg_id) == (10, 101)
+    sqls = " ".join(str(c[0][0]) for c in cur.execute.call_args_list if c[0])
+    assert "INSERT INTO agent_turns" in sqls
+    assert "INSERT INTO agent_messages" in sqls
+    assert "UPDATE agent_turns" in sqls and "user_message_id" in sqls
+    assert "message_count = message_count + 1" in sqls
+    assert "SET title = LEFT" in sqls
+    msg_inserts = [
+        c for c in cur.execute.call_args_list
+        if c[0] and "INSERT INTO agent_messages" in str(c[0][0])
+    ]
+    assert len(msg_inserts) == 1
+    assert msg_inserts[0][0][1][2] == "user"
+    assert msg_inserts[0][0][1][3] == "hello"
+
+
 def test_save_cold_turn_reuses_turn_id(pg_agent):
     cur = _cursor(pg_agent)
-    cur.fetchone.side_effect = [[101]]
+    cur.fetchone.side_effect = [["running", None], [101]]
     turn_id, ids = pg_agent.save_cold_turn(1, 9, "0", "owner", [
         {"role": "assistant", "content": "a", "content_ref": None,
          "tool_calls": None, "tool_call_id": None, "tool_name": None,
@@ -107,7 +132,56 @@ def test_save_cold_turn_reuses_turn_id(pg_agent):
     assert turn_id == 9 and ids == [101]
     sqls = " ".join(str(c[0][0]) for c in cur.execute.call_args_list if c[0])
     assert "INSERT INTO agent_turns" not in sqls
+    assert "SELECT state, user_message_id" in sqls
+    assert "FOR UPDATE" in sqls
     assert "state = 'completed'" in sqls
+
+
+def test_save_cold_turn_is_idempotent_after_completed(pg_agent):
+    cur = _cursor(pg_agent)
+    cur.fetchone.side_effect = [["running", None], [201], ["completed", 55]]
+    recs = [{
+        "role": "assistant", "content": "a", "content_ref": None,
+        "tool_calls": None, "tool_call_id": None, "tool_name": None,
+        "reasoning": None, "reasoning_ref": None, "token_count": 1,
+        "redacted": True, "model_version": "",
+    }]
+    assert pg_agent.save_cold_turn(7, 9, "0", "owner", recs) == (9, [201])
+    assert pg_agent.save_cold_turn(7, 9, "0", "owner", recs) == (9, [])
+    sqls = [str(c[0][0]) for c in cur.execute.call_args_list if c[0]]
+    assert len([s for s in sqls if "INSERT INTO agent_messages" in s]) == 1
+    assert len([s for s in sqls if "SET state = 'completed'" in s]) == 1
+
+
+def test_save_cold_turn_skips_user_when_turn_already_has_one(pg_agent):
+    cur = _cursor(pg_agent)
+    cur.fetchone.side_effect = [["running", 55], [201]]
+    user_rec = {
+        "role": "user", "content": "q", "content_ref": None,
+        "tool_calls": None, "tool_call_id": None, "tool_name": None,
+        "reasoning": None, "reasoning_ref": None, "token_count": 1,
+        "redacted": True, "model_version": "",
+    }
+    assistant_rec = {
+        "role": "assistant", "content": "a", "content_ref": None,
+        "tool_calls": None, "tool_call_id": None, "tool_name": None,
+        "reasoning": None, "reasoning_ref": None, "token_count": 1,
+        "redacted": True, "model_version": "",
+    }
+    turn_id, ids = pg_agent.save_cold_turn(
+        7, 9, "0", "owner", [user_rec, assistant_rec])
+    assert turn_id == 9 and ids == [201]
+    inserts = [
+        c for c in cur.execute.call_args_list
+        if c[0] and "INSERT INTO agent_messages" in str(c[0][0])
+    ]
+    assert len(inserts) == 1
+    assert inserts[0][0][1][2] == "assistant"
+    session_updates = [
+        c for c in cur.execute.call_args_list
+        if c[0] and "UPDATE agent_sessions" in str(c[0][0])
+    ]
+    assert session_updates and 1 in session_updates[0][0][1]
 
 
 def test_get_cold_messages_filters_and_returns_full_fields(pg_agent):

@@ -129,6 +129,7 @@ class Context:
     step_count: int = 0
     turn_id: int | None = None
     turn_start_index: int = 0
+    turn_user_message_id: int | None = None
 
     # ── token 状态 ─────────────────────────────
     total_input_tokens: int = 0

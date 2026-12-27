@@ -230,6 +230,7 @@ class ShortTermMemory(Memory):
                 ctx, ctx.messages[start:])
             ctx.turn_start_index = len(ctx.messages)
             ctx.turn_id = None
+            ctx.turn_user_message_id = None
             return written
         if not ctx.session_id or not self._db:
             return 0
