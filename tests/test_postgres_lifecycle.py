@@ -90,6 +90,8 @@ class TestInitSchema:
             [False],   # migration 011: unique constraint not yet added
             [False],   # migration 011: extract cursor not yet seeded
             [True],    # migration 012: image_origins table exists
+            ["bigint"],  # migration 013: agent_messages.id already bigint
+            [False],   # migration 013: no legacy rows missing turn_id
         ]
 
         pg_unconnected.init_schema()
@@ -119,6 +121,8 @@ class TestInitSchema:
             [True],   # migration 011: unique constraint already exists
             [True],   # migration 011: extract cursor already seeded
             [True],   # migration 012: image_origins table exists
+            ["bigint"],  # migration 013: agent_messages.id already bigint
+            [False],   # migration 013: no legacy rows missing turn_id
         ]
 
         pg_unconnected.init_schema()
@@ -130,7 +134,9 @@ class TestInitSchema:
         # + memory_extract_cursor（记忆提炼游标）
         # + news_distilled + news_embeddings（新闻提炼派生层）
         # + agent_usage + agent_context_events（观测基线）
-        assert len(ddl_calls) == 11
+        # + agent_turns（冷记忆轮次）
+        assert len(ddl_calls) == 12
+        assert any("agent_turns" in s for s in ddl_calls)
         assert any("memory_extract_cursor" in s for s in ddl_calls)
         assert any("agent_sessions" in s for s in ddl_calls)
         assert any("agent_messages" in s for s in ddl_calls)
@@ -167,6 +173,8 @@ class TestRunMigrations:
             [True],   # migration 011: unique constraint already exists
             [True],   # migration 011: extract cursor already seeded
             [True],   # migration 012: image_origins table exists
+            ["bigint"],  # migration 013: agent_messages.id already bigint
+            [False],   # migration 013: no legacy rows missing turn_id
         ]
         return mock_cursor
 
@@ -174,7 +182,7 @@ class TestRunMigrations:
     def test_migration_012_creates_image_origins_when_missing(self, pg_unconnected):
         mock_cur = self._setup_pg_for_migration(pg_unconnected, True, True)
         side = list(mock_cur.fetchone.side_effect)
-        side[-1] = [False]
+        side[11] = [False]  # migration 012 response (before migration 013 pair)
         mock_cur.fetchone.side_effect = side
         pg_unconnected._run_migrations()
         executes = [str(c[0][0]) for c in mock_cur.execute.call_args_list]
@@ -246,6 +254,11 @@ class TestRunMigrations:
         mock_cur2.fetchone.side_effect = [
             [True], [True], [True], [True], ["jsonb"], [False], [True],
             [True], [True], [True], [True], [True],
+            ["bigint"], [False],
+        ]
+        mock_cur2.fetchall.return_value = [
+            ("agent_messages_role_check",
+             "CHECK (role IN ('user', 'assistant', 'tool'))"),
         ]
         pg_unconnected._pool.getconn.return_value.cursor.return_value.__enter__.return_value = mock_cur2
 

@@ -633,6 +633,153 @@ class PostgreSQL:
                     conn.commit()
                     print("[DB] Migration complete: image_origins table created.")
 
+                # Migration 013: P0 cold-memory schema (idempotent).
+                cur.execute(
+                    """SELECT data_type
+                       FROM information_schema.columns
+                       WHERE table_schema = 'public'
+                         AND table_name = 'agent_messages'
+                         AND column_name = 'id'"""
+                )
+                id_type_row = cur.fetchone()
+                if id_type_row and id_type_row[0] != "bigint":
+                    print("[DB] Migrating: widening agent_messages.id to BIGINT...")
+                    cur.execute(
+                        "ALTER TABLE agent_messages ALTER COLUMN id TYPE BIGINT")
+                    cur.execute(
+                        "ALTER SEQUENCE agent_messages_id_seq AS BIGINT")
+                    conn.commit()
+                    print("[DB] Migration complete: agent_messages.id is BIGINT.")
+
+                cur.execute(
+                    """SELECT conname, pg_get_constraintdef(oid)
+                       FROM pg_constraint
+                       WHERE conrelid = 'agent_messages'::regclass
+                         AND contype = 'c'"""
+                )
+                constraints = cur.fetchall() or []
+                has_tool_role = any(
+                    "'tool'" in (definition or "")
+                    and "role" in (definition or "")
+                    for _, definition in constraints
+                )
+                if not has_tool_role:
+                    for conname, definition in constraints:
+                        if ("role" in (definition or "")
+                                and "'user'" in (definition or "")
+                                and "'assistant'" in (definition or "")):
+                            safe_name = str(conname).replace('"', '""')
+                            cur.execute(
+                                f'ALTER TABLE agent_messages '
+                                f'DROP CONSTRAINT IF EXISTS "{safe_name}"')
+                    cur.execute(
+                        """ALTER TABLE agent_messages
+                           ADD CONSTRAINT agent_messages_role_check
+                           CHECK (role IN ('user', 'assistant', 'tool'))"""
+                    )
+                    conn.commit()
+
+                cur.execute(
+                    """ALTER TABLE agent_sessions
+                       ADD COLUMN IF NOT EXISTS user_id TEXT NOT NULL DEFAULT 'owner',
+                       ADD COLUMN IF NOT EXISTS ttl_override_days INTEGER,
+                       ADD COLUMN IF NOT EXISTS owner_agent_id TEXT NOT NULL DEFAULT '0'"""
+                )
+                cur.execute(
+                    """ALTER TABLE agent_messages
+                       ADD COLUMN IF NOT EXISTS turn_id BIGINT,
+                       ADD COLUMN IF NOT EXISTS user_id TEXT NOT NULL DEFAULT 'owner',
+                       ADD COLUMN IF NOT EXISTS content_ref TEXT,
+                       ADD COLUMN IF NOT EXISTS tool_calls JSONB,
+                       ADD COLUMN IF NOT EXISTS tool_call_id TEXT,
+                       ADD COLUMN IF NOT EXISTS tool_name TEXT,
+                       ADD COLUMN IF NOT EXISTS reasoning TEXT,
+                       ADD COLUMN IF NOT EXISTS reasoning_ref TEXT,
+                       ADD COLUMN IF NOT EXISTS token_count INTEGER NOT NULL DEFAULT 0,
+                       ADD COLUMN IF NOT EXISTS redacted BOOLEAN NOT NULL DEFAULT false"""
+                )
+                cur.execute(
+                    """ALTER TABLE agent_usage
+                       ADD COLUMN IF NOT EXISTS turn_id BIGINT,
+                       ADD COLUMN IF NOT EXISTS agent_id TEXT NOT NULL DEFAULT '0',
+                       ADD COLUMN IF NOT EXISTS user_id TEXT NOT NULL DEFAULT 'owner'"""
+                )
+                cur.execute(
+                    """ALTER TABLE agent_context_events
+                       ADD COLUMN IF NOT EXISTS turn_id BIGINT,
+                       ADD COLUMN IF NOT EXISTS agent_id TEXT NOT NULL DEFAULT '0',
+                       ADD COLUMN IF NOT EXISTS user_id TEXT NOT NULL DEFAULT 'owner'"""
+                )
+
+                # Backfill legacy messages into completed turns (only if any
+                # row still lacks turn_id; safe to re-run after partial runs).
+                cur.execute(
+                    "SELECT EXISTS (SELECT 1 FROM agent_messages WHERE turn_id IS NULL)")
+                has_unassigned = cur.fetchone()
+                if has_unassigned and has_unassigned[0]:
+                    cur.execute(
+                        """SELECT id, session_id, role, agent_id, user_id,
+                                  content, created_at
+                           FROM agent_messages
+                           WHERE turn_id IS NULL
+                           ORDER BY session_id, id"""
+                    )
+                    legacy_rows = cur.fetchall() or []
+                    groups: list[dict] = []
+                    current: dict | None = None
+                    for row in legacy_rows:
+                        msg_id, session_id, role = row[0], row[1], row[2]
+                        agent_id = row[3] if len(row) > 3 and row[3] else "0"
+                        user_id = row[4] if len(row) > 4 and row[4] else "owner"
+                        created_at = row[6] if len(row) > 6 else None
+                        if (current is None or role == "user"
+                                or session_id != current["session_id"]):
+                            current = {
+                                "session_id": session_id,
+                                "agent_id": agent_id,
+                                "user_id": user_id,
+                                "ids": [],
+                                "user_message_id": None,
+                                "started_at": created_at,
+                                "ended_at": created_at,
+                            }
+                            groups.append(current)
+                        current["ids"].append(msg_id)
+                        if role == "user" and current["user_message_id"] is None:
+                            current["user_message_id"] = msg_id
+                        current["ended_at"] = created_at
+                    for group in groups:
+                        cur.execute(
+                            """INSERT INTO agent_turns
+                               (session_id, user_id, agent_id, user_message_id,
+                                state, started_at, ended_at)
+                               VALUES (%s, %s, %s, %s, 'completed',
+                                       COALESCE(%s, NOW()), %s)
+                               RETURNING id""",
+                            (group["session_id"], group["user_id"],
+                             group["agent_id"], group["user_message_id"],
+                             group["started_at"], group["ended_at"]),
+                        )
+                        turn_id = cur.fetchone()[0]
+                        cur.execute(
+                            "UPDATE agent_messages SET turn_id = %s WHERE id = ANY(%s)",
+                            (turn_id, group["ids"]),
+                        )
+                    conn.commit()
+
+                for statement in (
+                    """CREATE INDEX IF NOT EXISTS idx_agent_messages_session_id
+                       ON agent_messages(session_id, id)""",
+                    """CREATE INDEX IF NOT EXISTS idx_agent_messages_turn
+                       ON agent_messages(turn_id)""",
+                    """CREATE INDEX IF NOT EXISTS idx_agent_messages_user_session
+                       ON agent_messages(user_id, session_id)""",
+                    """CREATE INDEX IF NOT EXISTS idx_agent_turns_session
+                       ON agent_turns(session_id, id)""",
+                ):
+                    cur.execute(statement)
+                conn.commit()
+
         finally:
             self._pool.putconn(conn)
 
@@ -647,23 +794,67 @@ class PostgreSQL:
                         title TEXT NOT NULL DEFAULT '新会话',
                         message_count INTEGER DEFAULT 0,
                         created_at TIMESTAMPTZ DEFAULT NOW(),
-                        updated_at TIMESTAMPTZ DEFAULT NOW()
+                        updated_at TIMESTAMPTZ DEFAULT NOW(),
+                        user_id TEXT NOT NULL DEFAULT 'owner',
+                        ttl_override_days INTEGER,
+                        owner_agent_id TEXT NOT NULL DEFAULT '0'
                     );
                 """)
                 cur.execute("""
                     CREATE TABLE IF NOT EXISTS agent_messages (
-                        id SERIAL PRIMARY KEY,
+                        id BIGSERIAL PRIMARY KEY,
                         session_id INTEGER NOT NULL REFERENCES agent_sessions(id) ON DELETE CASCADE,
-                        role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
+                        role TEXT NOT NULL CONSTRAINT agent_messages_role_check
+                            CHECK (role IN ('user', 'assistant', 'tool')),
                         agent_id TEXT NOT NULL DEFAULT '0',
                         model_version TEXT NOT NULL DEFAULT '',
-                        content TEXT NOT NULL,
-                        created_at TIMESTAMPTZ DEFAULT NOW()
+                        content TEXT NOT NULL DEFAULT '',
+                        created_at TIMESTAMPTZ DEFAULT NOW(),
+                        turn_id BIGINT,
+                        user_id TEXT NOT NULL DEFAULT 'owner',
+                        content_ref TEXT,
+                        tool_calls JSONB,
+                        tool_call_id TEXT,
+                        tool_name TEXT,
+                        reasoning TEXT,
+                        reasoning_ref TEXT,
+                        token_count INTEGER NOT NULL DEFAULT 0,
+                        redacted BOOLEAN NOT NULL DEFAULT false
                     );
                 """)
                 cur.execute("""
                     CREATE INDEX IF NOT EXISTS idx_agent_messages_session
                         ON agent_messages(session_id, created_at);
+                """)
+                cur.execute("""
+                    CREATE INDEX IF NOT EXISTS idx_agent_messages_session_id
+                        ON agent_messages(session_id, id);
+                """)
+                cur.execute("""
+                    CREATE INDEX IF NOT EXISTS idx_agent_messages_turn
+                        ON agent_messages(turn_id);
+                """)
+                cur.execute("""
+                    CREATE INDEX IF NOT EXISTS idx_agent_messages_user_session
+                        ON agent_messages(user_id, session_id);
+                """)
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS agent_turns (
+                        id BIGSERIAL PRIMARY KEY,
+                        session_id INTEGER NOT NULL REFERENCES agent_sessions(id) ON DELETE CASCADE,
+                        user_id TEXT NOT NULL DEFAULT 'owner',
+                        agent_id TEXT NOT NULL DEFAULT '0',
+                        user_message_id BIGINT,
+                        state TEXT NOT NULL DEFAULT 'running'
+                            CONSTRAINT agent_turns_state_check
+                            CHECK (state IN ('running', 'completed', 'interrupted', 'error', 'dirty')),
+                        started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        ended_at TIMESTAMPTZ
+                    );
+                """)
+                cur.execute("""
+                    CREATE INDEX IF NOT EXISTS idx_agent_turns_session
+                        ON agent_turns(session_id, id);
                 """)
                 cur.execute("""
                     CREATE TABLE IF NOT EXISTS agent_memories (
@@ -699,6 +890,9 @@ class PostgreSQL:
                     CREATE TABLE IF NOT EXISTS agent_usage (
                         id BIGSERIAL PRIMARY KEY,
                         session_id TEXT NOT NULL DEFAULT '',
+                        turn_id BIGINT,
+                        agent_id TEXT NOT NULL DEFAULT '0',
+                        user_id TEXT NOT NULL DEFAULT 'owner',
                         model TEXT NOT NULL DEFAULT '',
                         purpose TEXT NOT NULL DEFAULT 'chat',
                         prompt_tokens INTEGER NOT NULL DEFAULT 0,
@@ -722,6 +916,9 @@ class PostgreSQL:
                     CREATE TABLE IF NOT EXISTS agent_context_events (
                         id BIGSERIAL PRIMARY KEY,
                         session_id TEXT NOT NULL DEFAULT '',
+                        turn_id BIGINT,
+                        agent_id TEXT NOT NULL DEFAULT '0',
+                        user_id TEXT NOT NULL DEFAULT 'owner',
                         event TEXT NOT NULL,
                         tokens INTEGER NOT NULL DEFAULT 0,
                         latency_ms INTEGER NOT NULL DEFAULT 0,

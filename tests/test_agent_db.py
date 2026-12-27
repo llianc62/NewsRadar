@@ -366,3 +366,100 @@ class TestRecordAgentContextEvent:
         assert getattr(params[4], "adapted", params[4]) == {
             "phase": "trigger", "summarize_calls": 1,
         }
+
+class TestColdMemorySchema:
+    """P0 schema: agent_turns, BIGINT ids, cold columns and idempotent migration."""
+
+    _MIGRATION_PREFIX = [
+        [True], [True], [True], [True], ["jsonb"], [False], [False],
+        [True], [True], [True], [True], [True],
+    ]
+
+    def _run(self, pg_agent, tail_fetchone, fetchall_side_effect=None):
+        mock_cursor = pg_agent._pool.getconn.return_value.cursor.return_value.__enter__.return_value
+        mock_cursor.fetchone.side_effect = self._MIGRATION_PREFIX + tail_fetchone
+        if fetchall_side_effect is not None:
+            mock_cursor.fetchall.side_effect = fetchall_side_effect
+        pg_agent._run_migrations()
+        return mock_cursor
+
+    def test_init_agent_schema_creates_turns_and_cold_columns(self, pg_agent):
+        mock_cursor = pg_agent._pool.getconn.return_value.cursor.return_value.__enter__.return_value
+        pg_agent._init_agent_schema()
+        executes = [str(c[0][0]) for c in mock_cursor.execute.call_args_list if c[0]]
+        joined = "\n".join(executes)
+        assert "CREATE TABLE IF NOT EXISTS agent_turns" in joined
+        msg_ddl = next(s for s in executes if "CREATE TABLE IF NOT EXISTS agent_messages" in s)
+        assert "id BIGSERIAL PRIMARY KEY" in msg_ddl
+        assert "role IN ('user', 'assistant', 'tool')" in msg_ddl
+        for col in ("turn_id", "user_id", "content_ref", "tool_calls",
+                    "tool_call_id", "tool_name", "reasoning", "reasoning_ref",
+                    "token_count", "redacted"):
+            assert col in msg_ddl
+        sess_ddl = next(s for s in executes if "CREATE TABLE IF NOT EXISTS agent_sessions" in s)
+        for col in ("user_id", "ttl_override_days", "owner_agent_id"):
+            assert col in sess_ddl
+        usage_ddl = next(s for s in executes if "CREATE TABLE IF NOT EXISTS agent_usage" in s)
+        assert "turn_id" in usage_ddl and "agent_id" in usage_ddl and "user_id" in usage_ddl
+        event_ddl = next(s for s in executes if "CREATE TABLE IF NOT EXISTS agent_context_events" in s)
+        assert "turn_id" in event_ddl and "agent_id" in event_ddl and "user_id" in event_ddl
+
+    def test_migration_013_alters_legacy_schema(self, pg_agent):
+        mock_cursor = self._run(pg_agent, [["integer"], [False]])
+        executes = [str(c[0][0]) for c in mock_cursor.execute.call_args_list]
+        joined = "\n".join(executes)
+        assert "ALTER TABLE agent_messages ALTER COLUMN id TYPE BIGINT" in joined
+        assert "ALTER SEQUENCE agent_messages_id_seq AS BIGINT" in joined
+        assert "ADD CONSTRAINT agent_messages_role_check" in joined
+        assert "role IN ('user', 'assistant', 'tool')" in joined
+        for col in ("user_id", "ttl_override_days", "owner_agent_id"):
+            assert col in joined
+        for col in ("turn_id", "content_ref", "tool_calls", "tool_call_id",
+                    "tool_name", "reasoning", "reasoning_ref", "token_count",
+                    "redacted"):
+            assert col in joined
+        assert "ALTER TABLE agent_usage" in joined
+        assert "ALTER TABLE agent_context_events" in joined
+
+    def test_migration_013_skips_id_alter_when_already_bigint(self, pg_agent):
+        mock_cursor = self._run(pg_agent, [["bigint"], [False]])
+        executes = [str(c[0][0]) for c in mock_cursor.execute.call_args_list]
+        assert not any("ALTER COLUMN id TYPE BIGINT" in s for s in executes)
+
+    def test_migration_013_drops_old_role_constraint(self, pg_agent):
+        mock_cursor = self._run(
+            pg_agent, [["bigint"], [False]],
+            fetchall_side_effect=[
+                [],  # migration 010: agent_memories columns
+                [("agent_messages_role_check", "CHECK (role IN ('user', 'assistant'))")],
+            ],
+        )
+        executes = [str(c[0][0]) for c in mock_cursor.execute.call_args_list]
+        assert any("DROP CONSTRAINT" in s and "agent_messages_role_check" in s
+                   for s in executes)
+        assert any("ADD CONSTRAINT agent_messages_role_check" in s for s in executes)
+
+    def test_migration_013_backfills_legacy_turns(self, pg_agent):
+        legacy = [
+            (1, 7, "user", "a1", "owner", "q1", None),
+            (2, 7, "assistant", "a1", "owner", "a1", None),
+            (3, 8, "user", "a2", "owner", "q2", None),
+        ]
+        mock_cursor = self._run(
+            pg_agent, [["bigint"], [True], [501], [502]],
+            fetchall_side_effect=[
+                [],
+                [("agent_messages_role_check",
+                  "CHECK (role IN ('user', 'assistant', 'tool'))")],
+                legacy,
+            ],
+        )
+        calls = mock_cursor.execute.call_args_list
+        sqls = [str(c[0][0]) for c in calls if c[0]]
+        inserts = [s for s in sqls if "INSERT INTO agent_turns" in s]
+        assert len(inserts) == 2
+        assert all("'completed'" in s or "%s" in s for s in inserts)
+        updates = [c for c in calls if c[0] and "UPDATE agent_messages SET turn_id" in str(c[0][0])]
+        assert len(updates) == 2
+        assert updates[0][0][1] == (501, [1, 2])
+        assert updates[1][0][1] == (502, [3])
