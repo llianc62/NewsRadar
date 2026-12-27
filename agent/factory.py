@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING
 import yaml
 
 from .agent import DefaultAgent
+from .context import ActiveContext, BudgetConfig, Compactor, TokenCounter
 from .executor import ReActExecutor
 from .facts import FactService
 from .retrieval import RetrievalService
@@ -83,6 +84,42 @@ def _build_summarizer(hub: ModelHub):
         # 空结果原样返回(不做 or old_summary 兜底),让 compress 能检测到
         # 空摘要进而不推进水位,避免静默丢轮。
         return _chunk_text(ai)
+    return summarize
+
+
+def _build_block_summarizer(hub: ModelHub):
+    """P2 block summarizer: ``summarize(text, max_tokens) -> str``.
+
+    Distinct from the legacy ``_build_summarizer`` (kept intact for
+    compatibility/tests). Records summarize usage through the current
+    observer context when one is bound by the Compactor.
+    """
+    async def summarize(text: str, max_tokens: int | None = None) -> str:
+        messages = [
+            {"role": "system", "content":
+                "你是对话历史摘要助手。把给定阶段压缩成结构化中文摘要，"
+                "保留阶段目标、关键结论与决策、重要约束/状态、未决事项与冷记忆索引；"
+                "不要寒暄，不要编造。"},
+            {"role": "user", "content": text},
+        ]
+        started = time.monotonic()
+        kwargs: dict = {"messages": messages}
+        if max_tokens is not None:
+            kwargs["max_tokens"] = int(max_tokens)
+        ai = await hub.get("default").chat(**kwargs)
+        ctx = current_ctx.get()
+        if ctx is not None and getattr(ctx, "observer", None) is not None:
+            try:
+                await ctx.observer.record_usage(
+                    ctx, purpose="summarize",
+                    model=hub.get_model_version("default") or "default",
+                    usage=extract_usage(ai),
+                    latency_ms=int((time.monotonic() - started) * 1000),
+                )
+            except Exception as e:
+                logger.warning("agent observation failed: %s", e)
+        return _chunk_text(ai)
+
     return summarize
 
 
@@ -226,6 +263,20 @@ class AgentFactory:
         self._main_task_specs: list = []  # start() 解析并缓存，rebuild 不重读文件
         self._task_runners: list = []
         self._runner_tasks: list[asyncio.Task] = []
+        # P2 layered context: budget, active view, async compactor.
+        self._observer = UsageObserver(db)
+        self.budget = BudgetConfig.from_config(
+            {"context": self._context_config,
+             "agent": {"models": self._models_config}})
+        self.token_counter = TokenCounter()
+        self.active_context = ActiveContext(
+            db, self.budget, self.token_counter)
+        self.compactor = Compactor(
+            db, self.budget,
+            _build_block_summarizer(ModelHub(self._models_config)),
+            self.active_context, self.token_counter,
+            observer=self._observer,
+        )
         # 记忆/知识库共用的 embedding 客户端（无 key 时为 None → 词面兜底）
         self._embedding_client = self._build_embedding_client()
         # retrieval 独立门控：embedding_enabled=false 时即使有知识库 key 也不启用
@@ -341,6 +392,7 @@ class AgentFactory:
         gather 会等到超时。子进程由 daemon 的 supervisor 负责。
         """
         await self.memory_extractor.stop_timer()
+        await self.compactor.close()
         clients, self._mcp_clients = self._mcp_clients, []
         for client in clients:
             try:

@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import math
+import time
 from dataclasses import dataclass
 from typing import Any
 
-from .data import _render_turn
+from .data import Context, _render_turn, current_ctx
 from .observability import estimate_tokens
 
 logger = logging.getLogger("agent.context")
@@ -723,3 +725,477 @@ class ActiveContext:
         messages = self.token_counter.estimate_messages(
             list(getattr(ctx, "messages", []) or []))
         return max(self.budget.fixed_overhead_tokens, system) + facts + messages
+
+
+# ═════════════════════════════════════════════════════════════════
+# Compactor — raw -> compressed -> merged -> evicted state machine
+# ═════════════════════════════════════════════════════════════════
+
+_SUMMARIZER_VERSION = "p2-block-v1"
+
+_BLOCK_PROMPT = """阶段内容:
+{text}
+
+请输出简洁的结构化中文摘要，覆盖：阶段目标、关键结论与决策、重要约束/状态、未决事项、冷记忆索引（session_id 与 message_id 范围）。不要寒暄或冗余细节。"""
+
+_BLOCK_PROMPT_SHORT = """阶段内容:
+{text}
+
+用更短的中文要点输出：目标、结论/决策、约束、未决事项、索引。"""
+
+_MERGE_PROMPT = """阶段摘要集合:
+{text}
+
+合并为一段简洁的结构化中文摘要，保留阶段目标、结论/决策、约束、未决事项与冷记忆索引。"""
+
+_MERGE_PROMPT_SHORT = """阶段摘要集合:
+{text}
+
+输出更短的中文要点合并摘要：目标、结论、约束、未决项与索引。"""
+
+
+def _truncate_to_tokens(text: str, max_tokens: int,
+                        counter: TokenCounter) -> str:
+    if counter.estimate_text(text) <= max_tokens:
+        return text
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if counter.estimate_text(text[:mid]) <= max_tokens:
+            lo = mid
+        else:
+            hi = mid - 1
+    return text[:lo].rstrip()
+
+
+class Compactor:
+    """Per-session single-flight block compaction with bounded summary calls."""
+
+    def __init__(self, db, budget: BudgetConfig, summarize,
+                 active_context: ActiveContext,
+                 token_counter: TokenCounter | None = None,
+                 observer=None):
+        self._db = db
+        self.budget = budget
+        self._summarize = summarize
+        self._active_context = active_context
+        self.token_counter = token_counter or TokenCounter()
+        self._observer = observer
+        self._locks: dict[str, asyncio.Lock] = {}
+        self._tasks: dict[str, asyncio.Task] = {}
+        self.last_fallback: str | None = None
+
+    # ── scheduling ──────────────────────────────────────────────
+
+    def maybe_schedule(self, ctx: Any) -> bool:
+        if not getattr(ctx, "persist", True) or self._db is None:
+            return False
+        sid = _parse_session_id(getattr(ctx, "session_id", ""))
+        if sid is None:
+            return False
+        key = str(sid)
+        existing = self._tasks.get(key)
+        if existing is not None and not existing.done():
+            return False
+        last = int(getattr(ctx, "last_input_tokens", 0) or 0)
+        if last <= 0:
+            if self._active_context is not None:
+                est = self._active_context.estimate_input_tokens_sync(ctx)
+            else:
+                est = int(getattr(ctx, "total_input_tokens", 0) or 0)
+            if est < self.budget.trigger_tokens:
+                return False
+        elif last < self.budget.trigger_tokens:
+            return False
+        try:
+            task = asyncio.create_task(
+                self.run_compaction(
+                    key, user_id=str(getattr(ctx, "user_id", "") or "owner"),
+                    trigger="auto", current_ctx=ctx),
+                name=f"context-compact-{key}")
+        except RuntimeError:
+            return False
+        self._tasks[key] = task
+
+        def _done(t: asyncio.Task) -> None:
+            try:
+                exc = t.exception()
+            except asyncio.CancelledError:
+                return
+            except Exception:  # noqa: BLE001
+                return
+            if exc is not None:
+                logger.warning("background compaction failed for %s: %s",
+                               key, exc)
+
+        task.add_done_callback(_done)
+        return True
+
+    @staticmethod
+    def _task_succeeded(task: asyncio.Task) -> bool:
+        try:
+            exc = task.exception()
+        except asyncio.CancelledError:
+            return False
+        except Exception:  # noqa: BLE001
+            return False
+        if exc is not None:
+            return False
+        try:
+            res = task.result()
+        except Exception:  # noqa: BLE001
+            return False
+        return not (isinstance(res, dict) and res.get("error"))
+
+    async def await_pending(self, session_id: str,
+                            timeout: float = 30.0) -> bool:
+        key = str(session_id)
+        task = self._tasks.get(key)
+        if task is None:
+            self.last_fallback = None
+            return True
+        if task.done():
+            ok = self._task_succeeded(task)
+            self.last_fallback = None if ok else "sync"
+            return ok
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
+        except asyncio.TimeoutError:
+            self.last_fallback = "sync"
+            return False
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001
+            self.last_fallback = "sync"
+            return False
+        ok = self._task_succeeded(task)
+        self.last_fallback = None if ok else "sync"
+        return ok
+
+    async def close(self) -> None:
+        tasks = list(self._tasks.values())
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._tasks.clear()
+
+    async def manual_compact(self, session_id: str,
+                             user_id: str = "owner") -> dict:
+        key = str(session_id)
+        task = self._tasks.get(key)
+        if task is not None and not task.done():
+            try:
+                await asyncio.shield(task)
+            except Exception:  # noqa: BLE001 - proceed to manual pass
+                pass
+        return await self.run_compaction(
+            key, user_id=user_id, trigger="manual")
+
+    # ── helpers ─────────────────────────────────────────────────
+
+    @staticmethod
+    def _parse_sid(value: Any) -> int | None:
+        return _parse_session_id(value)
+
+    def _event_ctx(self, sid: int, user_id: str) -> Context:
+        return Context(
+            session_id=str(sid), user_id=user_id or "owner",
+            agent_id="0", persist=True, observer=self._observer)
+
+    async def _record_event(self, sid: int, user_id: str, event: str, *,
+                            tokens: int = 0, latency_ms: int = 0,
+                            detail: dict | None = None) -> None:
+        if self._observer is None:
+            return
+        try:
+            await self._observer.record_event(
+                self._event_ctx(sid, user_id), event,
+                tokens=tokens, latency_ms=latency_ms, detail=detail or {})
+        except Exception as e:  # noqa: BLE001
+            logger.warning("agent observation failed: %s", e)
+
+    def _accepts_max_tokens(self) -> bool:
+        if self._summarize is None:
+            return False
+        try:
+            sig = inspect.signature(self._summarize)
+        except (TypeError, ValueError):
+            return True
+        for param in sig.parameters.values():
+            if param.name == "max_tokens" or param.kind == param.VAR_KEYWORD:
+                return True
+        return False
+
+    async def _call_summarize(self, prompt: str, sid: int, user_id: str,
+                              max_tokens: int) -> str:
+        if self._summarize is None:
+            raise RuntimeError("no block summarizer configured")
+        ctx = self._event_ctx(sid, user_id)
+        token = current_ctx.set(ctx)
+        try:
+            if self._accepts_max_tokens():
+                out = await self._summarize(prompt, max_tokens=max_tokens)
+            else:
+                out = await self._summarize(prompt)
+        finally:
+            current_ctx.reset(token)
+        return str(out or "").strip()
+
+    async def _summarize_text(self, text: str, sid: int, user_id: str, *,
+                              merge: bool = False) -> str:
+        cap = self.budget.summary_max_tokens
+        template = _MERGE_PROMPT if merge else _BLOCK_PROMPT
+        short_template = _MERGE_PROMPT_SHORT if merge else _BLOCK_PROMPT_SHORT
+        last = ""
+        for attempt in range(2):
+            prompt = (short_template if attempt else template).format(text=text)
+            out = await self._call_summarize(prompt, sid, user_id, cap)
+            last = out
+            if not out:
+                if attempt == 0:
+                    continue
+                raise RuntimeError("empty summary")
+            if self.token_counter.estimate_text(out) > cap:
+                if attempt == 0:
+                    continue
+                truncated = _truncate_to_tokens(out, cap, self.token_counter)
+                logger.warning(
+                    "block summary over cap %d, truncated (session=%s)",
+                    cap, sid)
+                return truncated
+            return out
+        return last
+
+    async def _list_blocks(self, sid: int, user_id: str) -> list[dict]:
+        fn = getattr(self._db, "list_context_blocks", None)
+        if fn is None:
+            return []
+        try:
+            rows = await asyncio.to_thread(fn, sid, user_id, active_only=True)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("compactor list blocks failed: %s", e)
+            return []
+        return [r for r in _as_rows(rows) if isinstance(r, dict)]
+
+    async def _estimate(self, sid: int, user_id: str,
+                        current_ctx: Any) -> int:
+        if current_ctx is not None and self._active_context is not None:
+            try:
+                return await self._active_context.estimate_input_tokens(
+                    current_ctx)
+            except Exception as e:  # noqa: BLE001
+                logger.warning("compactor estimate failed: %s", e)
+        blocks = await self._list_blocks(sid, user_id)
+        total = self.budget.fixed_overhead_tokens
+        for block in blocks:
+            tc = _int_or_none(block.get("token_count")) or 0
+            if tc <= 0:
+                tc = self.token_counter.estimate_text(
+                    str(block.get("summary") or ""))
+            total += tc
+        return total
+
+    def _merge_candidate(self, blocks: list[dict]) -> tuple[
+            list[dict] | None, int]:
+        need = self.budget.summary_merge_min_blocks
+        max_depth = self.budget.summary_merge_max_depth
+        ordered = sorted(blocks, key=lambda b: (
+            _int_or_none(b.get("ordinal")) or 0,
+            _int_or_none(b.get("block_id")) or 0))
+        if len(ordered) < need:
+            return None, 0
+        candidates = ordered[:need]
+        if any(str(c.get("state")) == "raw" for c in candidates):
+            return None, 0
+        if any((_int_or_none(c.get("merge_depth")) or 0) >= max_depth
+               for c in candidates):
+            return None, 0
+        new_depth = max(
+            (_int_or_none(c.get("merge_depth")) or 0)
+            for c in candidates) + 1
+        if new_depth > max_depth:
+            return None, 0
+        return candidates, new_depth
+
+    # ── main pass ───────────────────────────────────────────────
+
+    async def run_compaction(self, session_id: str, *,
+                             user_id: str = "owner",
+                             trigger: str = "auto",
+                             current_ctx: Any = None) -> dict:
+        result = {
+            "triggered": False, "summarized": 0, "merged": 0,
+            "evicted": 0, "error": None,
+        }
+        sid = self._parse_sid(session_id)
+        if sid is None or self._db is None:
+            return result
+        result["triggered"] = True
+        key = str(sid)
+        lock = self._locks.setdefault(key, asyncio.Lock())
+        started = time.monotonic()
+        llm_calls = 0
+        error: str | None = None
+        async with lock:
+            blocks = await self._list_blocks(sid, user_id)
+            try:
+                while True:
+                    est = await self._estimate(sid, user_id, current_ctx)
+                    blocks = await self._list_blocks(sid, user_id)
+                    raw = [b for b in blocks
+                           if str(b.get("state")) == "raw"]
+                    can_llm = (llm_calls < self.budget.max_blocks_per_compaction)
+                    if raw and can_llm and (
+                            est > self.budget.target_tokens
+                            or trigger == "manual"):
+                        oldest = min(raw, key=lambda b: (
+                            _int_or_none(b.get("ordinal")) or 0,
+                            _int_or_none(b.get("block_id")) or 0))
+                        text = str(oldest.get("summary") or "")
+                        try:
+                            summary = await self._summarize_text(
+                                text, sid, user_id)
+                        except Exception as e:  # noqa: BLE001
+                            error = str(e) or e.__class__.__name__
+                            await self._record_event(
+                                sid, user_id, "compaction_failed",
+                                tokens=est,
+                                latency_ms=int((time.monotonic() - started) * 1000),
+                                detail={
+                                    "trigger": trigger,
+                                    "block_id": oldest.get("block_id"),
+                                    "stage": "summarize",
+                                    "error": error[:500],
+                                })
+                            break
+                        updated = await asyncio.to_thread(
+                            self._db.update_context_block_summary,
+                            int(oldest["block_id"]), summary,
+                            self.token_counter.estimate_text(summary),
+                            _SUMMARIZER_VERSION)
+                        if not updated:
+                            error = "update_context_block_summary rejected"
+                            break
+                        result["summarized"] += 1
+                        llm_calls += 1
+                        continue
+
+                    if est <= self.budget.target_tokens:
+                        break
+                    active_raw = [b for b in blocks
+                                  if str(b.get("state")) == "raw"]
+                    if active_raw:
+                        # unsummarized raw blocks remain; never merge/evict past them
+                        break
+                    candidate, new_depth = self._merge_candidate(blocks)
+                    if candidate is not None and can_llm:
+                        text = "\n\n".join(
+                            f"[block {c.get('block_id')}] {c.get('summary') or ''}"
+                            for c in candidate)
+                        try:
+                            summary = await self._summarize_text(
+                                text, sid, user_id, merge=True)
+                        except Exception as e:  # noqa: BLE001
+                            error = str(e) or e.__class__.__name__
+                            await self._record_event(
+                                sid, user_id, "compaction_failed",
+                                tokens=est,
+                                latency_ms=int((time.monotonic() - started) * 1000),
+                                detail={
+                                    "trigger": trigger, "stage": "merge",
+                                    "error": error[:500],
+                                })
+                            break
+                        source_ids = [int(c["block_id"]) for c in candidate]
+                        await asyncio.to_thread(
+                            self._db.merge_context_blocks,
+                            sid, user_id, source_ids, summary,
+                            self.token_counter.estimate_text(summary),
+                            _SUMMARIZER_VERSION, new_depth,
+                            max_depth=self.budget.summary_merge_max_depth)
+                        result["merged"] += 1
+                        llm_calls += 1
+                        continue
+                    # no raw, no merge possible and still over target -> evict oldest
+                    if not blocks:
+                        break
+                    oldest = min(blocks, key=lambda b: (
+                        _int_or_none(b.get("ordinal")) or 0,
+                        _int_or_none(b.get("block_id")) or 0))
+                    evicted = await asyncio.to_thread(
+                        self._db.evict_context_block, int(oldest["block_id"]))
+                    if not evicted:
+                        break
+                    result["evicted"] += 1
+                    continue
+            except Exception as e:  # noqa: BLE001 - never break conversation
+                error = str(e) or e.__class__.__name__
+                logger.warning("compaction pass failed (session=%s): %s",
+                               sid, e)
+            result["error"] = error
+            await self._record_event(
+                sid, user_id, "compaction",
+                tokens=await self._estimate(sid, user_id, current_ctx),
+                latency_ms=int((time.monotonic() - started) * 1000),
+                detail={
+                    "trigger": trigger,
+                    "summarized": result["summarized"],
+                    "merged": result["merged"],
+                    "evicted": result["evicted"],
+                    "llm_calls": llm_calls,
+                    "error": error[:500] if error else None,
+                })
+        return result
+
+    async def rebuild_summary(self, block_id: int,
+                              user_id: str = "owner") -> dict:
+        if self._db is None:
+            return {"rebuilt": False, "block_id": block_id,
+                    "error": "no db"}
+        get_block = getattr(self._db, "get_context_block", None)
+        block = await asyncio.to_thread(get_block, block_id) if get_block else None
+        if not block:
+            return {"rebuilt": False, "block_id": block_id,
+                    "error": "block not found"}
+        sid = _parse_session_id(block.get("session_id")) or 0
+        text = str(block.get("summary") or "")
+        get_msgs = getattr(self._db, "get_context_block_messages", None)
+        if get_msgs is not None:
+            try:
+                rows = _as_rows(await asyncio.to_thread(get_msgs, block_id))
+                if rows:
+                    parts = []
+                    for row in rows:
+                        if not isinstance(row, dict):
+                            continue
+                        if row.get("role") == "user":
+                            parts.append(f"用户: {row.get('content') or ''}")
+                        elif (row.get("role") == "assistant"
+                              and not row.get("tool_calls")
+                              and row.get("content")):
+                            parts.append(f"助手: {row.get('content')}")
+                    if parts:
+                        text = "\n".join(parts)
+            except Exception as e:  # noqa: BLE001
+                logger.warning("rebuild summary load messages failed: %s", e)
+        try:
+            summary = await self._summarize_text(text, sid, user_id)
+        except Exception as e:  # noqa: BLE001
+            return {"rebuilt": False, "block_id": block_id,
+                    "error": str(e) or e.__class__.__name__}
+        replace = getattr(self._db, "replace_context_block_summary", None)
+        updated = False
+        if replace is not None:
+            updated = await asyncio.to_thread(
+                replace, block_id, summary,
+                self.token_counter.estimate_text(summary),
+                _SUMMARIZER_VERSION)
+        elif "update_context_block_summary" in dir(self._db):
+            updated = await asyncio.to_thread(
+                self._db.update_context_block_summary, block_id, summary,
+                self.token_counter.estimate_text(summary),
+                _SUMMARIZER_VERSION)
+        return {"rebuilt": bool(updated), "block_id": block_id,
+                "summary": summary, "error": None}
