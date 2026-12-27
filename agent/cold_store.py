@@ -325,7 +325,8 @@ class ColdStore:
                     "cold blob delete failed (ref=%s): %s", ref, exc)
         await asyncio.to_thread(
             self._delete_outbox_for_session, session_id)
-        await asyncio.to_thread(self._db.delete_agent_session, session_id)
+        return await asyncio.to_thread(
+            self._db.delete_agent_session, session_id)
 
     async def cleanup_expired(self, now: datetime | None = None) -> dict:
         if self._db is None:
