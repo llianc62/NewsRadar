@@ -1,0 +1,182 @@
+"""P0 cold-memory DB methods in storage/postgres.py."""
+import datetime
+from unittest.mock import MagicMock
+
+import pytest
+
+from storage.postgres import PostgreSQL
+from tests.conftest_db import capture_sql
+
+
+@pytest.fixture
+def pg_agent():
+    pg = PostgreSQL({
+        "host": "localhost", "port": 5432, "database": "test",
+        "user": "test", "password": "test",
+    })
+    pg._pool = MagicMock()
+    mock_conn = MagicMock()
+    mock_cursor = MagicMock()
+    pg._pool.getconn.return_value = mock_conn
+    mock_conn.cursor.return_value.__enter__.return_value = mock_cursor
+    mock_cursor.fetchone.return_value = None
+    mock_cursor.fetchall.return_value = []
+    return pg
+
+
+def _cursor(pg_agent):
+    return pg_agent._pool.getconn.return_value.cursor.return_value.__enter__.return_value
+
+
+def test_get_agent_messages_filters_user_and_assistant(pg_agent):
+    pg_agent.get_agent_messages(1)
+    sql, _ = capture_sql(_cursor(pg_agent))
+    assert "role IN ('user', 'assistant')" in sql
+
+
+def test_get_session_messages_since_filters_user_and_assistant(pg_agent):
+    pg_agent.get_session_messages_since(7, 100)
+    sql, _ = capture_sql(_cursor(pg_agent))
+    assert "role IN ('user', 'assistant')" in sql
+
+
+def test_get_sessions_with_new_messages_filters_user_and_assistant(pg_agent):
+    pg_agent.get_sessions_with_new_messages()
+    sql, _ = capture_sql(_cursor(pg_agent))
+    assert "role IN ('user', 'assistant')" in sql
+
+
+def test_create_agent_turn_returns_id(pg_agent):
+    cur = _cursor(pg_agent)
+    cur.fetchone.return_value = [10]
+    turn_id = pg_agent.create_agent_turn(1, "agent-1", "owner")
+    assert turn_id == 10
+    sql, params = capture_sql(cur)
+    assert "INSERT INTO agent_turns" in sql
+    assert "running" in sql
+    assert params[:3] == (1, "agent-1", "owner")
+
+
+def test_set_agent_turn_state_validates_and_updates(pg_agent):
+    cur = _cursor(pg_agent)
+    pg_agent.set_agent_turn_state(10, "dirty")
+    sql, params = capture_sql(cur)
+    assert "UPDATE agent_turns" in sql and "state = %s" in sql
+    assert "dirty" in params
+    with pytest.raises(ValueError):
+        pg_agent.set_agent_turn_state(10, "bogus")
+
+
+def test_save_cold_turn_inserts_turn_and_messages(pg_agent):
+    cur = _cursor(pg_agent)
+    cur.fetchone.side_effect = [[10], [101], [102]]
+    turn_id, ids = pg_agent.save_cold_turn(1, None, "0", "owner", [
+        {"role": "user", "content": "q", "content_ref": None,
+         "tool_calls": None, "tool_call_id": None, "tool_name": None,
+         "reasoning": None, "reasoning_ref": None, "token_count": 1,
+         "redacted": True, "model_version": ""},
+        {"role": "tool", "content": "r", "content_ref": None,
+         "tool_calls": None, "tool_call_id": "tc1", "tool_name": "search_news",
+         "reasoning": None, "reasoning_ref": None, "token_count": 1,
+         "redacted": True, "model_version": ""},
+    ])
+    assert turn_id == 10 and ids == [101, 102]
+    sqls = " ".join(str(c[0][0]) for c in cur.execute.call_args_list if c[0])
+    assert "INSERT INTO agent_turns" in sqls
+    assert "INSERT INTO agent_messages" in sqls
+    assert "UPDATE agent_sessions" in sqls
+    assert "state = 'completed'" in sqls
+    # message_count only counts user/assistant (one of the two rows)
+    session_updates = [
+        c for c in cur.execute.call_args_list
+        if c[0] and "UPDATE agent_sessions" in str(c[0][0])
+    ]
+    assert session_updates
+    assert any(1 in c[0][1] for c in session_updates)
+
+
+def test_save_cold_turn_reuses_turn_id(pg_agent):
+    cur = _cursor(pg_agent)
+    cur.fetchone.side_effect = [[101]]
+    turn_id, ids = pg_agent.save_cold_turn(1, 9, "0", "owner", [
+        {"role": "assistant", "content": "a", "content_ref": None,
+         "tool_calls": None, "tool_call_id": None, "tool_name": None,
+         "reasoning": None, "reasoning_ref": None, "token_count": 1,
+         "redacted": True, "model_version": ""},
+    ])
+    assert turn_id == 9 and ids == [101]
+    sqls = " ".join(str(c[0][0]) for c in cur.execute.call_args_list if c[0])
+    assert "INSERT INTO agent_turns" not in sqls
+    assert "state = 'completed'" in sqls
+
+
+def test_get_cold_messages_filters_and_returns_full_fields(pg_agent):
+    cur = _cursor(pg_agent)
+    now = datetime.datetime(2026, 12, 27, 12, 0, 0)
+    cur.fetchall.return_value = [
+        (7, 1, 10, "tool", "0", "owner", "", "preview", "ref",
+         {"name": "t"}, "tc1", "t", None, None, 5, True, now),
+    ]
+    rows = pg_agent.get_cold_messages(
+        1, after_id=3, limit=10, roles=("tool", "user"))
+    sql, params = capture_sql(cur)
+    assert "role = ANY(%s)" in sql
+    assert "id > %s" in sql
+    assert "LIMIT %s" in sql
+    assert "ORDER BY id ASC" in sql
+    assert rows[0]["role"] == "tool" and rows[0]["content_ref"] == "ref"
+    assert rows[0]["token_count"] == 5 and rows[0]["redacted"] is True
+    assert params[0] == 1
+
+
+def test_get_session_blob_refs_unions_content_and_reasoning(pg_agent):
+    cur = _cursor(pg_agent)
+    cur.fetchall.return_value = [("ref1",), ("ref2",)]
+    refs = pg_agent.get_session_blob_refs(7)
+    assert refs == ["ref1", "ref2"]
+    sql, params = capture_sql(cur)
+    assert "content_ref" in sql and "reasoning_ref" in sql
+    assert params == (7, 7)
+
+
+def test_cleanup_agent_cold_memory_returns_ids_and_blob_refs(pg_agent):
+    cur = _cursor(pg_agent)
+    cur.fetchall.side_effect = [
+        [(11, "tool-content-ref", None)],
+        [(21, "reasoning-ref")],
+        [(31, "old-content-ref", "old-reasoning-ref")],
+    ]
+    now = datetime.datetime(2026, 12, 27, tzinfo=datetime.timezone.utc)
+    result = pg_agent.cleanup_agent_cold_memory(now, 365, 90)
+    assert result["deleted_message_ids"] == [11, 31]
+    assert result["cleared_reasoning_message_ids"] == [21]
+    assert result["blob_refs"] == [
+        "tool-content-ref", "reasoning-ref",
+        "old-content-ref", "old-reasoning-ref",
+    ]
+    sqls = [str(c[0][0]) for c in cur.execute.call_args_list if c[0]]
+    joined = "\n".join(sqls)
+    assert "ttl_override_days" in joined
+    assert "DELETE FROM agent_messages" in joined
+    assert "SET reasoning = NULL" in joined
+    assert "DELETE FROM agent_turns" in joined
+
+
+def test_reconcile_interrupted_turns_marks_only_running(pg_agent):
+    cur = _cursor(pg_agent)
+    cur.rowcount = 2
+    assert pg_agent.reconcile_interrupted_turns() == 2
+    sql, _ = capture_sql(cur)
+    assert "UPDATE agent_turns" in sql
+    assert "state = 'interrupted'" in sql
+    assert "WHERE state = 'running'" in sql
+
+
+def test_delete_agent_session_deletes_session_memories(pg_agent):
+    cur = _cursor(pg_agent)
+    cur.rowcount = 1
+    assert pg_agent.delete_agent_session(7) is True
+    sqls = [str(c[0][0]) for c in cur.execute.call_args_list if c[0]]
+    assert any("DELETE FROM agent_memories WHERE session_id = %s" in s
+               for s in sqls)
+    assert any("DELETE FROM agent_sessions WHERE id = %s" in s for s in sqls)

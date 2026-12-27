@@ -169,8 +169,16 @@ class TestSaveAgentMessage:
         assert len(count_updates) == 1
 
     def test_raises_valueerror_for_invalid_role(self, pg_agent):
-        with pytest.raises(ValueError, match="role must be 'user' or 'assistant'"):
+        with pytest.raises(ValueError, match="role must be 'user', 'assistant' or 'tool'"):
             pg_agent.save_agent_message(1, "admin", "content")
+
+    def test_tool_message_does_not_increment_message_count_or_title(self, pg_agent):
+        mock_cursor = pg_agent._pool.getconn.return_value.cursor.return_value.__enter__.return_value
+        mock_cursor.fetchone.return_value = [1]
+        pg_agent.save_agent_message(1, "tool", "tool output")
+        executes = [str(c[0][0]) for c in mock_cursor.execute.call_args_list if c[0]]
+        assert not any("message_count = message_count + 1" in s for s in executes)
+        assert not any("SET title = LEFT" in s for s in executes)
 
     def test_raises_valueerror_for_empty_content(self, pg_agent):
         with pytest.raises(ValueError, match="content must not be empty"):
@@ -349,6 +357,8 @@ class TestRecordAgentUsage:
         assert params[6] == 456
         assert getattr(params[7], "adapted", params[7]) == {"system": 100, "total": 1200}
         assert params[8] is False
+        assert "turn_id" in sql and "agent_id" in sql and "user_id" in sql
+        assert params[9:] == (None, "0", "owner")
 
 
 class TestRecordAgentContextEvent:
@@ -366,6 +376,8 @@ class TestRecordAgentContextEvent:
         assert getattr(params[4], "adapted", params[4]) == {
             "phase": "trigger", "summarize_calls": 1,
         }
+        assert "turn_id" in sql and "agent_id" in sql and "user_id" in sql
+        assert params[5:] == (None, "0", "owner")
 
 class TestColdMemorySchema:
     """P0 schema: agent_turns, BIGINT ids, cold columns and idempotent migration."""

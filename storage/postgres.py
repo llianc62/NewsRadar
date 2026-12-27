@@ -1088,10 +1088,14 @@ class PostgreSQL:
             self._pool.putconn(conn)
 
     def delete_agent_session(self, session_id: int) -> bool:
-        """删除会话及其消息（CASCADE）。返回是否成功删除。"""
+        """删除会话及其消息（CASCADE）与旧 agent_memories 行。返回是否成功删除。"""
         conn = self._pool.getconn()
         try:
             with conn.cursor() as cur:
+                cur.execute(
+                    "DELETE FROM agent_memories WHERE session_id = %s",
+                    (str(session_id),),
+                )
                 cur.execute(
                     "DELETE FROM agent_sessions WHERE id = %s",
                     (session_id,),
@@ -1179,6 +1183,7 @@ class PostgreSQL:
                         """SELECT id, session_id, role, agent_id, model_version, content, created_at
                            FROM agent_messages
                            WHERE session_id = %s
+                             AND role IN ('user', 'assistant')
                            ORDER BY created_at ASC""",
                         (session_id,),
                     )
@@ -1189,6 +1194,7 @@ class PostgreSQL:
                                SELECT id, session_id, role, agent_id, model_version, content, created_at
                                FROM agent_messages
                                WHERE session_id = %s
+                                 AND role IN ('user', 'assistant')
                                ORDER BY created_at DESC
                                LIMIT %s
                            ) t
@@ -1217,8 +1223,9 @@ class PostgreSQL:
             agent_id: 智能体 ID（0 = 默认助手）。
             model_version: 模型版本字符串，如 "deepseek-v4-pro"。
         """
-        if role not in ("user", "assistant"):
-            raise ValueError(f"role must be 'user' or 'assistant', got {role!r}")
+        if role not in ("user", "assistant", "tool"):
+            raise ValueError(
+                f"role must be 'user', 'assistant' or 'tool', got {role!r}")
         if not content or not content.strip():
             raise ValueError("content must not be empty")
         if session_id < 1:
@@ -1232,13 +1239,14 @@ class PostgreSQL:
                     (session_id, role, content, agent_id, model_version),
                 )
                 msg_id = cur.fetchone()[0]
-                cur.execute(
-                    """UPDATE agent_sessions
-                       SET message_count = message_count + 1,
-                           updated_at = NOW()
-                       WHERE id = %s""",
-                    (session_id,),
-                )
+                if role in ("user", "assistant"):
+                    cur.execute(
+                        """UPDATE agent_sessions
+                           SET message_count = message_count + 1,
+                               updated_at = NOW()
+                           WHERE id = %s""",
+                        (session_id,),
+                    )
                 # 如果是首条用户消息，更新标题
                 # 使用默认标题作为哨兵，确保即使首条消息是 assistant 也能触发
                 if role == "user":
@@ -1260,6 +1268,9 @@ class PostgreSQL:
         cached_tokens: int = 0, latency_ms: int = 0,
         context_breakdown: dict | None = None,
         ephemeral: bool = False,
+        turn_id: int | None = None,
+        agent_id: str = "0",
+        user_id: str = "owner",
     ) -> int:
         conn = self._pool.getconn()
         try:
@@ -1267,12 +1278,14 @@ class PostgreSQL:
                 cur.execute(
                     """INSERT INTO agent_usage
                        (session_id, model, purpose, prompt_tokens, completion_tokens,
-                        cached_tokens, latency_ms, context_breakdown, ephemeral)
-                       VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        cached_tokens, latency_ms, context_breakdown, ephemeral,
+                        turn_id, agent_id, user_id)
+                       VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                        RETURNING id""",
                     (session_id, model, purpose, prompt_tokens, completion_tokens,
                      cached_tokens, latency_ms,
-                     psycopg2.extras.Json(context_breakdown or {}), ephemeral),
+                     psycopg2.extras.Json(context_breakdown or {}), ephemeral,
+                     turn_id, agent_id, user_id),
                 )
                 row_id = cur.fetchone()[0]
             conn.commit()
@@ -1284,21 +1297,308 @@ class PostgreSQL:
         self, session_id: str, event: str,
         tokens: int = 0, latency_ms: int = 0,
         detail: dict | None = None,
+        turn_id: int | None = None,
+        agent_id: str = "0",
+        user_id: str = "owner",
     ) -> int:
         conn = self._pool.getconn()
         try:
             with conn.cursor() as cur:
                 cur.execute(
                     """INSERT INTO agent_context_events
-                       (session_id, event, tokens, latency_ms, detail)
-                       VALUES (%s, %s, %s, %s, %s)
+                       (session_id, event, tokens, latency_ms, detail,
+                        turn_id, agent_id, user_id)
+                       VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
                        RETURNING id""",
                     (session_id, event, tokens, latency_ms,
-                     psycopg2.extras.Json(detail or {})),
+                     psycopg2.extras.Json(detail or {}),
+                     turn_id, agent_id, user_id),
                 )
                 row_id = cur.fetchone()[0]
             conn.commit()
             return row_id
+        finally:
+            self._pool.putconn(conn)
+
+    # ── Cold memory (P0) ────────────────────────────────────────────
+
+    _TURN_STATES = ("running", "completed", "interrupted", "error", "dirty")
+
+    def create_agent_turn(self, session_id: int, agent_id: str = "0",
+                          user_id: str = "owner") -> int:
+        conn = self._pool.getconn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """INSERT INTO agent_turns
+                       (session_id, agent_id, user_id, state)
+                       VALUES (%s, %s, %s, 'running')
+                       RETURNING id""",
+                    (session_id, agent_id, user_id),
+                )
+                turn_id = cur.fetchone()[0]
+            conn.commit()
+            return turn_id
+        finally:
+            self._pool.putconn(conn)
+
+    def set_agent_turn_state(self, turn_id: int, state: str,
+                             user_message_id: int | None = None) -> None:
+        if state not in self._TURN_STATES:
+            raise ValueError(f"invalid turn state: {state!r}")
+        conn = self._pool.getconn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """UPDATE agent_turns
+                       SET state = %s,
+                           user_message_id = COALESCE(%s, user_message_id),
+                           ended_at = CASE
+                               WHEN %s IN ('completed', 'interrupted', 'error')
+                               THEN NOW() ELSE ended_at END
+                       WHERE id = %s""",
+                    (state, user_message_id, state, turn_id),
+                )
+            conn.commit()
+        finally:
+            self._pool.putconn(conn)
+
+    def save_cold_turn(self, session_id: int, turn_id: int | None,
+                       agent_id: str, user_id: str,
+                       records: list[dict]) -> tuple[int, list[int]]:
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                if turn_id is None:
+                    cur.execute(
+                        """INSERT INTO agent_turns
+                           (session_id, user_id, agent_id, state)
+                           VALUES (%s, %s, %s, 'running')
+                           RETURNING id""",
+                        (session_id, user_id, agent_id),
+                    )
+                    turn_id = cur.fetchone()[0]
+                ids: list[int] = []
+                first_user_id: int | None = None
+                first_user_content = ""
+                for rec in records:
+                    role = rec.get("role", "user")
+                    content = rec.get("content") or ""
+                    tool_calls = rec.get("tool_calls")
+                    cur.execute(
+                        """INSERT INTO agent_messages
+                           (session_id, turn_id, role, content, content_ref,
+                            tool_calls, tool_call_id, tool_name, reasoning,
+                            reasoning_ref, token_count, redacted, agent_id,
+                            model_version, user_id)
+                           VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                                   %s, %s, %s, %s, %s)
+                           RETURNING id""",
+                        (
+                            session_id, turn_id, role, content,
+                            rec.get("content_ref"),
+                            (psycopg2.extras.Json(tool_calls)
+                             if tool_calls is not None else None),
+                            rec.get("tool_call_id"), rec.get("tool_name"),
+                            rec.get("reasoning"), rec.get("reasoning_ref"),
+                            int(rec.get("token_count") or 0),
+                            bool(rec.get("redacted", True)),
+                            rec.get("agent_id") or agent_id,
+                            rec.get("model_version") or "",
+                            rec.get("user_id") or user_id,
+                        ),
+                    )
+                    msg_id = cur.fetchone()[0]
+                    ids.append(msg_id)
+                    if role == "user" and first_user_id is None:
+                        first_user_id = msg_id
+                        first_user_content = content
+                if first_user_id is not None:
+                    cur.execute(
+                        """UPDATE agent_turns
+                           SET user_message_id = %s WHERE id = %s""",
+                        (first_user_id, turn_id),
+                    )
+                count = sum(
+                    1 for rec in records
+                    if rec.get("role") in ("user", "assistant"))
+                cur.execute(
+                    """UPDATE agent_sessions
+                       SET message_count = message_count + %s,
+                           updated_at = NOW()
+                       WHERE id = %s""",
+                    (count, session_id),
+                )
+                if first_user_content:
+                    cur.execute(
+                        """UPDATE agent_sessions
+                           SET title = LEFT(%s, 30)
+                           WHERE id = %s
+                             AND title = '新会话'""",
+                        (first_user_content, session_id),
+                    )
+                cur.execute(
+                    """UPDATE agent_turns
+                       SET state = 'completed', ended_at = NOW()
+                       WHERE id = %s""",
+                    (turn_id,),
+                )
+            return turn_id, ids
+
+    def get_cold_messages(
+        self, session_id: int, *, after_id: int | None = None,
+        limit: int | None = None, roles: tuple[str, ...] | None = None,
+    ) -> list[dict]:
+        sql = """SELECT id, session_id, turn_id, role, agent_id, user_id,
+                        model_version, content, content_ref, tool_calls,
+                        tool_call_id, tool_name, reasoning, reasoning_ref,
+                        token_count, redacted, created_at
+                 FROM agent_messages
+                 WHERE session_id = %s"""
+        params: list = [session_id]
+        if after_id is not None:
+            sql += " AND id > %s"
+            params.append(after_id)
+        if roles:
+            sql += " AND role = ANY(%s)"
+            params.append(list(roles))
+        sql += " ORDER BY id ASC"
+        if limit is not None:
+            sql += " LIMIT %s"
+            params.append(limit)
+        conn = self._pool.getconn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(sql, tuple(params))
+                rows = cur.fetchall()
+                return [
+                    {
+                        "id": r[0], "session_id": r[1], "turn_id": r[2],
+                        "role": r[3], "agent_id": r[4], "user_id": r[5],
+                        "model_version": r[6], "content": r[7],
+                        "content_ref": r[8], "tool_calls": r[9],
+                        "tool_call_id": r[10], "tool_name": r[11],
+                        "reasoning": r[12], "reasoning_ref": r[13],
+                        "token_count": r[14], "redacted": r[15],
+                        "created_at": r[16].isoformat() if r[16] else None,
+                    }
+                    for r in rows
+                ]
+        finally:
+            self._pool.putconn(conn)
+
+    def get_session_blob_refs(self, session_id: int) -> list[str]:
+        conn = self._pool.getconn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """SELECT content_ref FROM agent_messages
+                       WHERE session_id = %s
+                         AND content_ref IS NOT NULL AND content_ref != ''
+                       UNION
+                       SELECT reasoning_ref FROM agent_messages
+                       WHERE session_id = %s
+                         AND reasoning_ref IS NOT NULL AND reasoning_ref != ''""",
+                    (session_id, session_id),
+                )
+                return [r[0] for r in cur.fetchall()]
+        finally:
+            self._pool.putconn(conn)
+
+    def cleanup_agent_cold_memory(self, now: datetime, message_days: int,
+                                  tool_days: int) -> dict:
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """SELECT m.id, m.content_ref, m.reasoning_ref
+                       FROM agent_messages m
+                       JOIN agent_sessions s ON s.id = m.session_id
+                       WHERE m.role = 'tool'
+                         AND COALESCE(s.ttl_override_days, %s) > 0
+                         AND m.created_at < %s::timestamptz
+                             - (COALESCE(s.ttl_override_days, %s)
+                                * INTERVAL '1 day')""",
+                    (tool_days, now, tool_days),
+                )
+                tool_rows = cur.fetchall() or []
+                cur.execute(
+                    """SELECT m.id, m.reasoning_ref
+                       FROM agent_messages m
+                       JOIN agent_sessions s ON s.id = m.session_id
+                       WHERE m.role = 'assistant'
+                         AND (m.reasoning IS NOT NULL
+                              OR m.reasoning_ref IS NOT NULL)
+                         AND COALESCE(s.ttl_override_days, %s) > 0
+                         AND m.created_at < %s::timestamptz
+                             - (COALESCE(s.ttl_override_days, %s)
+                                * INTERVAL '1 day')""",
+                    (tool_days, now, tool_days),
+                )
+                reasoning_rows = cur.fetchall() or []
+                cur.execute(
+                    """SELECT m.id, m.content_ref, m.reasoning_ref
+                       FROM agent_messages m
+                       JOIN agent_sessions s ON s.id = m.session_id
+                       WHERE COALESCE(s.ttl_override_days, %s) > 0
+                         AND m.created_at < %s::timestamptz
+                             - (COALESCE(s.ttl_override_days, %s)
+                                * INTERVAL '1 day')""",
+                    (message_days, now, message_days),
+                )
+                old_rows = cur.fetchall() or []
+
+                refs: list[str] = []
+                for row in tool_rows:
+                    refs.extend(r for r in row[1:3] if r)
+                for row in reasoning_rows:
+                    if len(row) > 1 and row[1]:
+                        refs.append(row[1])
+                for row in old_rows:
+                    refs.extend(r for r in row[1:3] if r)
+                blob_refs = list(dict.fromkeys(refs))
+
+                deleted_ids = sorted(
+                    {r[0] for r in tool_rows} | {r[0] for r in old_rows})
+                deleted_set = set(deleted_ids)
+                cleared_ids = [
+                    r[0] for r in reasoning_rows if r[0] not in deleted_set]
+                if cleared_ids:
+                    cur.execute(
+                        """UPDATE agent_messages
+                           SET reasoning = NULL, reasoning_ref = NULL
+                           WHERE id = ANY(%s)""",
+                        (cleared_ids,),
+                    )
+                if deleted_ids:
+                    cur.execute(
+                        "DELETE FROM agent_messages WHERE id = ANY(%s)",
+                        (deleted_ids,),
+                    )
+                cur.execute(
+                    """DELETE FROM agent_turns t
+                       USING agent_sessions s
+                       WHERE t.session_id = s.id
+                         AND COALESCE(s.ttl_override_days, %s) > 0
+                         AND t.started_at < %s::timestamptz
+                             - (COALESCE(s.ttl_override_days, %s)
+                                * INTERVAL '1 day')""",
+                    (message_days, now, message_days),
+                )
+                return {
+                    "deleted_message_ids": deleted_ids,
+                    "cleared_reasoning_message_ids": cleared_ids,
+                    "blob_refs": blob_refs,
+                }
+
+    def reconcile_interrupted_turns(self) -> int:
+        conn = self._pool.getconn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """UPDATE agent_turns
+                       SET state = 'interrupted', ended_at = NOW()
+                       WHERE state = 'running'"""
+                )
+                return cur.rowcount
         finally:
             self._pool.putconn(conn)
 
@@ -1347,6 +1647,7 @@ class PostgreSQL:
                     """WITH latest AS (
                            SELECT session_id, MAX(id) AS max_id
                            FROM agent_messages
+                           WHERE role IN ('user', 'assistant')
                            GROUP BY session_id
                        )
                        SELECT l.session_id, l.max_id,
@@ -1377,6 +1678,7 @@ class PostgreSQL:
                     """SELECT id, session_id, role, agent_id, model_version, content, created_at
                        FROM agent_messages
                        WHERE session_id = %s AND id > %s
+                         AND role IN ('user', 'assistant')
                        ORDER BY id ASC
                        LIMIT %s""",
                     (session_id, after_id, limit),
