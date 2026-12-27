@@ -122,6 +122,10 @@ class Memory(ABC):
         默认 no-op;LongTerm 用于「相关记忆」跨会话检索。
         """
 
+    async def begin_turn(self, ctx: "Context", user_message) -> int | None:
+        """每轮开始前登记 turn（默认 no-op；冷记忆实现用）。"""
+        return None
+
 
 class NullMemory(Memory):
     """空记忆 -- 什么都不做,显式关闭记忆。"""
@@ -139,7 +143,8 @@ class ShortTermMemory(Memory):
     """
 
     def __init__(self, db, window_size: int = 20, agent_id: str = "0",
-                 mem_storage=None, embedding=None):
+                 mem_storage=None, embedding=None, cold_store=None,
+                 user_id: str = "owner"):
         if window_size < 1:
             raise ValueError("window_size must be >= 1")
         self._db = db
@@ -147,7 +152,17 @@ class ShortTermMemory(Memory):
         self._agent_id = agent_id
         self._mem_storage = mem_storage  # 默认助手:绑 USER_MEMORY_ID 的存储
         self._embedding = embedding      # 语义检索查询侧 embedding（可选）
+        self._cold_store = cold_store
+        self._user_id = user_id or "owner"
         self._saved_up_to = 0
+
+    @property
+    def agent_id(self) -> str:
+        return self._agent_id
+
+    @property
+    def user_id(self) -> str:
+        return self._user_id
 
     @staticmethod
     def _parse_session_id(session_id: str) -> int | None:
@@ -182,9 +197,15 @@ class ShortTermMemory(Memory):
             self._db.get_agent_messages, sid, None
         )
         ctx.messages = [
-            Message(role=m["role"], content=m["content"]) for m in msgs
+            Message(role=m["role"], content=m["content"])
+            for m in msgs if m.get("role") in ("user", "assistant")
         ]
         self._saved_up_to = len(ctx.messages)  # 已加载 = 已在库,建立基线
+
+    async def begin_turn(self, ctx, user_message) -> int | None:
+        if self._cold_store is None:
+            return None
+        return await self._cold_store.begin_turn(ctx, user_message)
 
     async def load_turn(self, ctx) -> None:
         """每轮补充「相关记忆」（范围仅全局画像，词面兜底）。"""
@@ -196,11 +217,20 @@ class ShortTermMemory(Memory):
         _apply_related_block(ctx, mems)
 
     async def save(self, ctx) -> int:
-        """增量落库:持久化 ``messages[_saved_up_to:]`` 中的新 assistant 回复。
+        """收尾落库。
 
-        user 由接口层落库、tool 消息与纯 tool_call(无内容)assistant
-        不入库,但水位照常推进(已核对)。返回新写入条数(0 = 无 delta)。
+        有 cold_store 时整轮（user/assistant/tool/reasoning）交 ColdStore 持久化；
+        无 cold_store 时保留旧的 assistant 增量水位逻辑。
         """
+        if self._cold_store is not None:
+            if not getattr(ctx, "persist", True):
+                return 0
+            start = getattr(ctx, "turn_start_index", 0)
+            written = await self._cold_store.flush_turn(
+                ctx, ctx.messages[start:])
+            ctx.turn_start_index = len(ctx.messages)
+            ctx.turn_id = None
+            return written
         if not ctx.session_id or not self._db:
             return 0
         sid = self._parse_session_id(ctx.session_id)
@@ -426,9 +456,11 @@ class LongTermMemory(ShortTermMemory):
     """
 
     def __init__(self, db, mem_storage, memory_id: str, window_size: int = 20,
-                 agent_id: str = "0", embedding=None):
+                 agent_id: str = "0", embedding=None, cold_store=None,
+                 user_id: str = "owner"):
         super().__init__(db, window_size, agent_id,
-                         mem_storage=mem_storage, embedding=embedding)
+                         mem_storage=mem_storage, embedding=embedding,
+                         cold_store=cold_store, user_id=user_id)
         self._memory_id = memory_id
 
     async def load(self, ctx):

@@ -1548,11 +1548,14 @@ async def test_compress_injects_summary_block_under_threshold():
 
 @pytest.mark.asyncio
 async def test_ctx_persist_flag_refreshed_on_reuse(monkeypatch):
-    """persist 经 chat_stream 透传；复用 ctx 时按本轮参数刷新，不继承上一轮。"""
+    """persist=False 用独立 ephemeral ctx；真人轮仍用常驻 ctx(persist=True)。"""
     agent = _make_agent(monkeypatch)
     [_ async for _ in agent.chat_stream("报告轮", session_id="1", persist=False)]
-    assert agent._ctx.persist is False
-    [_ async for _ in agent.chat_stream("真人轮", session_id="1")]   # 复用分支
-    assert agent._ctx.persist is True
-    await agent.activate("1")                                        # 重置 ctx 后回默认
+    assert agent._ctx is None
+    [_ async for _ in agent.chat_stream("真人轮", session_id="1")]
+    assert agent._ctx is not None and agent._ctx.persist is True
+    resident = agent._ctx
+    [_ async for _ in agent.chat_stream("再一轮", session_id="1")]
+    assert agent._ctx is resident and agent._ctx.persist is True
+    await agent.activate("1")
     assert agent._ctx.persist is True

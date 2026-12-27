@@ -260,3 +260,19 @@ async def test_budget_exhausted_still_backfills_cap_result():
 
     assert out == _CONTEXT_CAP_RESULT
     assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_execute_tool_keeps_raw_result_after_normalization():
+    """冷记忆用 raw_result 保留完整工具输出，LLM 视图仍按上限截断。"""
+    raw = "{" + '"items": [' + ",".join(
+        '{"title": "标题' + str(i) + '", "summary": "' + "长" * 100 + '"}' for i in range(300)
+    ) + "]}"  # > MAX_LEN JSON
+    executor = _executor(_tool("search_news", raw))
+    ctx = Context(last_input_tokens=0)
+    msg = await executor._execute_tool(
+        {"name": "search_news", "args": {}, "id": "c1"}, ctx, cap=200)
+    assert msg.tool_result.raw_result == raw
+    assert len(msg.tool_result.result) <= 200
+    assert "[截断" in msg.tool_result.result
+    assert msg.content == msg.tool_result.result

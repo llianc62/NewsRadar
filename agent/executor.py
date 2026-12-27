@@ -302,16 +302,24 @@ class ReActExecutor(Executor):
                 await self._knowledge.search(ctx)
             except Exception as e:
                 logger.warning("knowledge.search failed, degrade: %s", e)
+        ctx.turn_start_index = len(ctx.messages)
         ctx.messages.append(Message(role="user", content=ctx.user_input))
-        try:
-            await ctx.compress()
-        except Exception as e:
-            logger.warning("ctx.compress failed, degrade: %s", e)
-        # 每轮相关记忆检索(LongTerm 实现,其余 no-op)
-        try:
-            await self._memory.load_turn(ctx)
-        except Exception as e:
-            logger.warning("memory.load_turn failed, degrade: %s", e)
+        if getattr(ctx, "persist", True):
+            begin_turn = getattr(self._memory, "begin_turn", None)
+            if begin_turn is not None:
+                try:
+                    await begin_turn(ctx, ctx.messages[-1])
+                except Exception as e:
+                    logger.warning("memory.begin_turn failed, degrade: %s", e)
+            try:
+                await ctx.compress()
+            except Exception as e:
+                logger.warning("ctx.compress failed, degrade: %s", e)
+            # 每轮相关记忆检索(LongTerm 实现,其余 no-op)
+            try:
+                await self._memory.load_turn(ctx)
+            except Exception as e:
+                logger.warning("memory.load_turn failed, degrade: %s", e)
 
     # ── LLM 消息拼装 ───────────────────────────────────────────
 
@@ -475,6 +483,7 @@ class ReActExecutor(Executor):
             try:
                 raw = await self._exec_tool_with_policy(self._tools, name, args, ctx.running_mode)
                 tr.result = raw
+                tr.raw_result = raw
                 tr.success = True
                 break
             except Exception as e:
@@ -529,6 +538,8 @@ class ReActExecutor(Executor):
         ``memory.save`` 失败仅 log.warning,不影响已完成的返回值
         (spec 6.2 / 9.1 异常矩阵)。
         """
+        if not getattr(ctx, "persist", True):
+            return
         try:
             await self._memory.save(ctx)
         except Exception as e:

@@ -624,3 +624,101 @@ async def test_save_skips_write_but_advances_watermark():
     written = await mem.save(ctx)
     assert written == 1
     assert [c for _, _, c, _ in mem._db.saved] == ["真人回复"]  # 只写新增行，不补 delta
+
+
+# ── P0 cold-store delegation ─────────────────────────────────────
+
+
+class _RecordingColdStore:
+    def __init__(self):
+        self.begun = []
+        self.flushed = []
+
+    async def begin_turn(self, ctx, user_message):
+        self.begun.append((ctx, user_message))
+        ctx.turn_id = 77
+        return 77
+
+    async def flush_turn(self, ctx, messages):
+        self.flushed.append((ctx, list(messages)))
+        return len(messages)
+
+
+@pytest.mark.asyncio
+async def test_short_term_begin_turn_and_save_delegate_cold_store():
+    cold = _RecordingColdStore()
+    mem = ShortTermMemory(None, cold_store=cold, user_id="u1", agent_id="a1")
+    assert mem.agent_id == "a1" and mem.user_id == "u1"
+    ctx = Context(session_id="1", turn_start_index=0)
+    user_msg = Message(role="user", content="q")
+    assert await mem.begin_turn(ctx, user_msg) == 77
+    assert cold.begun == [(ctx, user_msg)]
+    ctx.messages = [user_msg, Message(role="assistant", content="a"),
+                    Message(role="tool", content="trunc")]
+    written = await mem.save(ctx)
+    assert written == 3
+    assert cold.flushed[0][1] == ctx.messages
+    assert ctx.turn_start_index == 3 and ctx.turn_id is None
+
+
+@pytest.mark.asyncio
+async def test_long_term_forwards_cold_store_and_user_id(mock_db, mock_mem_storage):
+    cold = _RecordingColdStore()
+    mem = LongTermMemory(mock_db, mock_mem_storage, memory_id="m1",
+                         agent_id="a1", cold_store=cold, user_id="u1")
+    assert mem.agent_id == "a1" and mem.user_id == "u1"
+    ctx = Context(session_id="1", turn_start_index=0,
+                  messages=[Message(role="user", content="q")])
+    assert await mem.save(ctx) == 1
+    assert cold.flushed[0][1] == ctx.messages
+
+
+@pytest.mark.asyncio
+async def test_short_term_load_filters_tool_rows(mock_db):
+    mock_db.get_agent_messages.return_value = [
+        {"role": "user", "content": "q"},
+        {"role": "tool", "content": "tool row"},
+        {"role": "assistant", "content": "a"},
+    ]
+    m = ShortTermMemory(mock_db)
+    ctx = Context(session_id="1")
+    await m.load(ctx)
+    assert [msg.role for msg in ctx.messages] == ["user", "assistant"]
+
+
+@pytest.mark.asyncio
+async def test_flush_turn_through_cold_store_writes_user_row_with_agent_id(tmp_path):
+    from agent.cold_store import ColdStore
+    from agent.redaction import Redactor
+
+    class _DB:
+        def __init__(self):
+            self.calls = []
+
+        def create_agent_turn(self, session_id, agent_id="0", user_id="owner"):
+            return 5
+
+        def save_cold_turn(self, session_id, turn_id, agent_id, user_id, records):
+            self.calls.append((session_id, turn_id, agent_id, user_id, records))
+            return turn_id, [1, 2]
+
+    class _Blob:
+        def save(self, data, path, content_type=""):
+            return path
+
+        def delete(self, path):
+            return True
+
+    db = _DB()
+    store = ColdStore(db, Redactor(), _Blob(), outbox_dir=str(tmp_path))
+    mem = LongTermMemory(None, mock_mem_storage, memory_id="role-1",
+                         agent_id="role-1", cold_store=store, user_id="owner")
+    ctx = Context(session_id="1", agent_id="role-1", user_id="owner",
+                  turn_start_index=0)
+    user_msg = Message(role="user", content="hello")
+    await mem.begin_turn(ctx, user_msg)
+    ctx.messages = [user_msg, Message(role="assistant", content="hi")]
+    await mem.save(ctx)
+    session_id, turn_id, agent_id, user_id, records = db.calls[0]
+    assert (session_id, turn_id, agent_id, user_id) == (1, 5, "role-1", "owner")
+    assert records[0]["role"] == "user" and records[0]["content"] == "hello"

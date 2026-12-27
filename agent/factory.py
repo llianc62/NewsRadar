@@ -190,9 +190,13 @@ class AgentFactory:
         compress_target: float = 0.5,
         min_window: int = 2,
         timezone: str | None = None,
+        cold_store=None,
+        user_id: str = "owner",
     ):
         self._models_config = models_config
         self._db = db
+        self.cold_store = cold_store
+        self._user_id = user_id or "owner"
         self._registry = registry if registry is not None else setup_builtin_tools()
         self._mcp_cfg = mcp_cfg
         self._mcp_weixin_cfg = mcp_weixin_cfg
@@ -247,6 +251,9 @@ class AgentFactory:
                 无 MCP 工具的 daemon(角色 agent 会因此退化成 DSML 纯文本)。
         """
         await asyncio.to_thread(self._seed_default_assistant)
+        if self.cold_store is not None:
+            await self.cold_store.replay_outbox()
+            await self.cold_store.reconcile_interrupted_turns()
         spec = parse_task_spec_file(_MAIN_TASK_SPEC_PATH, self._models_config)
         self._main_task_specs = [spec] if spec is not None else []
         for cfg, label in ((self._mcp_cfg, "MCP"),
@@ -383,11 +390,13 @@ class AgentFactory:
                 agent_id=defn.id or "0",
                 mem_storage=PgMemoryStorage(self._db, USER_MEMORY_ID),
                 embedding=self._embedding_client,
+                cold_store=self.cold_store, user_id=self._user_id,
             )
         return LongTermMemory(
             self._db, PgMemoryStorage(self._db, defn.id),
             memory_id=defn.id, window_size=self._window_size,
             agent_id=defn.id, embedding=self._embedding_client,
+            cold_store=self.cold_store, user_id=self._user_id,
         )
 
     def _full_prompt(self, defn: AgentDefinition) -> str:

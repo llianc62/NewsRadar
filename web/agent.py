@@ -236,20 +236,16 @@ async def _drive(
     model_name: str,
     *,
     default_lock: asyncio.Lock | None = None,
-    save_user: bool = False,
     running_mode: str = "normal",
 ) -> None:
     """泵 agent.chat_stream -- buffer 累积 + 广播给订阅者。
 
-    主会话时在任务内取 ``default_lock``（不阻塞 WS 收包）并把 user 落库
-    挪进锁内（防 activate 类写操作与落库劈叉）。其余语义同前:
-    先累积后广播;assistant 落库由 agent 内部 _finalize。
+    主会话时在任务内取 ``default_lock``（不阻塞 WS 收包）；
+    user/assistant/tool 落库由 agent 内部 ColdStore 路径负责。
     """
     try:
         if default_lock is not None:
             async with default_lock:
-                if save_user:
-                    await asyncio.to_thread(_save_user_message, sess, message)
                 agent.running_mode = running_mode
                 await _pump_stream(sess, ct, agent, message, session_id,
                                    model_name)
@@ -339,23 +335,6 @@ def _build_chat_agent(app_state) -> DefaultAgent:
     return app_state.agent_factory.build(default_assistant_definition())
 
 
-def _save_user_message(sess: ChatSession, message: str) -> None:
-    """接口层落库 user（同步，调用方决定时机：主会话在锁内）。失败降级。"""
-    if sess.db is None:
-        return
-    try:
-        key = sess.current_key or "chat"
-        # 默认助手已转正为固定 ID 的角色;存量 "0" 行仅历史遗留
-        agent_id = (
-            key[len("agent:"):] if key.startswith("agent:")
-            else DEFAULT_ASSISTANT_ID
-        )
-        sess.db.save_agent_message(sess.session_id, "user", message,
-                                   agent_id=agent_id)
-    except Exception as e:
-        print(f"[Agent] user 消息落库失败(降级): {e}")
-
-
 async def _start_chat(
     sess: ChatSession,
     message: str,
@@ -400,17 +379,13 @@ async def _start_chat(
 
     agent = sess.current_agent
 
-    if not is_main:
-        # 非主会话：接口层落库 user（接收即存）
-        await asyncio.to_thread(_save_user_message, sess, message)
-
     ct = ChatTask(session_id=sess.session_id)
     agent.executor._approval_callback = ct.request_approval
 
     ct.task = asyncio.create_task(_drive(
         sess, ct, agent, message, sess.session_id, model_name,
         default_lock=_default_lock(app_state) if is_main else None,
-        save_user=is_main, running_mode=running_mode,
+        running_mode=running_mode,
     ))
     sess.chat_task = ct
     return ct
@@ -534,10 +509,14 @@ async def create_session(request: Request, response: Response):
 async def delete_session(request: Request, session_id: int):
     """删除会话；删的是主会话则兜底重建（锁内，防与在跑轮竞态）。"""
     db = request.app.state.db
-    deleted = db.delete_agent_session(session_id)
+    factory = getattr(request.app.state, "agent_factory", None)
+    cold_store = getattr(factory, "cold_store", None) if factory else None
+    if cold_store is not None:
+        deleted = await cold_store.delete_session(session_id)
+    else:
+        deleted = db.delete_agent_session(session_id)
     if not deleted:
         return JSONResponse({"ok": False, "error": "会话不存在"}, status_code=404)
-    factory = getattr(request.app.state, "agent_factory", None)
     if (factory is not None and getattr(factory, "default_agent", None)
             and session_id == factory.default_session_id):
         # 主会话兜底（destroy + ensure/rebuild）持跨端锁：

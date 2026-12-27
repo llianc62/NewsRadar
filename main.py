@@ -25,8 +25,11 @@ from web.app import create_app
 from news.crawler import Crawler
 from news.downloader import HostChannelPolicy
 from agent.agent import ensure_default_agent
+from agent.cold_store import ColdStore
 from agent.factory import AgentFactory, load_base_prompt
 from agent.mcp.supervisor import MCPSupervisor
+from agent.redaction import Redactor
+from storage.files import LocalStorage, S3Storage
 from daemon import TaskScheduler
 from news.distill_batch import load_batch_config, register_batch_job
 
@@ -128,6 +131,44 @@ class NewsRadarDaemon:
 
     # ── Agent factory ────────────────────────────────────────────
 
+    def _build_cold_store(self) -> ColdStore:
+        storage_cfg = self.config.get("storage") or {}
+        resources = storage_cfg.get("resource") or {}
+        required = ("endpoint_url", "bucket_name",
+                    "access_key_id", "secret_access_key")
+        if all(resources.get(k) for k in required):
+            blob_storage = S3Storage(resources)
+        else:
+            local = storage_cfg.get("local") or {}
+            blob_storage = LocalStorage(local.get("data_path", "output"))
+        agent_cfg = self.config.get("agent") or {}
+        redaction_cfg = self.config.get("redaction") or {}
+        blob_cfg = self.config.get("blob") or {}
+        retention_cfg = self.config.get("retention") or {}
+        redactor = Redactor(
+            enabled=bool(redaction_cfg.get("enabled", True)),
+            extra_patterns=redaction_cfg.get("patterns") or [],
+        )
+        return ColdStore(
+            self.db, redactor, blob_storage,
+            outbox_dir=str(agent_cfg.get("cold_outbox_dir")
+                           or "data/agent_cold_outbox"),
+            blob_threshold_tokens=int(
+                blob_cfg.get("threshold_tokens", 8000)),
+            user_id=str(agent_cfg.get("user_id") or "owner"),
+            retention_message_days=int(
+                retention_cfg.get("message_days", 365)),
+            retention_tool_days=int(
+                retention_cfg.get("tool_reasoning_days", 90)),
+        )
+
+    async def _agent_cleanup_job(self) -> dict:
+        factory = getattr(self, "_agent_factory", None)
+        cold_store = getattr(factory, "cold_store", None)
+        if cold_store is None:
+            return {"skipped": True}
+        return await cold_store.cleanup_expired()
+
     async def _build_agent_factory(self, mcp_cfg: dict, base_prompt: str) -> AgentFactory:
         """构建 AgentFactory 并注册 MCP 工具。
 
@@ -135,6 +176,7 @@ class NewsRadarDaemon:
         重试耗尽)时先回收子进程再抛出,避免留下占住端口的孤儿。
         """
         agent_cfg = self.config["agent"]
+        cold_store = self._build_cold_store()
         try:
             agent_factory = AgentFactory(
                 agent_cfg["models"],
@@ -148,6 +190,8 @@ class NewsRadarDaemon:
                 compress_target=agent_cfg["compress_target"],
                 min_window=agent_cfg["min_window"],
                 timezone=self.config["app"]["timezone"],
+                cold_store=cold_store,
+                user_id=str(agent_cfg.get("user_id") or "owner"),
             )
             await agent_factory.start()
         except BaseException:
@@ -224,6 +268,7 @@ class NewsRadarDaemon:
 
         self._scheduler.register("Crawl", self._crawl_job, crawl_interval)
         self._scheduler.register("Sync", self._sync_job, sync_interval)
+        self._scheduler.register("AgentCleanup", self._agent_cleanup_job, 1440)
         image_interval = _image_update_interval(self.config)
         if image_interval is not None:
             self._scheduler.register(

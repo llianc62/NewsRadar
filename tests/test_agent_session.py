@@ -236,8 +236,10 @@ class _FakeAgent(_FakeAgentBase):
         self._tokens = tokens
         self.executor = _FakeExecutor()
         self.running_mode = "normal"
+        self.chat_calls = []
 
     async def chat_stream(self, message, session_id="", model_name=""):
+        self.chat_calls.append((message, session_id, model_name))
         for t in self._tokens:
             yield t
 
@@ -483,7 +485,9 @@ async def test_start_chat_builds_default_and_saves_user(monkeypatch):
     assert sess.current_agent is fake_agent
     assert sess.current_key == "chat"
     assert sess.agents["chat"] is fake_agent
-    assert db.saved == [(1, "user", "hello")]     # 接口层接收即存
+    # 接口层不再直接落库 user；由 agent 的 ColdStore/executor 按 turn 写
+    assert db.saved == []
+    assert fake_agent.chat_calls == [("hello", "1", "quick")]
     assert fake_agent.activate_calls == 1         # 构建后 activate
     assert ct.buffer == "hi"
     assert ct.done is True
@@ -506,7 +510,9 @@ async def test_start_chat_reuses_running_task(monkeypatch):
     ct2 = await _start_chat(sess, "hi2", model_name="quick",
                             running_mode="normal", app_state=_FakeAppState())
     assert ct1 is ct2
-    assert db.saved == [(3, "user", "hi")]        # 第二条未落库
+    await asyncio.sleep(0)  # 让首轮任务开始执行
+    assert db.saved == []
+    assert fake_agent.chat_calls == [("hi", "3", "quick")]  # 第二条未起轮
     ct1.task.cancel()
     await asyncio.sleep(0.01)
 
@@ -534,7 +540,7 @@ async def test_start_chat_uses_current_agent_after_switch(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_start_chat_user_row_carries_agent_id(monkeypatch):
-    """当前 agent 为 "agent:<id>" 时,user 落库带该 id。"""
+    """角色位 agent 收到本轮；接口层不再直接写 user 行。"""
     monkeypatch.setattr("web.agent._sessions", {})
     db = _CaptureDB()
     sess = get_session(1, db=db)
@@ -550,14 +556,13 @@ async def test_start_chat_user_row_carries_agent_id(monkeypatch):
     ct = await _start_chat(sess, "hello", model_name="quick",
                            running_mode="normal", app_state=_FakeAppState())
     await ct.task
-    assert db.saved_agent_ids == ["abc"]
+    assert switched.chat_calls == [("hello", "1", "quick")]
+    assert db.saved == [] and db.saved_agent_ids == []
 
 
 @pytest.mark.asyncio
 async def test_start_chat_user_row_default_agent_id(monkeypatch):
-    """默认助手(current_key="chat")时,user 落库 agent_id 为默认助手固定 ID。"""
-    from agent.factory import DEFAULT_ASSISTANT_ID
-
+    """默认助手收到本轮；user 行 agent_id 由 ColdStore/executor 写入。"""
     monkeypatch.setattr("web.agent._sessions", {})
     db = _CaptureDB()
     sess = get_session(1, db=db)
@@ -569,7 +574,8 @@ async def test_start_chat_user_row_default_agent_id(monkeypatch):
     ct = await _start_chat(sess, "hello", model_name="quick",
                            running_mode="normal", app_state=_FakeAppState())
     await ct.task
-    assert db.saved_agent_ids == [DEFAULT_ASSISTANT_ID]
+    assert default_agent.chat_calls == [("hello", "1", "quick")]
+    assert db.saved == [] and db.saved_agent_ids == []
 
 
 # ── _switch_agent: freeze 旧 -> build/复用 -> activate 新 ─────────
@@ -707,6 +713,7 @@ class _SlowFakeAgent(_FakeAgent):
         self._delay = delay
 
     async def chat_stream(self, message, session_id="", model_name=""):
+        self.chat_calls.append((message, session_id, model_name))
         for t in self._tokens:
             if self._delay:
                 await asyncio.sleep(self._delay)

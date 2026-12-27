@@ -1279,3 +1279,38 @@ class TestFactoryMainTaskSpecs:
         factory.build(AgentDefinition(id="other", name="别人"))
 
         assert factory._task_runners == []
+
+
+# ── P0 cold_store wiring ─────────────────────────────────────────
+
+
+def test_build_passes_cold_store_and_user_id_to_memories():
+    cold = object()
+    factory = AgentFactory(
+        _models_cfg(), MagicMock(), make_registry([]),
+        cold_store=cold, user_id="owner-x",
+    )
+    short_agent = factory.build(AgentDefinition(
+        id="", name="s", system_prompt="", memory_type="short"))
+    long_agent = factory.build(AgentDefinition(
+        id="a1", name="l", system_prompt=""))
+    for agent in (short_agent, long_agent):
+        assert agent.memory._cold_store is cold
+        assert agent.memory.user_id == "owner-x"
+
+
+@pytest.mark.asyncio
+async def test_factory_start_replays_outbox_then_reconciles():
+    calls = []
+
+    class _Cold:
+        async def replay_outbox(self):
+            calls.append("replay")
+
+        async def reconcile_interrupted_turns(self):
+            calls.append("reconcile")
+
+    factory = AgentFactory(_models_cfg(), MagicMock(), make_registry([]),
+                           cold_store=_Cold())
+    await factory.start()
+    assert calls == ["replay", "reconcile"]

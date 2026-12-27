@@ -803,13 +803,6 @@ class WeixinChannel:
         else:
             agent = self.agent_factory.default_agent
         async with self.agent_factory.default_lock:
-            await asyncio.to_thread(
-                self.db.save_agent_message,
-                session_id,
-                "user",
-                text,
-                agent_id=defn_id or DEFAULT_ASSISTANT_ID,
-            )
             # Tool calls requiring human approval are rejected by the existing
             # normal-mode policy because no approval UI exists in this channel.
             agent.running_mode = "normal"
@@ -890,13 +883,6 @@ class WeixinChannel:
 
         agent, session_id, defn_id = await self._build_agent(
             sender_id, defn_id, title_hint=text
-        )
-        await asyncio.to_thread(
-            self.db.save_agent_message,
-            session_id,
-            "user",
-            text,
-            agent_id=defn_id or DEFAULT_ASSISTANT_ID,
         )
         model_name = str(self.config.get("model") or "quick")
         configured_models = self.agent_config.get("models", {})
