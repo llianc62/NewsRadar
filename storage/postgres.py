@@ -1770,6 +1770,641 @@ class PostgreSQL:
         finally:
             self._pool.putconn(conn)
 
+    # ── P1: facts / retrieval / deadletter / migration / handover ──
+
+    def list_active_facts(self, user_id: str, scopes: list[str]) -> list[dict]:
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """SELECT fact_id, user_id, scope, content, status,
+                              source_message_ids, version, superseded_by,
+                              conflict_flag, created_at, updated_at
+                       FROM agent_facts
+                       WHERE user_id = %s
+                         AND scope = ANY(%s)
+                         AND status = 'active'
+                       ORDER BY created_at ASC, fact_id ASC""",
+                    (user_id, list(scopes or [])),
+                )
+                rows = cur.fetchall() or []
+        return [
+            {
+                "fact_id": str(r[0]), "user_id": r[1], "scope": r[2],
+                "content": r[3], "status": r[4],
+                "source_message_ids": list(r[5] or []),
+                "version": r[6], "superseded_by": str(r[7]) if r[7] else None,
+                "conflict_flag": bool(r[8]),
+                "created_at": r[9].isoformat() if r[9] else None,
+                "updated_at": r[10].isoformat() if r[10] else None,
+            }
+            for r in rows
+        ]
+
+    @staticmethod
+    def _validate_fact_op(op: dict) -> dict:
+        if not isinstance(op, dict):
+            raise ValueError("fact operation must be a dict")
+        kind = op.get("op")
+        if kind not in ("add", "conflict", "update", "supersede",
+                        "consolidate", "legacy"):
+            raise ValueError(f"invalid fact op: {kind!r}")
+        scope = str(op.get("scope") or "").strip()
+        if not scope:
+            raise ValueError("fact scope required")
+        content = str(op.get("content") or "").strip()
+        if kind != "consolidate" and not content:
+            raise ValueError("fact content required")
+        reason = str(op.get("reason") or "")
+        sources = [int(x) for x in (op.get("source_message_ids") or [])]
+        return {"op": kind, "scope": scope, "content": content,
+                "reason": reason, "source_message_ids": sources,
+                "fact_id": str(op.get("fact_id") or ""),
+                "fact_ids": [str(x) for x in (op.get("fact_ids") or [])],
+                "conflict_flag": bool(op.get("conflict_flag", kind == "conflict"))}
+
+    def apply_fact_operations(self, user_id: str, operations: list[dict]) -> dict:
+        if not user_id:
+            raise ValueError("user_id required")
+        applied = 0
+        conflicts = 0
+        fact_ids: list[str] = []
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                for raw in operations:
+                    op = self._validate_fact_op(raw)
+                    kind = op["op"]
+                    if kind in ("add", "conflict", "legacy"):
+                        cur.execute(
+                            """INSERT INTO agent_facts
+                               (user_id, scope, content, status,
+                                source_message_ids, version, conflict_flag)
+                               VALUES (%s, %s, %s, 'active', %s, 1, %s)
+                               RETURNING fact_id""",
+                            (user_id, op["scope"], op["content"],
+                             op["source_message_ids"], op["conflict_flag"]),
+                        )
+                        fid = str(cur.fetchone()[0])
+                        version_op = "legacy" if kind == "legacy" else "add"
+                        cur.execute(
+                            """INSERT INTO agent_fact_versions
+                               (fact_id, version, content, status,
+                                source_message_ids, op, reason)
+                               VALUES (%s, 1, %s, 'active', %s, %s, %s)""",
+                            (fid, op["content"], op["source_message_ids"],
+                             version_op, op["reason"]),
+                        )
+                        applied += 1
+                        conflicts += int(op["conflict_flag"])
+                        fact_ids.append(fid)
+                    elif kind == "update":
+                        if not op["fact_id"]:
+                            raise ValueError("update requires fact_id")
+                        cur.execute(
+                            """SELECT fact_id, scope, status, version,
+                                      content, source_message_ids
+                               FROM agent_facts
+                               WHERE fact_id = %s AND user_id = %s
+                                 AND scope = %s FOR UPDATE""",
+                            (op["fact_id"], user_id, op["scope"]),
+                        )
+                        row = cur.fetchone()
+                        if not row or row[2] != "active":
+                            raise ValueError("fact not found or superseded")
+                        new_version = int(row[3]) + 1
+                        cur.execute(
+                            """UPDATE agent_facts
+                               SET content = %s, source_message_ids = %s,
+                                   version = %s, conflict_flag = %s,
+                                   updated_at = NOW()
+                               WHERE fact_id = %s""",
+                            (op["content"], op["source_message_ids"],
+                             new_version, op["conflict_flag"], op["fact_id"]),
+                        )
+                        cur.execute(
+                            """INSERT INTO agent_fact_versions
+                               (fact_id, version, content, status,
+                                source_message_ids, op, reason)
+                               VALUES (%s, %s, %s, 'active', %s, 'update', %s)""",
+                            (op["fact_id"], new_version, op["content"],
+                             op["source_message_ids"], op["reason"]),
+                        )
+                        applied += 1
+                        conflicts += int(op["conflict_flag"])
+                        fact_ids.append(op["fact_id"])
+                    elif kind == "supersede":
+                        if not op["fact_id"] or not op["content"]:
+                            raise ValueError("supersede requires fact_id+content")
+                        cur.execute(
+                            """SELECT fact_id, scope, status, version,
+                                      content, source_message_ids
+                               FROM agent_facts
+                               WHERE fact_id = %s AND user_id = %s
+                                 AND scope = %s FOR UPDATE""",
+                            (op["fact_id"], user_id, op["scope"]),
+                        )
+                        old = cur.fetchone()
+                        if not old or old[2] != "active":
+                            raise ValueError("fact not found or superseded")
+                        cur.execute(
+                            """INSERT INTO agent_facts
+                               (user_id, scope, content, status,
+                                source_message_ids, version, conflict_flag)
+                               VALUES (%s, %s, %s, 'active', %s, 1, false)
+                               RETURNING fact_id""",
+                            (user_id, op["scope"], op["content"],
+                             op["source_message_ids"]),
+                        )
+                        fid = str(cur.fetchone()[0])
+                        cur.execute(
+                            """UPDATE agent_facts
+                               SET status = 'superseded', superseded_by = %s,
+                                   version = %s, updated_at = NOW()
+                               WHERE fact_id = %s""",
+                            (fid, int(old[3]) + 1, op["fact_id"]),
+                        )
+                        cur.execute(
+                            """INSERT INTO agent_fact_versions
+                               (fact_id, version, content, status,
+                                source_message_ids, op, reason)
+                               VALUES (%s, %s, %s, 'superseded', %s,
+                                       'supersede', %s)""",
+                            (op["fact_id"], int(old[3]) + 1, old[4],
+                             list(old[5] or []), op["reason"]),
+                        )
+                        cur.execute(
+                            """INSERT INTO agent_fact_versions
+                               (fact_id, version, content, status,
+                                source_message_ids, op, reason)
+                               VALUES (%s, 1, %s, 'active', %s,
+                                       'supersede', %s)""",
+                            (fid, op["content"], op["source_message_ids"],
+                             op["reason"]),
+                        )
+                        applied += 1
+                        fact_ids.extend([op["fact_id"], fid])
+                    elif kind == "consolidate":
+                        if not op["fact_ids"] or not op["content"]:
+                            raise ValueError("consolidate requires fact_ids+content")
+                        olds = []
+                        for old_id in op["fact_ids"]:
+                            cur.execute(
+                                """SELECT fact_id, scope, status, version,
+                                          content, source_message_ids
+                                   FROM agent_facts
+                                   WHERE fact_id = %s AND user_id = %s
+                                     AND scope = %s FOR UPDATE""",
+                                (old_id, user_id, op["scope"]),
+                            )
+                            old = cur.fetchone()
+                            if not old or old[2] != "active":
+                                raise ValueError("consolidate fact invalid")
+                            olds.append(old)
+                        cur.execute(
+                            """INSERT INTO agent_facts
+                               (user_id, scope, content, status,
+                                source_message_ids, version, conflict_flag)
+                               VALUES (%s, %s, %s, 'active', %s, 1, false)
+                               RETURNING fact_id""",
+                            (user_id, op["scope"], op["content"],
+                             op["source_message_ids"]),
+                        )
+                        fid = str(cur.fetchone()[0])
+                        for old in olds:
+                            old_id = str(old[0])
+                            cur.execute(
+                                """UPDATE agent_facts
+                                   SET status = 'superseded', superseded_by = %s,
+                                       version = %s, updated_at = NOW()
+                                   WHERE fact_id = %s""",
+                                (fid, int(old[3]) + 1, old_id),
+                            )
+                            cur.execute(
+                                """INSERT INTO agent_fact_versions
+                                   (fact_id, version, content, status,
+                                    source_message_ids, op, reason)
+                                   VALUES (%s, %s, %s, 'superseded', %s,
+                                           'consolidate', %s)""",
+                                (old_id, int(old[3]) + 1, old[4],
+                                 list(old[5] or []), op["reason"]),
+                            )
+                            fact_ids.append(old_id)
+                        cur.execute(
+                            """INSERT INTO agent_fact_versions
+                               (fact_id, version, content, status,
+                                source_message_ids, op, reason)
+                               VALUES (%s, 1, %s, 'active', %s,
+                                       'consolidate', %s)""",
+                            (fid, op["content"], op["source_message_ids"],
+                             op["reason"]),
+                        )
+                        applied += 1
+                        fact_ids.append(fid)
+        return {"applied": applied, "conflicts": conflicts,
+                "fact_ids": fact_ids}
+
+    def record_deadletter(self, kind: str, session_id: int | None, scope: str,
+                          reason: str, attempts: int,
+                          payload_ref: str = "",
+                          message_start_id: int | None = None,
+                          message_end_id: int | None = None) -> int:
+        if kind not in ("extract", "consolidate"):
+            raise ValueError(f"invalid deadletter kind: {kind!r}")
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """INSERT INTO agent_memory_deadletter
+                       (kind, session_id, scope, message_start_id,
+                        message_end_id, reason, attempts, payload_ref)
+                       VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                       RETURNING id""",
+                    (kind, session_id, scope or "", message_start_id,
+                     message_end_id, reason, attempts, payload_ref),
+                )
+                return int(cur.fetchone()[0])
+
+    def list_deadletters(self, limit: int = 100,
+                         unreplayed_only: bool = True) -> list[dict]:
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                where = "WHERE replayed_at IS NULL" if unreplayed_only else ""
+                cur.execute(
+                    f"""SELECT id, kind, session_id, scope, message_start_id,
+                               message_end_id, reason, attempts, payload_ref,
+                               created_at, replayed_at
+                        FROM agent_memory_deadletter
+                        {where}
+                        ORDER BY id ASC LIMIT %s""",
+                    (limit,),
+                )
+                rows = cur.fetchall() or []
+        return [
+            {
+                "id": r[0], "kind": r[1], "session_id": r[2], "scope": r[3],
+                "message_start_id": r[4], "message_end_id": r[5],
+                "reason": r[6], "attempts": r[7], "payload_ref": r[8],
+                "created_at": r[9].isoformat() if r[9] else None,
+                "replayed_at": r[10].isoformat() if r[10] else None,
+            }
+            for r in rows
+        ]
+
+    def mark_deadletter_replayed(self, deadletter_id: int) -> None:
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """UPDATE agent_memory_deadletter
+                       SET replayed_at = NOW() WHERE id = %s""",
+                    (deadletter_id,),
+                )
+
+    def get_migration_state(self, name: str) -> bool:
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT 1 FROM agent_migration_state WHERE name = %s",
+                    (name,),
+                )
+                return cur.fetchone() is not None
+
+    def set_migration_state(self, name: str) -> None:
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """INSERT INTO agent_migration_state (name)
+                       VALUES (%s) ON CONFLICT (name) DO NOTHING""",
+                    (name,),
+                )
+
+    def get_last_fact_consolidation(self, user_id: str,
+                                    scope: str) -> dict | None:
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """SELECT created_at FROM agent_context_events
+                       WHERE event = 'fact_consolidate'
+                         AND user_id = %s AND detail->>'scope' = %s
+                       ORDER BY created_at DESC LIMIT 1""",
+                    (user_id, scope),
+                )
+                row = cur.fetchone()
+        if not row:
+            return None
+        created = row[0] if not isinstance(row, (list, tuple)) else row[0]
+        return {"created_at": created.isoformat() if created else None}
+
+    def list_legacy_memories(self, memory_type: str | None = None) -> list[dict]:
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                sql = """SELECT id, session_id, memory_id, memory_type,
+                                content, created_at
+                         FROM agent_memories"""
+                params: list = []
+                if memory_type:
+                    sql += " WHERE memory_type = %s"
+                    params.append(memory_type)
+                sql += " ORDER BY created_at ASC, id ASC"
+                cur.execute(sql, tuple(params))
+                rows = cur.fetchall() or []
+        return [
+            {
+                "id": str(r[0]), "session_id": str(r[1]) if r[1] is not None else "",
+                "memory_id": r[2], "memory_type": r[3], "content": r[4],
+                "created_at": r[5].isoformat() if hasattr(r[5], "isoformat") else r[5],
+            }
+            for r in rows
+        ]
+
+    @staticmethod
+    def _insert_chunks_cur(cur, chunks: list[dict] | None) -> int:
+        count = 0
+        for c in chunks or []:
+            embedding = c.get("embedding")
+            emb = _vec_to_str(embedding) if embedding else None
+            tokens = str(c.get("search_tokens") or "")
+            cur.execute(
+                """INSERT INTO retrieval_chunks
+                   (user_id, session_id, agent_id, source_kind,
+                    source_message_ids, message_start_id, message_end_id,
+                    offset_start, offset_end, content, search_tokens,
+                    token_count, embedding, embedding_model, tsv)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s,
+                           %s, %s, %s, %s::vector, %s,
+                           to_tsvector('simple', %s))""",
+                (
+                    c.get("user_id", "owner"), int(c["session_id"]),
+                    str(c.get("agent_id") or "0"), c["source_kind"],
+                    [int(x) for x in (c.get("source_message_ids") or [])],
+                    c.get("message_start_id"), c.get("message_end_id"),
+                    int(c.get("offset_start") or 0),
+                    int(c.get("offset_end") or 0),
+                    c["content"], tokens, int(c.get("token_count") or 0),
+                    emb, str(c.get("embedding_model") or ""), tokens,
+                ),
+            )
+            count += 1
+        return count
+
+    def insert_retrieval_chunks(self, chunks: list[dict]) -> int:
+        if not chunks:
+            return 0
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                return self._insert_chunks_cur(cur, chunks)
+
+    def search_retrieval_chunks(self, user_id: str,
+                                session_ids: list[int] | None,
+                                tokens: list[str], limit: int) -> list[dict]:
+        if session_ids is not None and not session_ids:
+            return []
+        query_text = " ".join(t for t in (tokens or []) if t)
+        if not query_text:
+            return []
+        sql = """SELECT chunk_id, user_id, session_id, agent_id, source_kind,
+                        source_message_ids, message_start_id, message_end_id,
+                        offset_start, offset_end, content, token_count,
+                        created_at,
+                        ts_rank(tsv, plainto_tsquery('simple', %s)) AS score
+                 FROM retrieval_chunks
+                 WHERE user_id = %s"""
+        params: list = [query_text, user_id]
+        if session_ids is not None:
+            sql += " AND session_id = ANY(%s)"
+            params.append(list(session_ids))
+        sql += """ AND tsv @@ plainto_tsquery('simple', %s)
+                   ORDER BY score DESC, created_at DESC
+                   LIMIT %s"""
+        params.extend([query_text, limit])
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, tuple(params))
+                rows = cur.fetchall() or []
+        return [
+            {
+                "chunk_id": str(r[0]), "user_id": r[1], "session_id": r[2],
+                "agent_id": r[3], "source_kind": r[4],
+                "source_message_ids": list(r[5] or []),
+                "message_start_id": r[6], "message_end_id": r[7],
+                "offset_start": r[8], "offset_end": r[9],
+                "content": r[10], "token_count": r[11],
+                "created_at": r[12].isoformat() if r[12] else None,
+                "score": float(r[13] or 0.0) if len(r) > 13 else 0.0,
+            }
+            for r in rows
+        ]
+
+    def search_cold_messages(self, user_id: str,
+                             session_ids: list[int] | None,
+                             query: str, limit: int) -> list[dict]:
+        if session_ids is not None and not session_ids:
+            return []
+        sql = """SELECT id, session_id, turn_id, role, agent_id, user_id,
+                        content, content_ref, tool_name, tool_call_id,
+                        token_count, created_at
+                 FROM agent_messages
+                 WHERE user_id = %s"""
+        params: list = [user_id]
+        if session_ids is not None:
+            sql += " AND session_id = ANY(%s)"
+            params.append(list(session_ids))
+        sql += " AND content ILIKE %s ORDER BY created_at DESC LIMIT %s"
+        params.extend([f"%{query}%", limit])
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, tuple(params))
+                rows = cur.fetchall() or []
+        return [
+            {
+                "id": r[0], "session_id": r[1], "turn_id": r[2],
+                "role": r[3], "agent_id": r[4], "user_id": r[5],
+                "content": r[6], "content_ref": r[7], "tool_name": r[8],
+                "tool_call_id": r[9], "token_count": r[10],
+                "created_at": r[11].isoformat() if r[11] else None,
+            }
+            for r in rows
+        ]
+
+    def commit_extraction_progress(self, session_id: int, last_message_id: int,
+                                   chunks: list[dict] | None = None) -> None:
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                self._insert_chunks_cur(cur, chunks)
+                cur.execute(
+                    """INSERT INTO memory_extract_cursor (session_id, last_message_id)
+                       VALUES (%s, %s)
+                       ON CONFLICT (session_id) DO UPDATE
+                       SET last_message_id = GREATEST(
+                           memory_extract_cursor.last_message_id,
+                           EXCLUDED.last_message_id)""",
+                    (session_id, last_message_id),
+                )
+
+    _COLD_RETURN = """id, session_id, turn_id, role, agent_id, user_id,
+                      model_version, content, content_ref, tool_calls,
+                      tool_call_id, tool_name, reasoning, reasoning_ref,
+                      token_count, redacted, created_at"""
+
+    @staticmethod
+    def _cold_row(r) -> dict:
+        return {
+            "id": r[0], "session_id": r[1], "turn_id": r[2],
+            "role": r[3], "agent_id": r[4], "user_id": r[5],
+            "model_version": r[6], "content": r[7], "content_ref": r[8],
+            "tool_calls": r[9], "tool_call_id": r[10], "tool_name": r[11],
+            "reasoning": r[12], "reasoning_ref": r[13],
+            "token_count": r[14], "redacted": r[15],
+            "created_at": r[16].isoformat() if r[16] else None,
+        }
+
+    def get_sessions_with_pending_cold_messages(self) -> list[dict]:
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """WITH latest AS (
+                           SELECT session_id, MAX(id) AS max_id
+                           FROM agent_messages
+                           GROUP BY session_id
+                       )
+                       SELECT l.session_id, l.max_id,
+                              COALESCE(c.last_message_id, 0)
+                       FROM latest l
+                       LEFT JOIN memory_extract_cursor c
+                              ON c.session_id = l.session_id
+                       WHERE COALESCE(c.last_message_id, 0) < l.max_id
+                       ORDER BY l.session_id"""
+                )
+                rows = cur.fetchall() or []
+        return [
+            {"session_id": r[0], "max_id": r[1], "last_message_id": r[2]}
+            for r in rows
+        ]
+
+    def get_cold_messages_since(self, session_id: int, last_message_id: int,
+                                limit: int = 200) -> list[dict]:
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"""SELECT {self._COLD_RETURN}
+                        FROM agent_messages
+                        WHERE session_id = %s AND id > %s
+                        ORDER BY id ASC LIMIT %s""",
+                    (session_id, last_message_id, limit),
+                )
+                rows = cur.fetchall() or []
+        return [self._cold_row(r) for r in rows]
+
+    def get_cold_messages_by_ids(self, ids: list[int]) -> list[dict]:
+        if not ids:
+            return []
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"""SELECT {self._COLD_RETURN}
+                        FROM agent_messages
+                        WHERE id = ANY(%s) ORDER BY id ASC""",
+                    (list(ids),),
+                )
+                rows = cur.fetchall() or []
+        return [self._cold_row(r) for r in rows]
+
+    def get_cold_messages_between(self, session_id: int, start_id: int,
+                                  end_id: int,
+                                  limit: int | None = None) -> list[dict]:
+        sql = f"""SELECT {self._COLD_RETURN}
+                  FROM agent_messages
+                  WHERE session_id = %s AND id BETWEEN %s AND %s
+                  ORDER BY id ASC"""
+        params: list = [session_id, start_id, end_id]
+        if limit is not None:
+            sql += " LIMIT %s"
+            params.append(limit)
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, tuple(params))
+                rows = cur.fetchall() or []
+        return [self._cold_row(r) for r in rows]
+
+    def get_session_acl_row(self, session_id: int) -> dict | None:
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """SELECT id, user_id, owner_agent_id, is_main
+                       FROM agent_sessions WHERE id = %s""",
+                    (session_id,),
+                )
+                r = cur.fetchone()
+        if not r:
+            return None
+        return {"id": r[0], "session_id": r[0],
+                "user_id": r[1] or "owner",
+                "owner_agent_id": str(r[2] or "0"),
+                "is_main": bool(r[3])}
+
+    def list_sessions_for_retrieval(self, user_id: str,
+                                    owner_agent_id: str) -> list[dict]:
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """SELECT id, owner_agent_id, is_main
+                       FROM agent_sessions
+                       WHERE user_id = %s AND owner_agent_id = %s
+                       ORDER BY id ASC""",
+                    (user_id, owner_agent_id),
+                )
+                rows = cur.fetchall() or []
+        return [
+            {"id": r[0], "owner_agent_id": str(r[1] or "0"),
+             "is_main": bool(r[2])}
+            for r in rows
+        ]
+
+    def handover_session(self, session_id: int, target_agent_id: str,
+                         from_agent_id: str, actor: str) -> dict:
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """SELECT id, is_main, owner_agent_id, user_id, title
+                       FROM agent_sessions WHERE id = %s FOR UPDATE""",
+                    (session_id,),
+                )
+                row = cur.fetchone()
+                if not row:
+                    raise ValueError("session not found")
+                if bool(row[1]):
+                    raise ValueError("main session cannot be handed over")
+                old_owner = str(row[2] or "0")
+                if from_agent_id is not None and str(from_agent_id) != old_owner:
+                    raise ValueError("session owner mismatch")
+                cur.execute(
+                    "SELECT 1 FROM agent_definitions WHERE id = %s",
+                    (target_agent_id,),
+                )
+                if cur.fetchone() is None:
+                    raise ValueError("unknown target agent")
+                cur.execute(
+                    """UPDATE agent_sessions
+                       SET owner_agent_id = %s, updated_at = NOW()
+                       WHERE id = %s
+                       RETURNING id, owner_agent_id, is_main, user_id, title""",
+                    (target_agent_id, session_id),
+                )
+                updated = cur.fetchone()
+                detail = {"from_agent_id": old_owner,
+                          "to_agent_id": target_agent_id,
+                          "actor": actor}
+                cur.execute(
+                    """INSERT INTO agent_context_events
+                       (session_id, event, detail, user_id, agent_id)
+                       VALUES (%s, 'session_handover', %s, %s, %s)""",
+                    (str(session_id), psycopg2.extras.Json(detail),
+                     row[3] or "owner", old_owner),
+                )
+        return {
+            "session_id": session_id,
+            "owner_agent_id": str(updated[1]) if updated else target_agent_id,
+            "from_agent_id": old_owner,
+            "user_id": row[3] or "owner",
+        }
+
     def get_recent_memories(self, memory_id: str, limit: int = 5,
                             memory_type: str | None = None) -> list[dict]:
         """返回该 ``memory_id`` 最近 ``limit`` 条记忆（新到旧序）。
