@@ -320,13 +320,14 @@ class ReActExecutor(Executor):
 
     # ── LLM 消息拼装 ───────────────────────────────────────────
 
-    def _build_llm_messages(self, ctx: Context) -> list[dict]:
-        """视图派生(不删 ``ctx.messages``):system + memories + 最近窗口。
+    async def _build_llm_messages(self, ctx: Context) -> list[dict]:
+        """视图派生(不删 ``ctx.messages``):委托 ActiveContext 或旧窗口。
 
-        只保留最近 ``ctx.raw_turns`` 轮;已完成轮投影为 user+final assistant
-        纯文本(滤掉 tool/tool_calls/reasoning),当前轮原样保留以维持工具
-        调用配对(API 强制)。``ctx.messages`` 全程只增不删。
+        有 ``ctx.active_context`` 时走分层视图(system/facts/blocks/Top N/
+        当前轮);无则保留旧内存窗口(隔离单测兼容)。
         """
+        if getattr(ctx, "active_context", None) is not None:
+            return await ctx.active_context.build_messages(ctx)
         msgs: list[dict] = []
         if ctx.system_prompt:
             msgs.append({"role": "system", "content": ctx.system_prompt})
@@ -380,7 +381,7 @@ class ReActExecutor(Executor):
             try: await h.before_chat(ctx)
             except Exception as e: logger.warning("before_chat hook: %s", e)
 
-        llm_messages = self._build_llm_messages(ctx)
+        llm_messages = await self._build_llm_messages(ctx)
         started = time.monotonic()
         ai = await self._call_llm(client, llm_messages, tool_schemas, ctx)
 
@@ -668,7 +669,7 @@ class ReActExecutor(Executor):
                 try: await h.before_chat(ctx)
                 except Exception as e: logger.warning("before_chat hook: %s", e)
 
-            llm_messages = self._build_llm_messages(ctx)
+            llm_messages = await self._build_llm_messages(ctx)
 
             agg = None
             chunks: list[str] = []
@@ -831,7 +832,7 @@ class DirectExecutor(ReActExecutor):
             try: await h.before_chat(ctx)
             except Exception as e: logger.warning("before_chat hook: %s", e)
 
-        llm_messages = self._build_llm_messages(ctx)
+        llm_messages = await self._build_llm_messages(ctx)
         started = time.monotonic()
         ai = await self._call_llm(client, llm_messages, None, ctx)
         content = _chunk_text(ai)

@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 import math
 from dataclasses import dataclass
 from typing import Any
 
+from .data import _render_turn
 from .observability import estimate_tokens
+
+logger = logging.getLogger("agent.context")
 
 _PRESETS: dict[str, int] = {
     "96k": 96_000,
@@ -230,3 +235,491 @@ class TokenCounter:
                 text = block.get("content") or ""
             total += self.estimate_text(text)
         return total
+
+
+# ═════════════════════════════════════════════════════════════════
+# ActiveContext — Top N boundary + layered view assembly
+# ═════════════════════════════════════════════════════════════════
+
+_RETRIEVAL_TOOLS = ("search_history", "read_history")
+
+
+def _parse_session_id(session_id: Any) -> int | None:
+    try:
+        sid = int(session_id)
+    except (TypeError, ValueError):
+        return None
+    return sid if sid >= 1 else None
+
+
+def _as_rows(value: Any) -> list:
+    if isinstance(value, list):
+        return value
+    if isinstance(value, tuple):
+        return list(value)
+    return []
+
+
+def _row_get(row: Any, key: str, default: Any = None) -> Any:
+    if isinstance(row, dict):
+        return row.get(key, default)
+    return getattr(row, key, default)
+
+
+def _int_or_none(value: Any) -> int | None:
+    try:
+        return int(value) if value is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _tool_calls_to_api(tool_calls: Any) -> list[dict] | None:
+    if not tool_calls:
+        return None
+    if isinstance(tool_calls, str):
+        try:
+            tool_calls = json.loads(tool_calls)
+        except (json.JSONDecodeError, ValueError):
+            return None
+    if not isinstance(tool_calls, list):
+        return None
+    out: list[dict] = []
+    for tc in tool_calls:
+        if not isinstance(tc, dict):
+            continue
+        fn = tc.get("function")
+        if isinstance(fn, dict):
+            args = fn.get("arguments", "{}")
+            if not isinstance(args, str):
+                args = json.dumps(args, ensure_ascii=False)
+            out.append({
+                "id": str(tc.get("id", "")),
+                "type": "function",
+                "function": {"name": str(fn.get("name", "") or ""),
+                             "arguments": args},
+            })
+            continue
+        args = tc.get("args", {})
+        if not isinstance(args, str):
+            args = json.dumps(args, ensure_ascii=False)
+        out.append({
+            "id": str(tc.get("id", "")),
+            "type": "function",
+            "function": {"name": str(tc.get("name", "") or ""),
+                         "arguments": args},
+        })
+    return out or None
+
+
+def _message_to_dict(m: Any, *, include_reasoning: bool) -> dict:
+    role = getattr(m, "role", None) or ""
+    content = getattr(m, "content", None) or ""
+    if role == "assistant":
+        tool_calls = _tool_calls_to_api(getattr(m, "tool_calls", None))
+        d: dict = {"role": "assistant",
+                   "content": content if content else ("" if tool_calls else "")}
+        if tool_calls:
+            d["content"] = content or ""
+            d["tool_calls"] = tool_calls
+            reasoning = getattr(m, "reasoning_content", None)
+            if include_reasoning and reasoning:
+                d["reasoning_content"] = reasoning
+        return d
+    if role == "tool":
+        return {"role": "tool",
+                "tool_call_id": getattr(m, "tool_call_id", "") or "",
+                "content": content}
+    return {"role": role, "content": content}
+
+
+def _row_to_dict(row: Any, *, include_reasoning: bool) -> dict:
+    role = _row_get(row, "role", "") or ""
+    content = _row_get(row, "content", "") or ""
+    if role == "assistant":
+        tool_calls = _tool_calls_to_api(_row_get(row, "tool_calls"))
+        d: dict = {"role": "assistant", "content": content}
+        if tool_calls:
+            d["content"] = content or ""
+            d["tool_calls"] = tool_calls
+            reasoning = _row_get(row, "reasoning")
+            if include_reasoning and reasoning:
+                d["reasoning_content"] = reasoning
+        return d
+    if role == "tool":
+        return {"role": "tool",
+                "tool_call_id": _row_get(row, "tool_call_id", "") or "",
+                "content": content}
+    return {"role": role, "content": content}
+
+
+def _raw_turn_text(turn: list[dict]) -> str:
+    u = next((str(r.get("content") or "") for r in turn
+              if r.get("role") == "user"), "")
+    a = ""
+    for r in reversed(turn):
+        if (r.get("role") == "assistant" and not r.get("tool_calls")
+                and r.get("content")):
+            a = str(r.get("content") or "")
+            break
+    return _render_turn(u, a)
+
+
+def _turn_first_id(turn: list[dict]) -> int | None:
+    ids = [i for i in (_int_or_none(r.get("id")) for r in turn)
+           if i is not None]
+    return min(ids) if ids else None
+
+
+def _turn_last_id(turn: list[dict]) -> int | None:
+    ids = [i for i in (_int_or_none(r.get("id")) for r in turn)
+           if i is not None]
+    return max(ids) if ids else None
+
+
+class ActiveContext:
+    """Assemble the layered LLM view: system/facts/blocks/Top N/current."""
+
+    def __init__(self, db, budget: BudgetConfig,
+                 token_counter: TokenCounter | None = None):
+        self._db = db
+        self.budget = budget
+        self.token_counter = token_counter or TokenCounter()
+
+    # ── DB read helpers ─────────────────────────────────────────
+
+    @staticmethod
+    def _valid(ctx: Any) -> int | None:
+        if not getattr(ctx, "persist", True):
+            return None
+        return _parse_session_id(getattr(ctx, "session_id", ""))
+
+    @staticmethod
+    def _user_id(ctx: Any) -> str:
+        return str(getattr(ctx, "user_id", "") or "owner")
+
+    async def _load_completed(self, ctx: Any, sid: int,
+                              exclude_turn_id: int | None) -> list[dict]:
+        fn = getattr(self._db, "list_completed_turn_messages", None)
+        if fn is None:
+            return []
+        try:
+            if exclude_turn_id is not None:
+                rows = await asyncio.to_thread(
+                    fn, sid, exclude_turn_id=exclude_turn_id)
+            else:
+                rows = await asyncio.to_thread(fn, sid)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("load completed turns failed: %s", e)
+            return []
+        return [r for r in _as_rows(rows) if isinstance(r, (dict,))]
+        # non-dict row objects are tolerated as-is below
+
+    async def _load_blocks(self, ctx: Any, sid: int) -> list[dict]:
+        fn = getattr(self._db, "list_context_blocks", None)
+        if fn is None:
+            return []
+        try:
+            rows = await asyncio.to_thread(
+                fn, sid, self._user_id(ctx), active_only=True)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("load context blocks failed: %s", e)
+            return []
+        return [r for r in _as_rows(rows) if isinstance(r, dict)]
+
+    async def _max_block_end(self, ctx: Any, sid: int) -> int | None:
+        fn = getattr(self._db, "max_context_block_end", None)
+        if fn is None:
+            return None
+        try:
+            value = await asyncio.to_thread(
+                fn, sid, self._user_id(ctx))
+        except Exception as e:  # noqa: BLE001
+            logger.warning("max context block end failed: %s", e)
+            return None
+        return _int_or_none(value)
+
+    @staticmethod
+    def _group_turns(rows: list[dict]) -> list[list[dict]]:
+        ordered = sorted(
+            (r for r in rows if isinstance(r, dict)),
+            key=lambda r: (_int_or_none(r.get("id")) or 0))
+        groups: list[list[dict]] = []
+        index: dict[Any, list[dict]] = {}
+        for row in ordered:
+            tid = row.get("turn_id")
+            key = tid if tid is not None else f"id:{row.get('id')}"
+            if key not in index:
+                index[key] = []
+                groups.append(index[key])
+            index[key].append(row)
+        return groups
+
+    def _split_top_n(self, turns: list[list[dict]]) -> tuple[
+            list[list[dict]], list[list[dict]]]:
+        """Return (overflow, retained) where retained is a suffix within caps."""
+        retained: list[list[dict]] = []
+        total = 0
+        for turn in reversed(turns):
+            if len(retained) >= self.budget.top_n_turns:
+                break
+            cost = self.token_counter.estimate_text(_raw_turn_text(turn))
+            if total + cost > self.budget.top_n_max_tokens:
+                break
+            retained.append(turn)
+            total += cost
+        retained.reverse()
+        keep = len(retained)
+        if keep == 0:
+            return list(turns), []
+        return turns[:-keep], retained
+
+    # ── Top N materialization ───────────────────────────────────
+
+    async def ensure_top_n_blocks(self, ctx: Any) -> int:
+        sid = self._valid(ctx)
+        if sid is None or self._db is None:
+            return 0
+        rows = await self._load_completed(
+            ctx, sid, getattr(ctx, "turn_id", None))
+        turns = self._group_turns(rows)
+        if not turns:
+            return 0
+        overflow, _retained = self._split_top_n(turns)
+        if not overflow:
+            return 0
+        max_end = await self._max_block_end(ctx, sid)
+        floor_id = max_end if max_end is not None else 0
+        pending = [t for t in overflow
+                   if (_turn_last_id(t) or 0) > floor_id]
+        if not pending:
+            return 0
+
+        batches: list[list[tuple[list[dict], str, int]]] = []
+        cur: list[tuple[list[dict], str, int]] = []
+        cur_tokens = 0
+        target = self.budget.block_target_tokens
+        for turn in pending:
+            text = _raw_turn_text(turn)
+            tokens = self.token_counter.estimate_text(text)
+            if cur and cur_tokens + tokens > target:
+                batches.append(cur)
+                cur, cur_tokens = [], 0
+            cur.append((turn, text, tokens))
+            cur_tokens += tokens
+            if cur_tokens >= target:
+                batches.append(cur)
+                cur, cur_tokens = [], 0
+        if cur:
+            batches.append(cur)
+
+        insert = getattr(self._db, "insert_raw_context_block", None)
+        if insert is None:
+            return 0
+        created = 0
+        for batch in batches:
+            first_turn = batch[0][0]
+            last_turn = batch[-1][0]
+            raw_text = "\n\n".join(t for _, t, _ in batch).strip()
+            token_count = sum(tok for *_, tok in batch)
+            turn_start = _int_or_none(_row_get(first_turn[0], "turn_id"))
+            turn_end = _int_or_none(_row_get(last_turn[-1], "turn_id"))
+            try:
+                await asyncio.to_thread(
+                    insert, sid, self._user_id(ctx), -1,
+                    _turn_first_id(first_turn), _turn_last_id(last_turn),
+                    turn_start, turn_end, token_count, raw_text)
+            except Exception as e:  # noqa: BLE001 - keep turns in Top N
+                logger.warning("materialize raw context block failed: %s", e)
+                break
+            created += 1
+        return created
+
+    # ── View assembly ───────────────────────────────────────────
+
+    def _system_messages(self, ctx: Any) -> list[dict]:
+        msgs: list[dict] = []
+        if getattr(ctx, "system_prompt", ""):
+            msgs.append({"role": "system", "content": ctx.system_prompt})
+        for mb in sorted(getattr(ctx, "memories", []) or [],
+                         key=lambda m: getattr(m, "order", 0)):
+            msgs.append({"role": "system",
+                         "content": f"## {mb.title}\n{mb.content}"})
+        return msgs
+
+    def _current_slice(self, ctx: Any) -> list[Any]:
+        messages = list(getattr(ctx, "messages", []) or [])
+        start = getattr(ctx, "turn_start_index", 0) or 0
+        if start < 0 or start > len(messages):
+            start = 0
+        return messages[start:]
+
+    def _legacy_parts(self, ctx: Any) -> dict:
+        system_msgs = self._system_messages(ctx)
+        messages = list(getattr(ctx, "messages", []) or [])
+        msg_dicts: list[dict] = []
+        retrieval = 0
+        current = 0
+        for m in messages:
+            d = _message_to_dict(m, include_reasoning=True)
+            msg_dicts.append(d)
+            toks = self.token_counter.estimate_messages([d])
+            if (getattr(m, "role", "") == "tool"
+                    and getattr(m, "name", "") in _RETRIEVAL_TOOLS):
+                retrieval += toks
+            else:
+                current += toks
+        facts = sum(
+            self.token_counter.estimate_text(f"## {mb.title}\n{mb.content}")
+            for mb in (getattr(ctx, "memories", []) or []))
+        return {
+            "messages": system_msgs + msg_dicts,
+            "system": self.token_counter.estimate_text(
+                getattr(ctx, "system_prompt", "") or ""),
+            "facts": facts,
+            "blocks": 0,
+            "top_n_raw": 0,
+            "retrieval": retrieval,
+            "current": current,
+        }
+
+    def _assemble_parts(self, ctx: Any, blocks: list[dict],
+                        turns: list[list[dict]],
+                        max_end: int | None) -> dict:
+        overflow, retained = self._split_top_n(turns)
+        floor_id = max_end if max_end is not None else 0
+        uncovered = [t for t in overflow
+                     if (_turn_last_id(t) or 0) > floor_id]
+        included = sorted(uncovered + retained,
+                          key=lambda t: (_turn_first_id(t) or 0))
+
+        msgs = self._system_messages(ctx)
+        blocks_tokens = 0
+        for block in blocks:
+            text = str(block.get("summary") or "")
+            content = f"## 历史阶段摘要\n{text}"
+            msgs.append({"role": "system", "content": content})
+            blocks_tokens += self.token_counter.estimate_text(content)
+
+        top_msgs: list[dict] = []
+        for turn in included:
+            for row in turn:
+                top_msgs.append(_row_to_dict(row, include_reasoning=False))
+        msgs.extend(top_msgs)
+
+        current_msgs: list[dict] = []
+        retrieval = 0
+        current_tokens = 0
+        for m in self._current_slice(ctx):
+            d = _message_to_dict(m, include_reasoning=True)
+            current_msgs.append(d)
+            toks = self.token_counter.estimate_messages([d])
+            if (getattr(m, "role", "") == "tool"
+                    and getattr(m, "name", "") in _RETRIEVAL_TOOLS):
+                retrieval += toks
+            else:
+                current_tokens += toks
+        msgs.extend(current_msgs)
+
+        facts = sum(
+            self.token_counter.estimate_text(f"## {mb.title}\n{mb.content}")
+            for mb in (getattr(ctx, "memories", []) or []))
+        return {
+            "messages": msgs,
+            "system": self.token_counter.estimate_text(
+                getattr(ctx, "system_prompt", "") or ""),
+            "facts": facts,
+            "blocks": blocks_tokens,
+            "top_n_raw": self.token_counter.estimate_messages(top_msgs),
+            "retrieval": retrieval,
+            "current": current_tokens,
+            "top_msgs": top_msgs,
+            "current_msgs": current_msgs,
+        }
+
+    async def _fresh_parts(self, ctx: Any) -> dict:
+        sid = self._valid(ctx)
+        if sid is None or self._db is None:
+            return self._legacy_parts(ctx)
+        blocks = await self._load_blocks(ctx, sid)
+        rows = await self._load_completed(
+            ctx, sid, getattr(ctx, "turn_id", None))
+        turns = self._group_turns(rows)
+        max_end = await self._max_block_end(ctx, sid)
+        return self._assemble_parts(ctx, blocks, turns, max_end)
+
+    def _record_sections(self, ctx: Any, parts: dict) -> None:
+        try:
+            ctx._context_sections = {
+                key: int(parts.get(key) or 0)
+                for key in ("system", "facts", "blocks", "top_n_raw",
+                            "retrieval", "current")
+            }
+        except Exception:
+            pass
+
+    def _breakdown_from_sections(self, ctx: Any, sections: dict,
+                                 tool_schemas: list[dict] | None) -> dict:
+        system = int(sections.get("system") or 0)
+        if tool_schemas is None:
+            tools = max(0, self.budget.fixed_overhead_tokens - system)
+        else:
+            tools = (self.token_counter.estimate_text(
+                json.dumps(tool_schemas, ensure_ascii=False))
+                if tool_schemas else 0)
+        facts = int(sections.get("facts") or 0)
+        blocks = int(sections.get("blocks") or 0)
+        top_n_raw = int(sections.get("top_n_raw") or 0)
+        retrieval = int(sections.get("retrieval") or 0)
+        current = int(sections.get("current") or 0)
+        total = (system + tools + facts + blocks + top_n_raw
+                 + retrieval + current)
+        return {
+            "system": system,
+            "tools": tools,
+            "facts": facts,
+            "blocks": blocks,
+            "top_n_raw": top_n_raw,
+            "retrieval": retrieval,
+            "current": current,
+            "total": total,
+        }
+
+    async def build_messages(self, ctx: Any) -> list[dict]:
+        sid = self._valid(ctx)
+        if sid is None or self._db is None:
+            parts = self._legacy_parts(ctx)
+            self._record_sections(ctx, parts)
+            return parts["messages"]
+        await self.ensure_top_n_blocks(ctx)
+        parts = await self._fresh_parts(ctx)
+        self._record_sections(ctx, parts)
+        return parts["messages"]
+
+    async def breakdown(self, ctx: Any,
+                        tool_schemas: list[dict] | None = None) -> dict:
+        parts = await self._fresh_parts(ctx)
+        return self._breakdown_from_sections(ctx, parts, tool_schemas)
+
+    async def estimate_input_tokens(
+        self, ctx: Any, tool_schemas: list[dict] | None = None) -> int:
+        return int((await self.breakdown(ctx, tool_schemas))["total"])
+
+    def breakdown_sync(self, ctx: Any,
+                       tool_schemas: list[dict] | None = None) -> dict | None:
+        sections = getattr(ctx, "_context_sections", None)
+        if not isinstance(sections, dict):
+            return None
+        return self._breakdown_from_sections(ctx, sections, tool_schemas)
+
+    def estimate_input_tokens_sync(self, ctx: Any) -> int:
+        cached = self.breakdown_sync(ctx)
+        if cached is not None:
+            return int(cached["total"])
+        system = self.token_counter.estimate_text(
+            getattr(ctx, "system_prompt", "") or "")
+        facts = sum(
+            self.token_counter.estimate_text(f"## {mb.title}\n{mb.content}")
+            for mb in (getattr(ctx, "memories", []) or []))
+        messages = self.token_counter.estimate_messages(
+            list(getattr(ctx, "messages", []) or []))
+        return max(self.budget.fixed_overhead_tokens, system) + facts + messages

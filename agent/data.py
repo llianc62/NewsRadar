@@ -148,6 +148,11 @@ class Context:
     _summary: str = ""
     _summarized_turns: int = 0
 
+    # ── P2 分层上下文 ─────────────────────────
+    active_context: Any | None = None
+    working_budget: Any | None = None
+    compactor: Any | None = None
+
     # ── 观测 ─────────────────────────────────
     observer: Any | None = None
 

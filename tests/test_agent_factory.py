@@ -1172,7 +1172,7 @@ async def test_role_agent_prior_session_summary_not_injected():
     await agent.activate("5")
 
     assert agent._ctx.messages == []
-    msgs = agent.executor._build_llm_messages(agent._ctx)
+    msgs = await agent.executor._build_llm_messages(agent._ctx)
     assert not any(
         m["role"] == "system" and "上一会话小结" in m["content"]
         for m in msgs

@@ -516,7 +516,8 @@ async def test_prepare_loads_memory_and_assembles_messages(mock_brain):
     assert ctx.messages[0].content == "hi"
 
 
-def test_build_llm_messages_order():
+@pytest.mark.asyncio
+async def test_build_llm_messages_order():
     ex = ReActExecutor(brain=None, memory=NullMemory())
     ctx = Context(system_prompt="S", user_input="U")
     ctx.memories = [
@@ -524,7 +525,7 @@ def test_build_llm_messages_order():
         MemoryBlock(title="相关记忆", content="M", source="memory", order=10),
     ]
     ctx.messages = [Message(role="user", content="old"), Message(role="user", content="U")]
-    msgs = ex._build_llm_messages(ctx)
+    msgs = await ex._build_llm_messages(ctx)
     # system_prompt -> memories(order 10, 20) -> messages(跨轮累积 + 当前)
     assert msgs[0]["role"] == "system" and msgs[0]["content"] == "S"
     assert "M" in msgs[1]["content"]   # memory order=10 先
@@ -1168,7 +1169,8 @@ async def test_prepare_calls_ctx_compress(mock_brain):
     assert ctx.n_at_call == 1
 
 
-def test_build_llm_messages_filters_old_tool_results_and_window():
+@pytest.mark.asyncio
+async def test_build_llm_messages_filters_old_tool_results_and_window():
     """视图派生:只保留最近 raw_turns 轮;已完成轮滤掉 tool/tool_calls。"""
     ex = ReActExecutor(brain=None, memory=NullMemory())
     ctx = Context(user_input="current", raw_turns=2)
@@ -1191,7 +1193,7 @@ def test_build_llm_messages_filters_old_tool_results_and_window():
     before = ctx.messages
     before_len = len(ctx.messages)
 
-    msgs = ex._build_llm_messages(ctx)
+    msgs = await ex._build_llm_messages(ctx)
     contents = [m.get("content") for m in msgs]
 
     # 最老一轮整体消失
