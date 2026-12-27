@@ -411,6 +411,24 @@ redaction:
   enabled: true
   patterns: []
 
+# P1 canonical facts / history retrieval / handover / extraction.
+facts:
+  max_tokens: 3000
+  consolidate_conflict_threshold: 3
+  consolidate_interval_hours: 24
+retrieval:
+  allow_main_session_read: false
+  trigger: tool            # tool | prefetch_hint（预留）
+  chunk_max_tokens: 800
+  snippet_max_tokens: 120
+  read_max_tokens: 8000
+  embedding_enabled: false
+  embedding_model: ""
+session_handover:
+  require_owner: true
+extraction:
+  interval_minutes: 5
+
 # MCP 新闻服务 — 独立 HTTP 服务，提供 search_news/get_hot_topics 等工具。
 # Agent 通过工厂共享的一条 SSE 长连接调用，服务端 async 处理并发。
 # 由 daemon 管理生命周期（启动时拉起，关闭时终止）。

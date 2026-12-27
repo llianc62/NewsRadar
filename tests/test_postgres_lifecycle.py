@@ -229,8 +229,13 @@ class TestInitSchema:
         # + news_distilled + news_embeddings（新闻提炼派生层）
         # + agent_usage + agent_context_events（观测基线）
         # + agent_turns（冷记忆轮次）
-        assert len(ddl_calls) == 12
+        assert len(ddl_calls) == 17
         assert any("agent_turns" in s for s in ddl_calls)
+        assert any("agent_facts" in s for s in ddl_calls)
+        assert any("agent_fact_versions" in s for s in ddl_calls)
+        assert any("retrieval_chunks" in s for s in ddl_calls)
+        assert any("agent_memory_deadletter" in s for s in ddl_calls)
+        assert any("agent_migration_state" in s for s in ddl_calls)
         assert any("memory_extract_cursor" in s for s in ddl_calls)
         assert any("agent_sessions" in s for s in ddl_calls)
         assert any("agent_messages" in s for s in ddl_calls)

@@ -392,6 +392,54 @@ def _load_redaction_config(raw: Dict) -> Dict:
     }
 
 
+def _load_facts_config(raw: Dict) -> Dict:
+    facts = raw.get("facts", {}) or {}
+    return {
+        "max_tokens": _to_positive_int(
+            facts.get("max_tokens", 3000), 3000),
+        "consolidate_conflict_threshold": _to_positive_int(
+            facts.get("consolidate_conflict_threshold", 3), 3),
+        "consolidate_interval_hours": _to_positive_int(
+            facts.get("consolidate_interval_hours", 24), 24),
+    }
+
+
+def _load_retrieval_config(raw: Dict) -> Dict:
+    retrieval = raw.get("retrieval", {}) or {}
+    trigger = str(retrieval.get("trigger", "tool") or "tool")
+    if trigger not in ("tool", "prefetch_hint"):
+        trigger = "tool"
+    return {
+        "allow_main_session_read": _parse_bool(
+            retrieval.get("allow_main_session_read", False), False),
+        "trigger": trigger,
+        "chunk_max_tokens": _to_positive_int(
+            retrieval.get("chunk_max_tokens", 800), 800),
+        "snippet_max_tokens": _to_positive_int(
+            retrieval.get("snippet_max_tokens", 120), 120),
+        "read_max_tokens": _to_positive_int(
+            retrieval.get("read_max_tokens", 8000), 8000),
+        "embedding_enabled": _parse_bool(
+            retrieval.get("embedding_enabled", False), False),
+        "embedding_model": str(retrieval.get("embedding_model", "") or ""),
+    }
+
+
+def _load_session_handover_config(raw: Dict) -> Dict:
+    handover = raw.get("session_handover", {}) or {}
+    return {
+        "require_owner": _parse_bool(handover.get("require_owner", True), True),
+    }
+
+
+def _load_extraction_config(raw: Dict) -> Dict:
+    extraction = raw.get("extraction", {}) or {}
+    return {
+        "interval_minutes": _to_positive_int(
+            extraction.get("interval_minutes", 5), 5),
+    }
+
+
 def _load_knowledge_config(raw: Dict) -> Dict:
     """加载 knowledge 配置段 - pgvector 知识库（独立于 agent.models 段）。
 
@@ -527,6 +575,10 @@ def load_config(path: str = "config/config.yaml") -> Dict[str, Any]:
         "blob": _load_blob_config(raw),
         "retention": _load_retention_config(raw),
         "redaction": _load_redaction_config(raw),
+        "facts": _load_facts_config(raw),
+        "retrieval": _load_retrieval_config(raw),
+        "session_handover": _load_session_handover_config(raw),
+        "extraction": _load_extraction_config(raw),
         "knowledge": _load_knowledge_config(raw),
         "mcp_server": _load_mcp_server_config(raw),
         "mcp_weixin": _load_mcp_weixin_config(raw, weixin_cfg["enabled"]),

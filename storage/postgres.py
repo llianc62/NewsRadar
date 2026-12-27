@@ -780,6 +780,91 @@ class PostgreSQL:
                     cur.execute(statement)
                 conn.commit()
 
+                # Migration 014: P1 facts, retrieval chunks, deadletter and
+                # migration state (idempotent).
+                for statement in (
+                    """CREATE TABLE IF NOT EXISTS agent_facts (
+                        fact_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        user_id TEXT NOT NULL DEFAULT 'owner',
+                        scope TEXT NOT NULL,
+                        content TEXT NOT NULL,
+                        status TEXT NOT NULL DEFAULT 'active'
+                            CHECK (status IN ('active', 'superseded')),
+                        source_message_ids BIGINT[] NOT NULL DEFAULT '{}',
+                        version INTEGER NOT NULL DEFAULT 1,
+                        superseded_by UUID,
+                        conflict_flag BOOLEAN NOT NULL DEFAULT false,
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    )""",
+                    """CREATE INDEX IF NOT EXISTS idx_agent_facts_scope
+                       ON agent_facts (user_id, scope, status)""",
+                    """CREATE INDEX IF NOT EXISTS idx_agent_facts_sources
+                       ON agent_facts USING GIN (source_message_ids)""",
+                    """CREATE TABLE IF NOT EXISTS agent_fact_versions (
+                        id BIGSERIAL PRIMARY KEY,
+                        fact_id UUID NOT NULL,
+                        version INTEGER NOT NULL,
+                        content TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        source_message_ids BIGINT[] NOT NULL DEFAULT '{}',
+                        op TEXT NOT NULL CHECK (op IN
+                            ('add', 'update', 'supersede',
+                             'consolidate', 'legacy')),
+                        reason TEXT NOT NULL DEFAULT '',
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        UNIQUE (fact_id, version)
+                    )""",
+                    """CREATE TABLE IF NOT EXISTS retrieval_chunks (
+                        chunk_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        user_id TEXT NOT NULL DEFAULT 'owner',
+                        session_id INTEGER NOT NULL,
+                        agent_id TEXT NOT NULL DEFAULT '0',
+                        source_kind TEXT NOT NULL CHECK (source_kind IN
+                            ('message', 'session_summary', 'legacy_summary')),
+                        source_message_ids BIGINT[] NOT NULL DEFAULT '{}',
+                        message_start_id BIGINT,
+                        message_end_id BIGINT,
+                        offset_start INTEGER NOT NULL DEFAULT 0,
+                        offset_end INTEGER NOT NULL DEFAULT 0,
+                        content TEXT NOT NULL,
+                        search_tokens TEXT NOT NULL DEFAULT '',
+                        token_count INTEGER NOT NULL DEFAULT 0,
+                        embedding vector(%s),
+                        embedding_model TEXT NOT NULL DEFAULT '',
+                        tsv TSVECTOR,
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    )""".replace("%s", str(KNOWLEDGE_EMBEDDING_DIM)),
+                    """CREATE INDEX IF NOT EXISTS idx_retrieval_chunks_tsv
+                       ON retrieval_chunks USING GIN (tsv)""",
+                    """CREATE INDEX IF NOT EXISTS idx_retrieval_chunks_user_session
+                       ON retrieval_chunks (user_id, session_id)""",
+                    """CREATE INDEX IF NOT EXISTS idx_retrieval_chunks_sources
+                       ON retrieval_chunks USING GIN (source_message_ids)""",
+                    """CREATE TABLE IF NOT EXISTS agent_memory_deadletter (
+                        id BIGSERIAL PRIMARY KEY,
+                        kind TEXT NOT NULL
+                            CHECK (kind IN ('extract', 'consolidate')),
+                        session_id INTEGER,
+                        scope TEXT NOT NULL DEFAULT '',
+                        message_start_id BIGINT,
+                        message_end_id BIGINT,
+                        reason TEXT NOT NULL,
+                        attempts INTEGER NOT NULL DEFAULT 1,
+                        payload_ref TEXT NOT NULL DEFAULT '',
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        replayed_at TIMESTAMPTZ
+                    )""",
+                    """CREATE TABLE IF NOT EXISTS agent_migration_state (
+                        name TEXT PRIMARY KEY,
+                        applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    )""",
+                    """CREATE INDEX IF NOT EXISTS idx_agent_messages_content_trgm
+                       ON agent_messages USING GIN (content gin_trgm_ops)""",
+                ):
+                    cur.execute(statement)
+                conn.commit()
+
         finally:
             self._pool.putconn(conn)
 
