@@ -99,6 +99,11 @@ class ShortTermMemory(Memory):
                 await self._fact_service.inject_blocks(ctx)
             except Exception as e:
                 logger.warning("fact inject failed, degrade: %s", e)
+        if getattr(ctx, "active_context", None) is not None:
+            # P2: layered view rebuilds history from DB blocks + Top N; do not
+            # preload the whole transcript into ctx.messages.
+            self._saved_up_to = len(ctx.messages)
+            return
         if not ctx.session_id or not self._db:
             return
         sid = self._parse_session_id(ctx.session_id)

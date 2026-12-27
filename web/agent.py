@@ -122,22 +122,28 @@ class ChatSession:
         return self.agents[key]
 
     async def history_messages(self) -> list[dict]:
-        """有序对话记录 -- 就近读取:current_agent 优先,None/异常/空兜底 DB。"""
+        """有序对话记录 -- DB 冷记忆投影(user/assistant)权威,不读内存窗口。
+
+        P2 memory.load 不再把全量历史载入 ctx.messages;重连/角色切换后
+        只有 DB 投影能保证历史不截断。DB 不可用/异常时才退回内存视图。
+        """
+        if self.db is not None:
+            try:
+                rows = await asyncio.to_thread(
+                    self.db.get_agent_messages, self.session_id, None)
+                return [
+                    {"role": r["role"], "content": r["content"]}
+                    for r in (rows or [])
+                    if r.get("role") in ("user", "assistant")
+                ]
+            except Exception:
+                pass  # DB 异常 -> 兜底 current_agent
         if self.current_agent is not None:
             try:
-                msgs = self.current_agent.get_conversation()
-                if msgs:
-                    return msgs
+                return self.current_agent.get_conversation()
             except Exception:
-                pass  # agent 读取异常 -> 兜底 DB
-        if self.db is None:
-            return []
-        try:
-            rows = await asyncio.to_thread(
-                self.db.get_agent_messages, self.session_id, None)
-            return [{"role": r["role"], "content": r["content"]} for r in rows]
-        except Exception:
-            return []
+                return []
+        return []
 
     def notify_closed(self, app_state) -> None:
         """WS 断开：等本轮落库后触发记忆提炼（fire-and-forget，非关闭会话）。"""
@@ -538,6 +544,38 @@ async def get_messages(request: Request, session_id: int, limit: int = 50):
     return {"messages": messages}
 
 
+# ── REST: 手动压缩（P2 layered context） ──────────────────────────
+
+@router.post("/api/agent/sessions/{session_id}/compact")
+async def compact_session(request: Request, session_id: int):
+    """手动触发会话压缩（同一把 session 锁，不涉及报告 ephemeral 轮）。"""
+    db = request.app.state.db
+    row = db.get_session_acl_row(session_id)
+    if row is None:
+        return JSONResponse({"ok": False, "error": "会话不存在"},
+                            status_code=404)
+    actor = getattr(request.state, "actor", "owner") or "owner"
+    cfg = getattr(request.app.state, "agent_config", {}) or {}
+    require_owner = bool(
+        (cfg.get("session_handover") or {}).get("require_owner", True))
+    owner = str(row.get("owner_agent_id") or "0")
+    if require_owner and actor not in ("owner", owner):
+        return JSONResponse({"ok": False, "error": "not allowed"},
+                            status_code=403)
+    factory = getattr(request.app.state, "agent_factory", None)
+    compactor = getattr(factory, "compactor", None) if factory else None
+    if compactor is None:
+        return JSONResponse({"ok": False, "error": "compactor unavailable"},
+                            status_code=503)
+    user_id = str(row.get("user_id") or "owner")
+    result = await compactor.manual_compact(session_id, user_id=user_id)
+    return {
+        "triggered": bool(result.get("triggered", True)),
+        "summarized": int(result.get("summarized", 0)),
+        "merged": int(result.get("merged", 0)),
+        "evicted": int(result.get("evicted", 0)),
+        "error": result.get("error"),
+    }
 # ── REST: 会话移交（owner_agent_id 转移） ──
 
 @router.post("/api/agent/sessions/{session_id}/handover")

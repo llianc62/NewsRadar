@@ -67,6 +67,13 @@ def _message_tokens(msg) -> int:
 
 def context_breakdown(ctx: Context, tool_schemas: list[dict] | None = None) -> dict[str, int]:
     """Estimate token split mirroring ``_build_llm_messages``; never mutates ctx."""
+    active = getattr(ctx, "active_context", None)
+    if active is not None:
+        fn = getattr(active, "breakdown_sync", None)
+        if fn is not None:
+            b = fn(ctx, tool_schemas)
+            if b is not None:
+                return b
     system = estimate_tokens(ctx.system_prompt)
     tools = (
         estimate_tokens(json.dumps(tool_schemas, ensure_ascii=False))

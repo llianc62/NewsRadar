@@ -176,6 +176,12 @@ class NewsRadarDaemon:
         重试耗尽)时先回收子进程再抛出,避免留下占住端口的孤儿。
         """
         agent_cfg = self.config["agent"]
+        deprecated = [k for k in (
+            "window_size", "compress_threshold", "compress_target",
+            "min_window", "compression_strategy") if k in agent_cfg]
+        if deprecated:
+            print("[Config] deprecated agent compression keys ignored by "
+                  f"P2 context: {', '.join(deprecated)}")
         cold_store = self._build_cold_store()
         try:
             agent_factory = AgentFactory(
@@ -184,11 +190,11 @@ class NewsRadarDaemon:
                 mcp_cfg=mcp_cfg,
                 mcp_weixin_cfg=self.config.get("mcp_weixin", {}),
                 base_prompt=base_prompt,
-                window_size=agent_cfg["window_size"],
-                max_context_tokens=agent_cfg["max_context_tokens"],
-                compress_threshold=agent_cfg["compress_threshold"],
-                compress_target=agent_cfg["compress_target"],
-                min_window=agent_cfg["min_window"],
+                window_size=agent_cfg.get("window_size", 20),
+                max_context_tokens=agent_cfg.get("max_context_tokens", 128000),
+                compress_threshold=agent_cfg.get("compress_threshold", 0.7),
+                compress_target=agent_cfg.get("compress_target", 0.5),
+                min_window=agent_cfg.get("min_window", 2),
                 timezone=self.config["app"]["timezone"],
                 cold_store=cold_store,
                 user_id=str(agent_cfg.get("user_id") or "owner"),
@@ -196,6 +202,7 @@ class NewsRadarDaemon:
                 retrieval_config=self.config.get("retrieval", {}),
                 session_handover_config=self.config.get("session_handover", {}),
                 extraction_config=self.config.get("extraction", {}),
+                context_config=self.config.get("context", {}),
             )
             await agent_factory.start()
         except BaseException:

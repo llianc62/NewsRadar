@@ -352,8 +352,8 @@ class TestAgentFactoryResolveKnowledge:
 
 class TestAgentFactoryBuild:
     @pytest.mark.asyncio
-    async def test_build_wires_long_term_memory_and_compression(self):
-        """build() 装配带 memory_id 的 LongTermMemory,压缩参数交给 Agent/Context。"""
+    async def test_build_wires_long_term_memory_and_p2_context(self):
+        """build() 装配带 memory_id 的 LongTermMemory 与 P2 budget/ActiveContext/Compactor。"""
         from agent.memory import LongTermMemory
 
         models = {"default": {"protocol": "openai", "model": "gpt-4o-mini", "api_key": "sk-test"}}
@@ -373,19 +373,18 @@ class TestAgentFactoryBuild:
         assert isinstance(agent.memory, LongTermMemory)
         assert agent.memory._memory_id == defn.id
         assert agent.memory._agent_id == defn.id
-        assert agent.memory._window_size == 7
         assert agent.memory._fact_service is factory.fact_service
-        # 压缩参数落在 Agent(→ Context)
-        assert agent._summarize is not None
-        assert agent._compress_threshold == 0.6
-        assert agent._compress_target == 0.4
-        assert agent._min_window == 1
-        assert agent._window_size == 7
-        # _make_ctx 是唯一把 Agent 参数接到 Context.compress 的链路
+        # P2 上下文组件注入 Agent(→ Context)
+        assert agent._active_context is factory.active_context
+        assert agent._compactor is factory.compactor
+        assert agent._working_budget is factory.budget
+        assert factory.budget.working_budget_tokens == 128000
+        assert agent._summarize is not None  # legacy summarizer kept compatible
         ctx = await agent._make_ctx("hi", "1", "default")
-        assert ctx.summarize is not None
-        assert ctx.compress_target == 0.4
-        assert ctx.min_window == 1
+        assert ctx.active_context is factory.active_context
+        assert ctx.compactor is factory.compactor
+        assert ctx.working_budget is factory.budget
+        assert ctx.max_context_tokens == factory.budget.working_budget_tokens
 
     def test_short_memory_reads_user_profile_with_embedding(self, monkeypatch):
         """默认助手装配 FactService；embedding 启用时由检索服务持有。"""
@@ -1042,10 +1041,13 @@ class _StubLLM:
             yield AIMessageChunk(content=self.reply[i:i + 4])
 
 
-def _e2e_db(this_rows=None, summary=None, facts=None) -> MagicMock:
-    """Fake db:只提供 Memory.load/save 与 FactService 触及的方法。"""
+def _e2e_db(this_rows=None, summary=None, facts=None, turns=None) -> MagicMock:
+    """Fake db:只提供 Memory.load/save、facts 与 P2 context 查询方法。"""
     db = MagicMock()
     db.get_agent_messages.return_value = this_rows or []
+    db.list_completed_turn_messages.return_value = turns or []
+    db.list_context_blocks.return_value = []
+    db.max_context_block_end.return_value = None
     db.list_active_facts.return_value = facts or []
     db.get_recent_memories.side_effect = lambda memory_id, limit=5, memory_type=None: (
         (summary or []) if memory_type == "summary" else []
@@ -1089,6 +1091,14 @@ async def test_role_agent_full_chain():
             {"fact_id": "f1", "scope": "__user__", "content": "用户偏好价值投资"},
             {"fact_id": "f2", "scope": "agent-9", "content": "巴菲特偏好价值投资"},
         ],
+        turns=[
+            {"id": 101, "session_id": 5, "turn_id": 1, "role": "user",
+             "content": "本会话问题", "agent_id": "0", "tool_calls": None,
+             "tool_call_id": None, "tool_name": None, "reasoning": None},
+            {"id": 102, "session_id": 5, "turn_id": 1, "role": "assistant",
+             "content": "本会话回答", "agent_id": "0", "tool_calls": None,
+             "tool_call_id": None, "tool_name": None, "reasoning": None},
+        ],
     )
     factory = AgentFactory(
         _models_cfg(), db, Registry(), base_prompt="# 基座提示",
@@ -1113,11 +1123,14 @@ async def test_role_agent_full_chain():
 
     await agent.activate("5")
     assert agent._ctx.summarize is not None
-    # 显示侧只含本会话,上一会话不串入
-    assert [c["content"] for c in agent.get_conversation()] == [
-        "本会话问题", "本会话回答",
-    ]
-    assert all("旧会话" not in c["content"] for c in agent.get_conversation())
+    # P2: memory.load 不把历史灌进 ctx.messages；视图由 DB Top N/块重建
+    assert agent._ctx.messages == []
+    assert agent._ctx.active_context is factory.active_context
+    view = await agent.executor._build_llm_messages(agent._ctx)
+    view_contents = [str(m.get("content") or "") for m in view]
+    assert "本会话问题" in view_contents and "本会话回答" in view_contents
+    assert all("旧会话" not in c for c in view_contents)
+    assert all("上一会话" not in c for c in view_contents)
 
     # activate 时注入 global + role facts（旧用户画像/相关记忆块不再出现）
     facts_blocks = [b for b in agent._ctx.memories if b.source == "facts"]

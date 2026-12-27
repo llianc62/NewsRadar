@@ -275,6 +275,27 @@ async def test_completed_topn_omits_reasoning_keeps_tool_pairing_and_current_rea
 
 
 @pytest.mark.asyncio
+async def test_interrupted_turn_orphan_tool_call_is_dropped_from_view():
+    rows = [
+        {"id": 1, "session_id": 1, "turn_id": 1, "role": "user",
+         "content": "问题", "tool_calls": None, "reasoning": None},
+        {"id": 2, "session_id": 1, "turn_id": 1, "role": "assistant",
+         "content": "", "tool_calls": [{"name": "t", "args": {}, "id": "c1"}],
+         "reasoning": None},
+        {"id": 3, "session_id": 1, "turn_id": 1, "role": "tool",
+         "content": "孤儿工具结果", "tool_calls": None, "tool_call_id": "other",
+         "tool_name": "t", "reasoning": None},
+    ]
+    db = FakeDB(rows)
+    active = ActiveContext(db, BudgetConfig.from_config(_cfg()))
+    ctx = _ctx(turn_id=9)
+    msgs = await active.build_messages(ctx)
+    assert not any(m.get("tool_calls") for m in msgs)
+    assert not any(m.get("role") == "tool" for m in msgs)
+    assert any(m.get("content") == "问题" for m in msgs)
+
+
+@pytest.mark.asyncio
 async def test_ephemeral_view_never_reads_blocks_and_estimate(env):
     db, active, ctx = env
     eph = _ctx(persist=False)

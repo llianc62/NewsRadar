@@ -445,7 +445,10 @@ class AgentFactory:
             compress_target=self._compress_target,
             min_window=self._min_window,
             window_size=self._window_size,
-            observer=UsageObserver(self._db),
+            observer=self._observer,
+            active_context=self.active_context,
+            compactor=self.compactor,
+            working_budget=self.budget,
         )
         if defn.tasks:
             from .tasks import AgentTaskRunner

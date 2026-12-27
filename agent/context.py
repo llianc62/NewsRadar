@@ -354,6 +354,41 @@ def _row_to_dict(row: Any, *, include_reasoning: bool) -> dict:
     return {"role": role, "content": content}
 
 
+def _sanitize_tool_pairing(msgs: list[dict]) -> list[dict]:
+    """Drop orphan tool calls/results so the LLM view keeps valid pairing."""
+    future_tool_ids = {
+        m.get("tool_call_id") for m in msgs
+        if m.get("role") == "tool" and m.get("tool_call_id")
+    }
+    declared: set[str] = set()
+    answered: set[str] = set()
+    out: list[dict] = []
+    for m in msgs:
+        role = m.get("role")
+        if role == "assistant" and m.get("tool_calls"):
+            kept = [tc for tc in m["tool_calls"]
+                    if tc.get("id") in future_tool_ids]
+            if kept:
+                nm = dict(m)
+                nm["tool_calls"] = kept
+                for tc in kept:
+                    declared.add(tc["id"])
+                out.append(nm)
+            elif m.get("content"):
+                nm = dict(m)
+                nm.pop("tool_calls", None)
+                out.append(nm)
+            continue
+        if role == "tool":
+            tid = m.get("tool_call_id")
+            if tid and tid in declared and tid not in answered:
+                answered.add(tid)
+                out.append(m)
+            continue
+        out.append(m)
+    return out
+
+
 def _raw_turn_text(turn: list[dict]) -> str:
     u = next((str(r.get("content") or "") for r in turn
               if r.get("role") == "user"), "")
@@ -604,22 +639,33 @@ class ActiveContext:
 
         top_msgs: list[dict] = []
         for turn in included:
-            for row in turn:
-                top_msgs.append(_row_to_dict(row, include_reasoning=False))
+            turn_msgs = [_row_to_dict(row, include_reasoning=False)
+                         for row in turn]
+            top_msgs.extend(_sanitize_tool_pairing(turn_msgs))
         msgs.extend(top_msgs)
 
-        current_msgs: list[dict] = []
+        current_slice = self._current_slice(ctx)
+        raw_current = [
+            _message_to_dict(m, include_reasoning=True)
+            for m in current_slice
+        ]
+        current_msgs = _sanitize_tool_pairing(raw_current)
+        tool_src = {
+            getattr(m, "tool_call_id", None): m
+            for m in current_slice
+            if getattr(m, "role", "") == "tool"
+        }
         retrieval = 0
         current_tokens = 0
-        for m in self._current_slice(ctx):
-            d = _message_to_dict(m, include_reasoning=True)
-            current_msgs.append(d)
+        for d in current_msgs:
             toks = self.token_counter.estimate_messages([d])
-            if (getattr(m, "role", "") == "tool"
-                    and getattr(m, "name", "") in _RETRIEVAL_TOOLS):
-                retrieval += toks
-            else:
-                current_tokens += toks
+            if d.get("role") == "tool":
+                src = tool_src.get(d.get("tool_call_id"))
+                if (src is not None
+                        and getattr(src, "name", "") in _RETRIEVAL_TOOLS):
+                    retrieval += toks
+                    continue
+            current_tokens += toks
         msgs.extend(current_msgs)
 
         facts = sum(

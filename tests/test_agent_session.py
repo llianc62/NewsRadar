@@ -142,8 +142,8 @@ class _FakeAgentBase:
 
 
 @pytest.mark.asyncio
-async def test_history_prefers_agent_over_db(monkeypatch):
-    """就近读取:current_agent 有记录时不查 DB。"""
+async def test_history_prefers_db_projection_over_memory_agent(monkeypatch):
+    """P2: DB 冷记忆投影权威；内存窗口不再承担历史显示。"""
     monkeypatch.setattr("web.agent._sessions", {})
 
     class _DB:
@@ -152,14 +152,53 @@ async def test_history_prefers_agent_over_db(monkeypatch):
 
         def get_agent_messages(self, sid, limit=50):
             self.queries += 1
-            return [{"role": "user", "content": "db"}]
+            return [
+                {"role": "user", "content": "db"},
+                {"role": "tool", "content": "hidden-tool"},
+                {"role": "assistant", "content": "db-a"},
+            ]
 
     db = _DB()
     sess = get_session(1, db=db)
     sess.current_agent = _FakeAgentBase([{"role": "user", "content": "agent"}])
     msgs = await sess.history_messages()
-    assert msgs == [{"role": "user", "content": "agent"}]
-    assert db.queries == 0  # 未兜底
+    assert msgs == [
+        {"role": "user", "content": "db"},
+        {"role": "assistant", "content": "db-a"},
+    ]
+    assert db.queries == 1
+
+
+@pytest.mark.asyncio
+async def test_history_survives_reload_and_role_switch_after_memory_load_skips(monkeypatch):
+    """回归: memory.load 不再填充 ctx.messages 后,重连/角色切换仍显示完整 DB 历史。"""
+    monkeypatch.setattr("web.agent._sessions", {})
+
+    class _ReloadedAgent(_FakeAgentBase):
+        def __init__(self, conversation):
+            super().__init__(conversation)
+
+    class _DB:
+        def get_agent_messages(self, sid, limit=50):
+            assert sid == 12 and limit is None
+            return [
+                {"role": "user", "content": "旧问题"},
+                {"role": "assistant", "content": "旧答复"},
+                {"role": "user", "content": "新问题"},
+                {"role": "assistant", "content": "新答复"},
+            ]
+
+    sess = get_session(12, db=_DB())
+    sess.current_agent = _ReloadedAgent([])  # memory.load 后内存 ctx 为空
+    msgs = await sess.history_messages()
+    assert [m["content"] for m in msgs] == [
+        "旧问题", "旧答复", "新问题", "新答复",
+    ]
+
+    # 角色切换:新 agent 内存窗口只带最近内容也不影响 DB 全量投影
+    sess.current_agent = _ReloadedAgent([{"role": "user", "content": "新问题"}])
+    msgs2 = await sess.history_messages()
+    assert len(msgs2) == 4
 
 
 @pytest.mark.asyncio
@@ -766,13 +805,13 @@ def test_ws_reconnect_after_done_sends_snapshot(monkeypatch):
         # 跑完后 agent 对话记录(热源)含完整轮次
         assert fake_agent.get_conversation() == [{"role": "user", "content": "hi"}]
 
-        # 重连:只收 snapshot(就近 agent),不 replay resume/done
+        # 重连:只收 snapshot(DB 冷记忆投影),不 replay resume/done
         with client.websocket_connect("/api/agent/ws?session_id=11") as ws2:
             msg = ws2.receive_json()
             assert msg["type"] == "snapshot"
             assert msg["running"] is False
             assert msg["partial"] == ""
-            assert msg["messages"] == [{"role": "user", "content": "hi"}]
+            assert msg["messages"] == [{"role": "user", "content": "历史问题"}]
 
 
 def test_ws_switch_message(monkeypatch):

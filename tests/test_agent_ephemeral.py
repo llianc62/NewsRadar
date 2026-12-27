@@ -74,18 +74,18 @@ async def test_ephemeral_chat_without_resident_ctx_leaves_ctx_none():
 
 
 @pytest.mark.asyncio
-async def test_ephemeral_chat_uses_empty_summary_and_keeps_mirror():
+async def test_ephemeral_chat_uses_empty_summary_and_no_resident_mirror():
     ex = FakeExecutor()
     agent = _agent(ex)
-    agent._ctx_summary = "resident summary"
-    agent._ctx_summarized_turns = 3
+    assert not hasattr(agent, "_ctx_summary")
+    assert not hasattr(agent, "_ctx_summarized_turns")
 
     [_ async for _ in agent.chat_stream("report", session_id="94", persist=False)]
 
     eph = ex.contexts[0]
     assert eph._summary == "" and eph._summarized_turns == 0
-    assert agent._ctx_summary == "resident summary"
-    assert agent._ctx_summarized_turns == 3
+    assert not hasattr(agent, "_ctx_summary")
+    assert not hasattr(agent, "_ctx_summarized_turns")
 
 
 @pytest.mark.asyncio

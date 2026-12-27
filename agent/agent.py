@@ -72,6 +72,9 @@ class DefaultAgent:
         compress_target: float = 0.5,
         min_window: int = 2,
         observer=None,
+        active_context=None,
+        compactor=None,
+        working_budget=None,
     ):
         if running_mode not in ("strict", "normal", "loose"):
             raise ValueError(f"Invalid running_mode: {running_mode}")
@@ -84,8 +87,9 @@ class DefaultAgent:
         self._compress_target = compress_target
         self._min_window = min_window
         self._observer = observer
-        self._ctx_summary = ""            # 摘要镜像:activate 重建 ctx 仍存续
-        self._ctx_summarized_turns = 0
+        self._active_context = active_context
+        self._compactor = compactor
+        self._working_budget = working_budget
         self.brain = ModelHub(config=config)
         self.memory = memory or NullMemory()
         self._knowledge = knowledge
@@ -119,6 +123,13 @@ class DefaultAgent:
         """构建本次调用的 Context（仅基本字段，知识/记忆由 executor 注入）。"""
         agent_id = str(getattr(self.memory, "agent_id", "") or "0")
         user_id = str(getattr(self.memory, "user_id", "") or "owner")
+        budget = self._working_budget
+        max_context = (budget.working_budget_tokens if budget is not None
+                       else self._max_context_tokens)
+        compress_threshold = (
+            budget.trigger_tokens / budget.working_budget_tokens
+            if budget is not None and budget.working_budget_tokens else
+            self._compress_threshold)
         return Context(
             user_input=user_input,
             session_id=session_id,
@@ -128,15 +139,16 @@ class DefaultAgent:
             persist=persist,
             agent_id=agent_id,
             user_id=user_id,
-            max_context_tokens=self._max_context_tokens,
-            compress_threshold=self._compress_threshold,
+            max_context_tokens=max_context,
+            compress_threshold=compress_threshold,
             raw_turns=self._window_size,
             summarize=self._summarize,
             compress_target=self._compress_target,
             min_window=self._min_window,
             window_size=self._window_size,
-            _summary=self._ctx_summary if persist else "",
-            _summarized_turns=self._ctx_summarized_turns if persist else 0,
+            active_context=self._active_context,
+            working_budget=budget,
+            compactor=self._compactor,
             observer=self._observer,
         )
 
@@ -233,9 +245,6 @@ class DefaultAgent:
         """执行一次完整的 Agent 调用（非流式）。"""
         ctx = await self._get_or_create_ctx(user_input, session_id, model_name, persist)
         output = await self.executor.run(ctx)
-        if ctx.persist:
-            self._ctx_summary = ctx._summary
-            self._ctx_summarized_turns = ctx._summarized_turns
         return AgentResult(
             content=output,
             model_used=ctx.final_output and _last_model_used(ctx),
@@ -252,13 +261,8 @@ class DefaultAgent:
     ) -> AsyncIterator[str]:
         """流式版本 -- 逐 token 返回 LLM 输出。"""
         ctx = await self._get_or_create_ctx(user_input, session_id, model_name, persist)
-        try:
-            async for token in self.executor.run_stream(ctx):
-                yield token
-        finally:
-            if ctx.persist:
-                self._ctx_summary = ctx._summary
-                self._ctx_summarized_turns = ctx._summarized_turns
+        async for token in self.executor.run_stream(ctx):
+            yield token
 
 
 # ═════════════════════════════════════════════════════════════════
