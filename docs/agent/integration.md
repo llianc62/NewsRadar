@@ -1,6 +1,7 @@
 # Agent 与现有系统的融合
 
-> **父文档**: [architecture-v1.md](architecture-v1.md)
+> **父文档**: [architecture-v1.md](architecture-v1.md)  
+> **2026-12-27 变更（上下文/记忆重构）**：§2/§3 的接线叙述仍保留；§4 旧 DDL 已按 P0-P3 现行 schema 更新（`agent_messages` 扩为含 tool/reasoning 的冷记忆，新增 `agent_turns`/`agent_facts`/`retrieval_chunks`/`context_blocks`/观测表；检索为关键词 + 可选 pgvector 语义）。机制见 [context.md](context.md)、[memory.md](memory.md)，设计见 [spec](../specs/2026-12-27-agent-context-memory-redesign.md)。
 
 ---
 
@@ -30,6 +31,8 @@
 
 ## 3. main.py 改动
 
+> **2026-12-27 变更**：下方是 Phase 0 的接线示意；现行 `main.py:_build_agent_factory`（`main.py:172-214`）还会注入 `cold_store`、`user_id`、`facts/retrieval/session_handover/extraction/context` 配置与 `AgentCleanup` 定时任务，`AgentFactory.start()` 负责 outbox 重放、遗留 turn 对账、旧记忆迁移与提取器定时器。角色编排 `persona` 子系统已移除，当前使用 `agent_definitions` 角色 + WS `switch` + `SessionHandoverService` 会话移交（见 [memory.md](memory.md) §6）。
+
 ```python
 # main.py 中 create_app() 之前：启动 MCP Server + 构建 AgentFactory
 await self._start_mcp_server(mcp_cfg)          # 聊天室 agent 依赖 MCP
@@ -43,65 +46,64 @@ app = create_app(db, s3_config, queues=queues, crawler=crawler,
 
 Agent 路由在 `create_app()` 中**始终**注册（`web/agent.py`）。聊天室 agent 由 `_build_chat_agent` per-session 惰性构建，在没有模型配置时 WebSocket 端点返回"模型未配置"错误。
 
-### 角色编排接线（Phase B/C）
+### 角色与多 agent（2026-12-27 现状）
 
-当 `config["personas"]` 非空时，额外构建 `PersonaOrchestrator` 挂 `app.state.persona_orchestrator`；`PersonaRegistry` 挂 `app.state.persona_registry` 供前端 `/api/agent/personas` 拉取。WebSocket chat 消息扩展 `persona`（单角色）/ `personas`（团队会诊）字段，`web/agent.py` 优先路由到 orchestrator/registry，降级到默认聊天 agent（`_build_chat_agent`）。详见 [persona.md](persona.md)。
+早期 Phase B/C 的 `PersonaOrchestrator` / `PersonaRegistry` 与 WebSocket `persona/personas` 字段已移除。当前角色来自 `agent_definitions`，由 `AgentFactory.build(defn)` 装配；会话内通过 WS `switch` 切换执行体，跨 agent 协作通过 `SessionHandoverService` 修改会话 `owner_agent_id`（主会话禁止移交，见 [memory.md](memory.md) §6）。
 
 ---
 
 ## 4. 数据库表
 
-### 会话管理
+> 2026-12-27 重构后，本节以 `storage/postgres.py::_init_agent_schema()`（`storage/postgres.py:913-1070`）与迁移 013-016（`storage/postgres.py:636-910`）为准；完整机制见 [context.md](context.md)、[memory.md](memory.md)。
+
+### 会话与冷记忆（现行）
 
 ```sql
-CREATE TABLE IF NOT EXISTS agent_sessions (
+-- 字段摘要；完整 DDL/索引见 storage/postgres.py:913-1070
+CREATE TABLE agent_sessions (
     id SERIAL PRIMARY KEY,
     title TEXT NOT NULL DEFAULT '新会话',
     message_count INTEGER DEFAULT 0,
-    created_at TIMESTAMPTZ DEFAULT NOW(),
-    updated_at TIMESTAMPTZ DEFAULT NOW()
+    user_id TEXT NOT NULL DEFAULT 'owner',
+    ttl_override_days INTEGER,
+    owner_agent_id TEXT NOT NULL DEFAULT '0',
+    is_main BOOLEAN DEFAULT false,
+    created_at/updated_at TIMESTAMPTZ
 );
 
-CREATE TABLE IF NOT EXISTS agent_messages (
-    id SERIAL PRIMARY KEY,
+CREATE TABLE agent_turns (
+    id BIGSERIAL PRIMARY KEY,
     session_id INTEGER NOT NULL REFERENCES agent_sessions(id) ON DELETE CASCADE,
-    role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
-    content TEXT NOT NULL,
-    created_at TIMESTAMPTZ DEFAULT NOW()
+    user_id TEXT, agent_id TEXT, user_message_id BIGINT,
+    state TEXT CHECK (state IN ('running','completed','interrupted','error','dirty')),
+    started_at TIMESTAMPTZ, ended_at TIMESTAMPTZ
 );
 
-CREATE INDEX IF NOT EXISTS idx_agent_messages_session
-    ON agent_messages(session_id, created_at);
-```
-
-### 记忆存储（Phase 2，无 pgvector）
-
-```sql
-CREATE TABLE IF NOT EXISTS agent_memories (
-    id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    session_id  TEXT NOT NULL,
-    memory_id   TEXT NOT NULL DEFAULT '',
-    memory_type TEXT NOT NULL DEFAULT 'summary',
-    content     TEXT NOT NULL,
-    created_at  TIMESTAMPTZ DEFAULT now(),
-    updated_at  TIMESTAMPTZ DEFAULT now()
+CREATE TABLE agent_messages (
+    id BIGSERIAL PRIMARY KEY,
+    session_id INTEGER NOT NULL REFERENCES agent_sessions(id) ON DELETE CASCADE,
+    turn_id BIGINT, role TEXT CHECK (role IN ('user','assistant','tool')),
+    agent_id TEXT, model_version TEXT, content TEXT, content_ref TEXT,
+    tool_calls JSONB, tool_call_id TEXT, tool_name TEXT,
+    reasoning TEXT, reasoning_ref TEXT, token_count INTEGER,
+    redacted BOOLEAN, user_id TEXT, created_at TIMESTAMPTZ
 );
-
-CREATE INDEX IF NOT EXISTS idx_memories_session
-    ON agent_memories(session_id, created_at DESC);
-
-CREATE INDEX IF NOT EXISTS idx_memories_search
-    ON agent_memories USING GIN (to_tsvector('simple', content));
 ```
 
-**说明**：记忆系统**不使用 pgvector**。搜索策略：
-- CJK 文本 → jieba TF-IDF 提取关键词 → `content ILIKE ANY(patterns)`（GIN + pg_trgm 双重索引）
-- ASCII 文本 → `to_tsvector('english', content) @@ to_tsquery('english', ...)`（FTS + ts_rank）
-- 索引：`idx_memories_search`（GIN `to_tsvector('english', content)`）+ `idx_memories_search_trgm`（GIN `content gin_trgm_ops`）
+Web/微信显示与旧读路径仍只投影 `role IN ('user','assistant')`（`storage/postgres.py:1301`）；tool 行只进冷记忆、检索与提炼。
+
+### 记忆、事实与检索（2026-12-27 P1 替换）
+
+旧 `agent_memories` 表保留作 P1 一次性迁移源/遗留兼容（`memory_type=fact/summary` → `agent_facts`/`retrieval_chunks`），新运行链路不再写入或注入它。现行表：
+
+- `agent_facts` / `agent_fact_versions`：canonical facts 当前版本与版本历史（`op` = `add|update|supersede|consolidate|legacy`），`scope` 为 `__user__` 或角色 id，带 `source_message_ids`、`conflict_flag`、`superseded_by`。
+- `retrieval_chunks`：检索索引 chunk；关键词 `search_tokens + tsv`、`source_message_ids`、`offset_start/end`，以及可空 `embedding vector(KNOWLEDGE_EMBEDDING_DIM)`。**语义检索可选**：`retrieval.embedding.enabled` 默认关闭；开启且服务可用时做 HNSW 语义召回并与关键词 RRF 混合，失败降级关键词（详见 [memory.md](memory.md) §4）。
+- `context_blocks`：按 session 持久化 `raw/compressed/merged` 块链（`active`、`replaced_by_block_id`、`source_block_ids`、`merge_depth`），见 [context.md](context.md) §3。
+- `agent_memory_deadletter`：`extract|consolidate` 失败批次留档；`agent_usage` / `agent_context_events`：usage 与上下文事件观测；`memory_extract_cursor`：提炼游标。
 
 ### 知识库存储（Phase 3，使用 pgvector）
 
-> 与记忆系统不同：知识库**使用 pgvector** 语义向量检索。详见 [phase3-knowledge.md](phase3-knowledge.md)。
+> 知识库独立于 Agent 记忆检索：知识库使用 `knowledge_chunks` + pgvector；Agent 记忆检索使用 `retrieval_chunks`（关键词必选、embedding 可选），详见 [phase3-knowledge.md](phase3-knowledge.md) 与 [memory.md](memory.md)。
 
 ```sql
 CREATE EXTENSION IF NOT EXISTS vector;
