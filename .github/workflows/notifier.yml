@@ -2,7 +2,7 @@ name: News Notify
 
 on:
   schedule:
-    - cron: "0 22,0,4,6,8,12,14 * * *"  # Beijing 6,8,12,14,16,20,22
+    - cron: "33 22,0,4,6,8,12,14 * * *"  # Beijing 6,8,12,14,16,20,22 at :33
   workflow_dispatch:
 
 concurrency:
