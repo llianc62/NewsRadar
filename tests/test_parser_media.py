@@ -111,3 +111,23 @@ def test_parse_metadata_scalar_no_empty_override_and_tags_override_kept():
     html = "<html><head><meta name=\"author\" content=\"John Doe\"></head><body><p>" + "正文内容。" * 20 + "</p></body></html>"
     result = P().parse(html, "https://e/a")
     assert result["author"] == "John Doe" and result["tags"] == []
+
+def test_parse_table_cell_image_kept_as_markdown():
+    # 人民日报版式：正文图放在 <table><td> 里（图片行 + 图注行）
+    body = "在西太平洋深海，科考船记录下海底生命景象。" * 8
+    html = (
+        "<html><head><title>深海生命</title></head><body><article>"
+        "<table class=\"pci_c\"><tbody>"
+        "<tr><td align=\"center\"><img "
+        "src=\"http://paper.people.com.cn/rmrb/pc/pic/202612/28/a.jpg\" "
+        "class=\"picture-illustrating\"></td></tr>"
+        "<tr><td><p>图注：科考船采集水样。</p></td></tr>"
+        "</tbody></table>"
+        f"<p>{body}</p></article></body></html>"
+    )
+    result = HtmlParser().parse(
+        html, "http://world.people.com.cn/n1/2026/1228/c1002-40858734.html")
+    assert result is not None
+    assert ("![](http://paper.people.com.cn/rmrb/pc/pic/202612/28/a.jpg)"
+            in result["markdown"])
+    assert "图注：科考船采集水样。" in result["markdown"]
