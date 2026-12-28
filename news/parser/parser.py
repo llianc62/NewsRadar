@@ -399,6 +399,7 @@ class HtmlParser:
             heading_style="ATX",
             escape_asterisks=False,
             escape_underscores=False,
+            keep_inline_images_in=["td", "th"],
         )
 
     def _format_markdown(self, markdown: str) -> str:
