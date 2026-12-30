@@ -330,14 +330,17 @@ class HtmlParser:
         r"!\[[^\]]*\]\([^)\s]+\)|<img[^>]+src=", re.IGNORECASE,
     )
 
+    # 纯文本内容下限；子类可在高置信正文提取时覆写（如短讯源）
+    _MIN_CONTENT_CHARS = 50
+
     @classmethod
     def _markdown_has_content(cls, markdown: str) -> bool:
-        """Markdown 是否有可用内容：文本超 50 字符，或含图片引用。
+        """Markdown 是否有可用内容：文本达到 _MIN_CONTENT_CHARS 字符，或含图片引用。
 
         长图稿的正文就是一两张图 + 两行署名，纯文本阈值会误杀。
         """
         text = (markdown or "").strip()
-        if len(text) > 50:
+        if len(text) >= cls._MIN_CONTENT_CHARS:
             return True
         return bool(cls._MD_IMAGE_RE.search(text))
 

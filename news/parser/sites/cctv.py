@@ -30,6 +30,10 @@ class CctvParser(HtmlParser):
         re.DOTALL,
     )
 
+    # contentdate 是站方显式正文变量（非整页 readability 猜测），短讯可短至 20 字；
+    # 无 contentdate 的整页兜底仍受质量门（site_shell / hard_fail）约束。
+    _MIN_CONTENT_CHARS = 20
+
     def _extract(self, html: str, url: str = "") -> tuple[str, dict]:
         """从 JS 变量提取正文 HTML，清洗标题后缀。"""
         content_html = self._extract_contentdate(html)

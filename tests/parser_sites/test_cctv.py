@@ -2,6 +2,7 @@
 
 from pathlib import Path
 
+from news.parser import registry
 from news.parser.sites.cctv import CctvParser
 
 FIXTURES = Path(__file__).parent
@@ -17,6 +18,29 @@ class TestCctvParser:
         parser = CctvParser()
         result = parser.parse(html)
         assert result is None
+
+    def test_accepts_short_contentdate_news(self):
+        """短讯（<50 字、无图）正文来自 contentdate 时应被接受（issue #31）。"""
+        body = "新华社德黑兰12月30日电　据伊朗媒体30日报道，本月20日死于汽车爆炸的伊朗科学家系遭以色列暗杀。"
+        html = (
+            "<html><head><title>短讯标题_新闻频道_央视网(cctv.com)</title></head><body>"
+            "<div id='content_area'></div>"
+            f"<script>var contentdate = '<p>　　{body}</p>'</script>"
+            "</body></html>"
+        )
+        result = CctvParser().parse(html)
+        assert result is not None
+        assert body in result["markdown"]
+        assert result["title"] == "短讯标题"
+        assert result["quality"]["hard_fail"] is False
+
+    def test_rejects_too_short_contentdate_garbage(self):
+        """contentdate 只有几个字（无图）仍判空。"""
+        html = (
+            "<html><head><title>t</title></head><body>"
+            "<script>var contentdate = '<p>短</p>'</script></body></html>"
+        )
+        assert CctvParser().parse(html) is None
 
     def test_extract_contentdate_from_script(self):
         """Content in var contentdate = '...' should be extracted."""
@@ -40,6 +64,17 @@ class TestCctvParser:
 
 class TestCctvParserFixture:
     """Tests with real cctv.com HTML fixture."""
+
+    def test_short_news_real_fixture_20261230(self):
+        """issue #31 复现页：registry.parse 必须返回非空正文。"""
+        html = (FIXTURES / "cctv_short.html").read_text(encoding="utf-8")
+        result = registry.parse(
+            "cctv-world",
+            html,
+            "https://news.cctv.com/2026/12/30/ARTIVzlYYdJEC3GrH80hW4zE261230.shtml",
+        )
+        assert result is not None
+        assert "伊朗科学家系遭以色列暗杀" in result["markdown"]
 
     def test_extracts_content_from_real_fixture(self):
         html = (FIXTURES / "cctv.html").read_text(encoding="utf-8")
