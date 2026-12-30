@@ -1,7 +1,7 @@
 # Agent 与现有系统的融合
 
 > **父文档**: [architecture-v1.md](architecture-v1.md)  
-> **2026-12-27 变更（上下文/记忆重构）**：§2/§3 的接线叙述仍保留；§4 旧 DDL 已按 P0-P3 现行 schema 更新（`agent_messages` 扩为含 tool/reasoning 的冷记忆，新增 `agent_turns`/`agent_facts`/`retrieval_chunks`/`context_blocks`/观测表；检索为关键词 + 可选 pgvector 语义）。机制见 [context.md](context.md)、[memory.md](memory.md)，设计见 [spec](../specs/2026-12-27-agent-context-memory-redesign.md)。
+> **2026-12-27 变更（上下文/记忆重构）**：§2/§3 的接线叙述仍保留；§4 旧 DDL 已按 P0-P3 现行 schema 更新（`agent_messages` 扩为含 tool/reasoning 的对话记录，新增 `agent_turns`/`agent_facts`/`retrieval_chunks`/`context_blocks`/观测表；检索为关键词 + 可选 pgvector 语义）。机制见 [context.md](context.md)、[memory.md](memory.md)，设计见 [spec](../specs/2026-12-27-agent-context-memory-redesign.md)。
 
 ---
 
@@ -31,7 +31,7 @@
 
 ## 3. main.py 改动
 
-> **2026-12-27 变更**：下方是 Phase 0 的接线示意；现行 `main.py:_build_agent_factory`（`main.py:172-214`）还会注入 `cold_store`、`user_id`、`facts/retrieval/session_handover/extraction/context` 配置与 `AgentCleanup` 定时任务，`AgentFactory.start()` 负责 outbox 重放、遗留 turn 对账、旧记忆迁移与提取器定时器。角色编排 `persona` 子系统已移除，当前使用 `agent_definitions` 角色 + WS `switch` + `SessionHandoverService` 会话移交（见 [memory.md](memory.md) §6）。
+> **2026-12-27 变更**：下方是 Phase 0 的接线示意；现行 `main.py:_build_agent_factory`（`main.py:172-214`）还会注入 `dialog_history`、`user_id`、`facts/retrieval/session_handover/extraction/context` 配置与 `AgentCleanup` 定时任务，`AgentFactory.start()` 负责 outbox 重放、遗留 turn 对账、旧记忆迁移与提取器定时器。角色编排 `persona` 子系统已移除，当前使用 `agent_definitions` 角色 + WS `switch` + `SessionHandoverService` 会话移交（见 [memory.md](memory.md) §6）。
 
 ```python
 # main.py 中 create_app() 之前：启动 MCP Server + 构建 AgentFactory
@@ -54,9 +54,9 @@ Agent 路由在 `create_app()` 中**始终**注册（`web/agent.py`）。聊天�
 
 ## 4. 数据库表
 
-> 2026-12-27 重构后，本节以 `storage/postgres.py::_init_agent_schema()`（`storage/postgres.py:913-1070`）与迁移 013-016（`storage/postgres.py:636-910`）为准；完整机制见 [context.md](context.md)、[memory.md](memory.md)。
+> 2026-12-27 重构后，本节以 `storage/postgres.py::_init_agent_schema()`（`storage/postgres.py:913-1070`）与迁移 013-017（`storage/postgres.py:636-910`）为准；完整机制见 [context.md](context.md)、[memory.md](memory.md)。
 
-### 会话与冷记忆（现行）
+### 会话与对话记录（现行）
 
 ```sql
 -- 字段摘要；完整 DDL/索引见 storage/postgres.py:913-1070
@@ -90,7 +90,7 @@ CREATE TABLE agent_messages (
 );
 ```
 
-Web/微信显示与旧读路径仍只投影 `role IN ('user','assistant')`（`storage/postgres.py:1301`）；tool 行只进冷记忆、检索与提炼。
+Web/微信显示与旧读路径仍只投影 `role IN ('user','assistant')`（`storage/postgres.py:1301`）；tool 行只进对话记录、检索与提炼。
 
 ### 记忆、事实与检索（2026-12-27 P1 替换）
 

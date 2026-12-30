@@ -301,7 +301,7 @@ class ModelHub:
 
 ### 3.2 Memory — 记忆模块
 
-> **2026-12-27 变更（记忆系统重构）**：本节为 Phase 1/2 早期设计记录（`MemoryModule.on_before_execute/on_after_execute`、内存滑动窗口、旧 `agent_memories` 的提取/注入/相关记忆 top-5）。P0-P3 重构后的现行实现是冷记忆 + canonical facts + 按需检索：见 [memory.md](memory.md)、[context.md](context.md) 与 [重构 spec](../specs/2026-12-27-agent-context-memory-redesign.md)。下文保留作历史架构对照，不代表当前行为。
+> **2026-12-27 变更（记忆系统重构）**：本节为 Phase 1/2 早期设计记录（`MemoryModule.on_before_execute/on_after_execute`、内存滑动窗口、旧 `agent_memories` 的提取/注入/相关记忆 top-5）。P0-P3 重构后的现行实现是对话记录 + canonical facts + 按需检索：见 [memory.md](memory.md)、[context.md](context.md) 与 [重构 spec](../specs/2026-12-27-agent-context-memory-redesign.md)。下文保留作历史架构对照，不代表当前行为。
 
 #### 3.2.1 职责
 

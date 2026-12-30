@@ -1,10 +1,11 @@
 # Agent 子系统设计文档
 
-> **版本**: v1.3（2026-12-27 上下文与记忆重构）  
-> **现行实现**: [context.md](context.md)（分层上下文） · [memory.md](memory.md)（冷记忆 / canonical facts / 检索 / 移交）  
+> **版本**: v1.4（2026-12-30 P4 DialogHistory 重命名与遗留闭合）  
+> **现行实现**: [context.md](context.md)（分层上下文） · [memory.md](memory.md)（对话记录 / canonical facts / 检索 / 移交）  
 > **架构与历史设计**: [architecture-v1.md](architecture-v1.md)（Phase 1-3 设计；§3.2/§3.6 已标注 2026-12-27 重构指针）  
 > **2026-12-27 重构 spec**: [2026-12-27-agent-context-memory-redesign.md](../specs/2026-12-27-agent-context-memory-redesign.md)  
-> **实施计划**: [P0-0](../plans/2026-12-27-agent-observability-baseline-p0-0.md) · [P0](../plans/2026-12-27-agent-cold-memory-p0.md) · [P1](../plans/2026-12-27-agent-facts-retrieval-p1.md) · [P2](../plans/2026-12-28-agent-layered-context-p2.md) · [P3](../plans/2026-12-28-agent-semantic-calibration-p3.md)  
+> **实施计划**: [P0-0](../plans/2026-12-27-agent-observability-baseline-p0-0.md) · [P0](../plans/2026-12-27-agent-cold-memory-p0.md) · [P1](../plans/2026-12-27-agent-facts-retrieval-p1.md) · [P2](../plans/2026-12-28-agent-layered-context-p2.md) · [P3](../plans/2026-12-28-agent-semantic-calibration-p3.md) · [P4](../plans/2026-12-30-agent-p4-closeout.md)  
+> **术语说明**: 现行代码与文档统一使用「对话记录 / DialogHistory」；历史计划（`docs/plans/` 与 `docs/superpowers/`，含 P0 `2026-12-27-agent-cold-memory-p0.md` 文件名及正文）保留当时的“冷记忆 / ColdStore”历史术语，不代表当前命名。  
 > **旧版 Phase 文档**: [phase0-chat.md](phase0-chat.md) 至 [phase4-tools.md](phase4-tools.md) 为历史设计记录  
 > **目标**: 为 NewsRadar 引入可演进的 AI Agent 子系统，从"无角色对话"渐进到"深度角色扮演+知识库+工具编排"  
 > **设计原则**: 增量搭建、每层可验证、不侵入现有新闻管线
@@ -17,7 +18,7 @@
 |------|------|------|
 | Phase 0 | [phase0-chat.md](phase0-chat.md) | LLM 接入 + 聊天界面 + WebSocket |
 | 分层上下文（现行） | [context.md](context.md) | 预算 / Top N 全保真 / context_blocks / 异步压缩 / 观测 |
-| 记忆与检索（现行） | [memory.md](memory.md) | 冷记忆 / canonical facts / RRF 检索 / 移交 / 标定 |
+| 记忆与检索（现行） | [memory.md](memory.md) | 对话记录 / canonical facts / RRF 检索 / 移交 / 标定 |
 | Phase 1（历史） | [phase1-context.md](phase1-context.md) | 历史设计：上下文窗口→摘要→多级压缩（已被 context.md 取代） |
 | Phase 2（历史） | [phase2-memory.md](phase2-memory.md) | 历史设计：记忆提取/合并/检索（已被 memory.md 取代） |
 | Phase 3 | [phase3-knowledge.md](phase3-knowledge.md) | 知识库 RAG（pgvector，已完成） |

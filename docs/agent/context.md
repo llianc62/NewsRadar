@@ -67,9 +67,9 @@ system prompt + 稳定事实块（ctx.memories）
 | `256k` | 256,000 | 128,000 | 48,000 | 18,000 | 9,000 | 74,000 | 4,500 | 18,000 |
 | `384k` | 384,000 | 192,000 | 72,000 | 28,000 | 14,000 | 108,000 | 7,000 | 28,000 |
 
-**高级覆盖**：`context.*` 可显式覆盖 `target_tokens`、`top_n_max_tokens`、`block_target_tokens`、`block_min_tokens`、`summary_max_tokens`、`read_max_tokens`；`agent.models.<alias>.budget.*` 覆盖同名键（`agent/context.py:78-84`）。当前 `AgentFactory` 构造的是全局预算，调用 `BudgetConfig.from_config` 时未传模型别名，因此运行时生效的是 `agent.models.default` 的窗口/预留/budget 配置（`agent/factory.py:268-270`）；`from_config(model_alias=...)` 的按别名能力尚未接入每轮模型切换。
+**高级覆盖**：`context.*` 可显式覆盖 `target_tokens`、`top_n_max_tokens`、`block_target_tokens`、`block_min_tokens`、`summary_max_tokens`、`read_max_tokens`；`agent.models.<alias>.budget.*` 覆盖同名键。`AgentFactory` 为 `default` 及每个 `models` 别名构建 `BudgetConfig` 字典，`budget_for(model_name)` 返回对应预算；`DefaultAgent` 创建 ctx 时及每次更新 `ctx.model_name`（`_get_or_create_ctx` 复用路径）都会刷新 `ctx.working_budget`（及 `max_context_tokens`/`compress_threshold`）。`config/config.yaml` 的 `quick`/`deep` 与 `default` 同样显式配置 `context_window_tokens: 1000000`、`max_output_tokens: 8000`、`safety_tokens: 8000`。
 
-**运行期守卫（现状）**：配置校验只负责参数合法性；当前执行器没有“每次 LLM 调用前硬拒绝 `I > W` / `W_model`”的检查。实际守卫在工具循环：`agent/executor.py:485-575` 以 `W`/`T` 为界，达到 `T`（`last_input_tokens >= trigger_tokens`）后不再执行工具并回填 `[Context 上限]` 提示；工具结果按字符上限与剩余预算近似截断（`_normalize_tool_result`，不是精确 tokenizer）。
+**运行期守卫**：工具循环仍以 `W`/`T` 为界（达到 `T` 后不再执行工具并回填 `[Context 上限]` 提示；工具结果按字符上限与剩余预算近似截断）。此外 `ReActExecutor._ensure_window` 收进每次 LLM 调用前：用当前 `ctx.working_budget` 估算请求（messages + tool schemas + `reserve_output_tokens` + `reserve_safety_tokens`），超过 `working_budget_tokens` 或 `model_window_tokens` 时先 `compactor.await_pending`，再重建视图，仍超则同步 `run_compaction(trigger="fallback")` 并重算；仍超或无法压缩时抛 `ContextWindowError`（明确错误），**不发起 LLM 请求**。`_react_step`/`DirectExecutor._loop` 经 `_call_llm`、`_loop_stream` 直接套用同一守卫。
 
 ---
 
@@ -123,7 +123,7 @@ system prompt + 稳定事实块（ctx.memories）
 
 - **回复后调度**：`ReActExecutor.run`/`run_stream` 的 `finally` 调 `_maybe_schedule_compaction`（`agent/executor.py:598-654`）→ `Compactor.maybe_schedule`（`agent/context.py:845`）；`persist=False` 不调度。
 - `maybe_schedule` 条件：无同会话在跑任务；若有 `last_input_tokens > 0` 用其判断 `>= trigger_tokens`，否则用同步估算判断；满足即 `asyncio.create_task(run_compaction(trigger="auto"))`，**不阻塞当前回复**。
-- **下一轮前等待**：`_prepare` 追加本轮 user、`memory.begin_turn` 写冷记忆后，若 compactor/active_context/session 存在，先 `await_pending(session_id)`（默认超时 `30s`）；无任务或任务成功直接继续；超时/失败则同步 `run_compaction(trigger="fallback")` 一次。等待/兜底失败只告警，不阻断本轮（`agent/executor.py:301-334`）。
+- **下一轮前等待**：`_prepare` 追加本轮 user、`memory.begin_turn` 写对话记录后，若 compactor/active_context/session 存在，先 `await_pending(session_id)`（默认超时 `30s`）；无任务或任务成功直接继续；超时/失败则同步 `run_compaction(trigger="fallback")` 一次。等待/兜底失败只告警，不阻断本轮（`agent/executor.py:301-334`）。
 - **mid-turn**：单轮 ReAct 循环中不触发压缩；由工具预算守卫处理。
 
 ### 5.2 单次压缩循环
@@ -143,7 +143,7 @@ system prompt + 稳定事实块（ctx.memories）
 
 ### 5.4 重启恢复
 
-- `context_blocks`、摘要、`ordinal`、`state` 全在 PostgreSQL 事务中；`AgentFactory.start` 重放冷记忆 outbox 并把遗留 `running` turn 标为 `interrupted`（`agent/factory.py:389-399`，`storage/postgres.py:2118`）。
+- `context_blocks`、摘要、`ordinal`、`state` 全在 PostgreSQL 事务中；`AgentFactory.start` 重放对话记录 outbox 并把遗留 `running` turn 标为 `interrupted`（`agent/factory.py:389-399`，`storage/postgres.py:2118`）。
 - 重启后视图由 DB active blocks + 已完成/中断轮 + 当前轮重建，不重算已有摘要；未提交的摘要/合并回滚保持 raw/原状态。内存中的压缩任务不持久化：重启后由下一轮触发/等待超时/同步 fallback 或手动 API 重新发起。
 
 ---
@@ -168,8 +168,8 @@ system prompt + 稳定事实块（ctx.memories）
 | `context.summary_merge_min_blocks` | `2` | 合并触发块数，需 `>=2` |
 | `context.summary_merge_max_depth` | `2` | 合并最大层级，需 `>=1` |
 | `context.max_blocks_per_compaction` | `2` | 单次压缩最多 LLM 调用数（摘要+合并） |
-| `agent.models.<alias>.context_window_tokens` | 默认 `1000000` | `W_model`，仅配置校验用 |
-| `agent.models.<alias>.max_output_tokens` / `safety_tokens` | `8000` / `8000` | `R_out` / `R_safe` |
+| `agent.models.<alias>.context_window_tokens` | 默认 `1000000`（`quick`/`deep` 亦显式配置） | `W_model`，配置校验与调用前硬窗口守卫 |
+| `agent.models.<alias>.max_output_tokens` / `safety_tokens` | `8000` / `8000`（`quick`/`deep` 亦显式配置） | `R_out` / `R_safe` |
 | `agent.models.<alias>.budget.*` | — | 覆盖顶层 `context.*` 同名键 |
 
 其他可覆盖派生键：`top_n_max_tokens`、`target_tokens`、`block_target_tokens`、`block_min_tokens`、`summary_max_tokens`、`read_max_tokens`（来自 `context` 或相应 model budget）。加载与合并见 `config.py:349-369`、`agent/factory.py:236-320`。
@@ -178,8 +178,8 @@ system prompt + 稳定事实块（ctx.memories）
 
 ## 8. 观测与事件
 
-- `agent_usage`：每次 chat step 记录 `purpose="chat"`、模型、`prompt/completion/cached` tokens、延迟、`context_breakdown`；摘要器调用记 `purpose="summarize"`（旧/新 block 摘要均通过 `current_ctx` 绑定 observer，`agent/factory.py:59-129`）；`persist=False` 写 `ephemeral=true`（`agent/observability.py:116-140`）。当前 extraction/consolidation/embedding 调用未写入 `agent_usage`。
-- `agent_context_events`：当前代码实际写入的事件包括 `compaction`、`compaction_failed`、`tool_result`（工具结果 token/成功/耗时，`agent/executor.py:570`）、`retrieval_search` / `retrieval_read`、`fact_consolidate` / `fact_inject_truncated`、`cold_write_failed`、`session_handover`。`UsageObserver.record_event` 对 `persist=False` 直接跳过；DB 异常只 `logger.warning`，不影响对话。
+- `agent_usage`：chat step 记 `purpose="chat"`、模型、`prompt/completion/cached` tokens、延迟、`context_breakdown`；摘要器调用记 `purpose="summarize"`（旧/新 block 摘要均通过 `current_ctx` 绑定 observer）；extraction/consolidation 在 provider 返回 usage 时分别记 `purpose="extract"`/`"consolidate"`（`LLMReply` 携带 usage/model）；`persist=False` 写 `ephemeral=true`（`agent/observability.py`）。
+- `agent_context_events`：当前代码实际写入的事件包括 `compaction`、`compaction_failed`、`tool_result`、`retrieval_search` / `retrieval_read`、`fact_consolidate`（含 `latency_ms`/`tokens`）/ `fact_inject_truncated`、`extraction`（session/cursor/message_count/facts_applied/chunks_inserted/latency_ms/error）、`embedding_backfill`（processed/updated/failed/latency_ms）、`dialog_history_write_failed`、`session_handover`。`UsageObserver.record_event` 对 `persist=False` 直接跳过；DB 异常只 `logger.warning`，不影响对话。
 - 当前没有 `block_materialize` 事件；`compaction` 由新 Compactor 与旧 `Context.compress` 都可能使用，前者 detail 为 `trigger/summarized/merged/evicted/llm_calls/error`。
 
 ---
@@ -192,4 +192,6 @@ system prompt + 稳定事实块（ctx.memories）
 - [ ] Compactor 调度/重试/合并/淘汰/手动超时/重建：对照 `agent/context.py:825-1278`；运行 `pytest tests/test_agent_compactor.py`。
 - [ ] 运行时接线/手动 API/重启路径：对照 `agent/executor.py:301-354, 585-654`、`agent/factory.py:266-300, 389-410`、`web/agent.py:549-579`；运行 `pytest tests/test_agent_context_runtime.py tests/test_agent_session.py`。
 - [ ] 旧 `Context.compress` 无运行调用（仅定义/测试）：`grep -R "ctx\\.compress\\|context\\.compress" --include='*.py' agent web main.py`。
-- [ ] 配置键：对照 `config/config.yaml:368-420`、`config.py:349-395`。
+- [ ] 配置键：对照 `config/config.yaml`、`config.py`。
+- [ ] per-model 预算/调用前守卫：对照 `agent/factory.py::budget_for`、`agent/agent.py::_budget_for`、`agent/executor.py::_ensure_window`；运行 `pytest tests/test_agent_context_budget.py tests/test_agent_context_runtime.py`。
+- [ ] 已知遗留（P4 未关闭）：旧资产清理（`Context.compress`、旧 `agent_memories` 表、旧 `agent.window_size/compress_*` 配置键、旧 outbox 目录）待参数定稿后单独清理；`retrieval.embedding.enabled=true` 的真实 embedding 服务端到端验证尚未覆盖；压缩联动提炼尚未接线。

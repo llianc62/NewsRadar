@@ -1,6 +1,6 @@
 # Phase 2：记忆功能
 
-> **2026-12-27 变更（记忆系统重构）**：本文描述的 session 游标提炼、旧 `agent_memories` 注入与上一会话小结/相关记忆注入已被 P0/P1 重构取代。现行实现为冷记忆（完整 user/assistant/tool/reasoning）+ canonical facts + 按需 `search_history`/`read_history` 检索；当前行为以 [memory.md](memory.md) 与 [2026-12-27-agent-context-memory-redesign.md](../specs/2026-12-27-agent-context-memory-redesign.md) 为准。  
+> **2026-12-27 变更（记忆系统重构）**：本文描述的 session 游标提炼、旧 `agent_memories` 注入与上一会话小结/相关记忆注入已被 P0/P1 重构取代。现行实现为对话记录（完整 user/assistant/tool/reasoning）+ canonical facts + 按需 `search_history`/`read_history` 检索；当前行为以 [memory.md](memory.md) 与 [2026-12-27-agent-context-memory-redesign.md](../specs/2026-12-27-agent-context-memory-redesign.md) 为准。  
 > **父文档**: [index.md](index.md)  
 > **产出**: 跨会话记忆  
 > **可验证**: 关页重开，问"我之前说过什么？"能回忆起

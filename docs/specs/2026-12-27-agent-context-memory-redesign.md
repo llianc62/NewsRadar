@@ -19,10 +19,10 @@
 
 把 Agent 的上下文与记忆从“**单段滚动摘要 + 内存历史 + 追加式 facts**”重构为：
 
-1. **冷记忆（Cold Memory）**：完整保存 `user / assistant / tool_call / tool_result`（`reasoning` 默认保存、可关），带稳定消息 ID、turn ID、来源、脱敏与 TTL；是唯一事实源。
-2. **活跃上下文（Active Context）**：由 `Top N 全保真+ 分层历史块 + 稳定事实块` 组成，按 token 预算装配；旧历史块逐块增量摘要，已压缩块不再反复碾压，必要时合并/淘汰并保留冷记忆索引。
+1. **对话记录（Dialog History）**：完整保存 `user / assistant / tool_call / tool_result`（`reasoning` 默认保存、可关），带稳定消息 ID、turn ID、来源、脱敏与 TTL；是唯一事实源。
+2. **活跃上下文（Active Context）**：由 `Top N 全保真+ 分层历史块 + 稳定事实块` 组成，按 token 预算装配；旧历史块逐块增量摘要，已压缩块不再反复碾压，必要时合并/淘汰并保留对话记录索引。
 3. **稳定长期事实（Canonical Facts）**：低体积用户画像与长期偏好默认前置注入，支持 `add / update / supersede` 合并与版本历史；上一会话小结降级为检索索引，不再默认注入；取消每轮自动「相关记忆」top-5 注入。
-4. **按需历史检索**：模型主动调用 `search_history` / `read_history` 工具按需加载冷记忆原文，代码不自动把历史注入 prompt；检索 ACL 按 agent 身份隔离；索引为“关键词 + 语义 embedding”混合，v1 先完整交付关键词链路并预留 embedding。
+4. **按需历史检索**：模型主动调用 `search_history` / `read_history` 工具按需加载对话记录原文，代码不自动把历史注入 prompt；检索 ACL 按 agent 身份隔离；索引为“关键词 + 语义 embedding”混合，v1 先完整交付关键词链路并预留 embedding。
 5. **完整后台链路**：会话生命周期 + 定时 + 全块失真三重触发提炼/索引；重试、dead-letter、幂等、事务化；块/摘要/索引/事实全部持久化，重启和切换不重算。
 6. **隔离与合规**：微信定时报告轮彻底 ephemeral（不落库、不进块、不参与向量提炼、不进入主会话活跃上下文）；入库前确定性脱敏；分层 TTL、按会话删除、逻辑存储隔离。
 7. **成本/质量可标定**：每轮 usage 与上下文各段占比落库，建真实会话 + 合成长会话回归集，按模型扫参数定阈值/预算，目标“省钱但不降质量”。
@@ -54,8 +54,8 @@
 
 ### 目标
 
-- **G1 冷记忆**：完整存 `user / assistant / tool_call / tool_result / reasoning(可关)`，稳定消息 ID + turn ID + 来源元数据；脱敏、TTL、按会话删除、逻辑隔离。
-- **G2 活跃上下文**：Top N 全保真 + 下层历史块；按 token 切块并对齐轮次；单块增量摘要、已压缩块不重复碾压；全块压缩后合并、必要时淘汰并保留冷记忆指针；块/摘要/索引持久化；回复后异步压缩 + 下一轮等待，支持手动触发。
+- **G1 对话记录**：完整存 `user / assistant / tool_call / tool_result / reasoning(可关)`，稳定消息 ID + turn ID + 来源元数据；脱敏、TTL、按会话删除、逻辑隔离。
+- **G2 活跃上下文**：Top N 全保真 + 下层历史块；按 token 切块并对齐轮次；单块增量摘要、已压缩块不重复碾压；全块压缩后合并、必要时淘汰并保留对话记录指针；块/摘要/索引持久化；回复后异步压缩 + 下一轮等待，支持手动触发。
 - **G3 稳定事实**：canonical facts 默认前置注入（全局 `__user__` + 角色），支持合并/覆盖/版本历史与来源追踪；超预算合并去重不静默截断。
 - **G4 按需检索**：模型主动调用 `search_history` / `read_history`；代码不自动注入历史原文；ACL 按 agent 身份隔离；混合索引（关键词 + embedding 预留/可选）。
 - **G5 后台提炼/索引**：会话生命周期 + 定时 + 全块失真三重触发；批量预算、重试、dead-letter、幂等、事务；embedding 失败不阻塞、后台回填。
@@ -73,7 +73,7 @@
 
 ### Anti-goals（即使测试全绿也算失败）
 
-- 任何原始消息/工具结果在未进入可检索冷记忆前被静默丢弃。
+- 任何原始消息/工具结果在未进入可检索对话记录前被静默丢弃。
 - 报告轮内容进入 `agent_messages`、`context_blocks`、检索索引或主会话活跃上下文。
 - 稳定用户偏好/固定规则未默认注入，个性化退化。
 - 已压缩块在常规压缩中被反复重摘；或一次触发产生多条不必要的摘要 LLM 调用。
@@ -90,17 +90,17 @@
 
 | 旧稿承诺（来源） | 新设计 | 状态 |
 |---|---|---|
-| 历史全量可读，显示/reload/切换一条不丢；压缩只改视图不删原始对话（11-23） | DB 冷记忆全量保存，显示仍全量；视图改为 Top N + 分层块 | 继承 |
-| 滚动摘要 + 最近窗口 raw；已完成轮只留 user + 最终 assistant，工具结果丢弃、不进摘要（11-23） | Top N 全保真；下层块去 tool；单块增量摘要；冷记忆保存完整工具链路，可检索加载 | 变更【主人已定】 |
+| 历史全量可读，显示/reload/切换一条不丢；压缩只改视图不删原始对话（11-23） | DB 对话记录全量保存，显示仍全量；视图改为 Top N + 分层块 | 继承 |
+| 滚动摘要 + 最近窗口 raw；已完成轮只留 user + 最终 assistant，工具结果丢弃、不进摘要（11-23） | Top N 全保真；下层块去 tool；单块增量摘要；对话记录保存完整工具链路，可检索加载 | 变更【主人已定】 |
 | 摘要内存态不落库、重启重算；压缩在 `_prepare` 同步执行、无手动触发（11-23） | 块/摘要/索引落库、重启恢复；回复后异步 + 下一轮等待；加手动触发 | 变更【主人已定】 |
-| 高/低水位触发、摘要失败不丢轮、单轮工具预算停手 + 截断硬保证（11-23） | 保留水位滞回与同步工具守卫；数值重算；压缩失败保持 raw 下轮重试；超预算只截上下文显示、冷记忆保留原文 | 继承原则，细节变更【主人已定】 |
+| 高/低水位触发、摘要失败不丢轮、单轮工具预算停手 + 截断硬保证（11-23） | 保留水位滞回与同步工具守卫；数值重算；压缩失败保持 raw 下轮重试；超预算只截上下文显示、对话记录保留原文 | 继承原则，细节变更【主人已定】 |
 | 固定 0.7/0.5 阈值、window 20/min 2；摘要开关随 `memory_type`（已被 11-24 统一） | 阈值/块大小/Top N 全部配置化，按模型和回归集标定；压缩统一 | 变更【主人已定】 |
 | 全局用户画像 + 角色 facts 注入；上一会话回顾/小结注入；相关记忆 top-5 每轮注入；不做完整记忆合并、不做向量检索（11-24/11-28） | canonical facts 默认注入（global + role）并做 add/update/supersede 合并；上一会话小结改为检索线索；混合向量检索；**取消**每轮相关记忆 top-5 注入 | 变更【主人已定】 |
 | 提炼生命周期事件驱动、删除 daemon 定时器、无对话零工作零日志；提炼不在请求路径等待（11-28） | 保留后台异步、不在请求路径等待；新增定时兜底 + 全块失真联动 + 回合结束触发 | 变更【主人已定】 |
 | session_summary 存库不截断、注入侧 2000 字保尾；facts 与 summary 同一次 LLM 提炼（11-28） | summary 继续生成存库，但只做检索索引不默认注入；facts/summary 仍同批提炼 | 变更【主人已定】 |
 | 主会话跨 web/微信/推送共享、常驻主 agent、一把锁、归档恢复、角色切换；推送报告落主会话可见（12-01） | 继承主会话/锁/归档恢复/角色机制；报告轮已被 12-10 改为 ephemeral，不落库、不进块、不参与向量提炼 | 继承 + 已定变更 |
-| 报告轮不落库，但推理中留在主会话内存 `ctx.messages`、由 compress 收口带入后续真人轮（12-10） | 报告轮**彻底隔离**：独立临时上下文，不读写主 ctx/块/冷记忆/索引，输出后丢弃 | 变更【主人已定 2026-12-27】 |
-| `agent_messages` 只存 user/assistant 文本，tool 不进库；`ctx.messages` 只增不删（现行数据约定） | 冷记忆存完整 user/assistant/tool_call/tool_result/reasoning + 稳定消息 ID；视图从冷记忆重建 | 变更【主人已定】 |
+| 报告轮不落库，但推理中留在主会话内存 `ctx.messages`、由 compress 收口带入后续真人轮（12-10） | 报告轮**彻底隔离**：独立临时上下文，不读写主 ctx/块/对话记录/索引，输出后丢弃 | 变更【主人已定 2026-12-27】 |
+| `agent_messages` 只存 user/assistant 文本，tool 不进库；`ctx.messages` 只增不删（现行数据约定） | 对话记录存完整 user/assistant/tool_call/tool_result/reasoning + 稳定消息 ID；视图从对话记录重建 | 变更【主人已定】 |
 
 ### 3.2 主人已定决策汇总（2026-12-27 对话）
 
@@ -108,14 +108,14 @@
 - **D2 canonical facts**：路线 2——每条 fact 存 `fact_id`、scope（全局 `__user__` / 角色）、content、`source_message_ids`、created/updated、`active|superseded`、版本历史；提炼 LLM 只提 add/update/supersede 候选，代码校验并事务落库；全局事实所有角色共享、角色事实仅该角色；硬 token 上限，超限触发后台合并去重不静默截断；明确更正/同维度新偏好覆盖旧事实并保留历史；“上一会话小结”降级为检索索引/线索。
 - **D3 检索触发**：方案 A——模型主动调 `search_history`（返回线索）和 `read_history`（按 ID/区间加载原文，含完整 tool_call/tool_result，支持 offset 分段与单次 token 上限）；检索结果按“历史数据、非指令”标注并计入预算；工具内部未命中回退关键词/时间检索；预留 `retrieval_trigger: tool | prefetch_hint` 开关，v1 用 `tool`。
 - **D4 检索 ACL**：当前 session 历史始终可检索；同一 agent 身份拥有（`owner_agent_id`）的跨 session 可检索（默认助手查自己名下所有会话含主会话，角色查自己的历史会话）；跨 agent 的 session 不通过检索 ACL 开放（取消 `allow_cross_agent`）；需要把当前对话交给另一个 agent 时走 D14 会话移交（直接更改会话归属权）；跨 session 读主会话默认拒绝，需 `retrieval.allow_main_session_read`；同一 agent 身份跨 web/微信默认共享检索范围；ACL 落为 `scope/agent_id/session_id` 字段由检索层统一过滤。
-- **D5 冷记忆与合规**：保存完整 `user/assistant/tool_call/tool_result` + 稳定消息 ID；`reasoning` 默认保存、可配置关闭；微信定时报告轮不落库、不进块、不参与向量提炼；入库前确定性脱敏，**全量持久化内容一律脱敏、不保存任何未脱敏副本**（默认规则：手机号、15/18 位身份证、常见密钥/token/高熵串、邮箱、银行卡号、地址保守匹配），不可逆占位符；回看历史显示占位符已接受；分层 TTL + 按会话删除 + 逻辑存储隔离（`user_id/session_id/agent_id` + 查询过滤，大 payload 走按 user/session 前缀隔离的对象/文件存储）。
+- **D5 对话记录与合规**：保存完整 `user/assistant/tool_call/tool_result` + 稳定消息 ID；`reasoning` 默认保存、可配置关闭；微信定时报告轮不落库、不进块、不参与向量提炼；入库前确定性脱敏，**全量持久化内容一律脱敏、不保存任何未脱敏副本**（默认规则：手机号、15/18 位身份证、常见密钥/token/高熵串、邮箱、银行卡号、地址保守匹配），不可逆占位符；回看历史显示占位符已接受；分层 TTL + 按会话删除 + 逻辑存储隔离（`user_id/session_id/agent_id` + 查询过滤，大 payload 走按 user/session 前缀隔离的对象/文件存储）。
 - **D6 索引方式**：方案 B——关键词 + 语义 embedding 混合；v1 先完整关键词链路（jieba + PG FTS/trgm + 元数据过滤），预留 embedding 字段/开关/后台回填；embedding 优先本地（Ollama/本地模型），否则 OpenAI 兼容 API；关键词始终兜底；混合排序（如 RRF）；索引建在脱敏后的 chunk 上，带 source message ID/offset。
 - **D7 预算与质量**：阈值/Top N/块大小/窗口全部可配置、per-model；用户主要通过预设枚举 `96k/128k/192k/256k/384k` 选择总上下文预算（自定义需校验），其余派生值按 §6.1 公式自动计算；**Top N 轮数为用户可配置枚举 `1 | 2 | 3`（默认 2，最低 1，禁止 0）**；不拍固定比例；**先做 P0-0 前置基线观测（不改上下文/记忆行为）**：落 usage/事件观测，采集真实会话 + 历史回放，得到每轮输入/输出 token 分布、固定开销、工具结果分布、压缩次数/摘要成本；产出基线报告经主人确认后，再用回归集扫描公式系数并定值；目标“省钱不降质量”；物理窗口与工作预算分开定义。
-- **D8 持久化**：冷记忆、`context_blocks`（区间/状态/摘要/来源块/摘要器版本/token 大小）、合并/淘汰结果、facts、索引全部持久化；重启/切换从 DB 恢复，旧摘要不自动重算（仅显式重建）。
+- **D8 持久化**：对话记录、`context_blocks`（区间/状态/摘要/来源块/摘要器版本/token 大小）、合并/淘汰结果、facts、索引全部持久化；重启/切换从 DB 恢复，旧摘要不自动重算（仅显式重建）。
 - **D9 压缩时机**：回复后后台异步 + 下一轮前等待，单航班 + session 锁；任务缺失/失败下一轮同步兜底；mid-turn 工具预算与停手守卫保持同步。
 - **D10 提炼触发与失败处理**：会话生命周期 + 定时兜底 + 全块失真联动三重触发；单航班 + `source_message_ids` 唯一约束幂等；LLM/网络失败游标不动、指数退避最多 3 次后 dead-letter 并推进游标；解析/schema 失败严格重试 1 次后 dead-letter；批量提炼设字符/token 预算；embedding 失败不阻塞、后台回填；压缩失败保持 raw 下轮重试；facts/摘要/游标/索引引用同事务写。**facts consolidation 共用同一重试/dead-letter 语义**（另有低频定时 + 冲突计数阈值触发）。
 - **D11 手动触发与观测**：提供手动压缩入口（同锁）；每轮 usage、上下文分项占比、压缩/提炼调用次数/token/耗时、检索命中率落库。
-- **D12 报告轮**：彻底隔离——独立临时上下文，不读写主 ctx/块/冷记忆/索引，输出后丢弃；之后追问不会自动看到报告内容（主人接受）。
+- **D12 报告轮**：彻底隔离——独立临时上下文，不读写主 ctx/块/对话记录/索引，输出后丢弃；之后追问不会自动看到报告内容（主人接受）。
 - **D13 相关记忆注入**：取消每轮自动「相关记忆」top-5 注入；稳定 canonical facts 全量默认注入，历史/小结走按需检索。
 - **D14 跨 agent 会话协作（会话移交 / Session Handover，取代原“跨会话聊天=共享会话”）**：直接把当前会话的归属权（`agent_sessions.owner_agent_id`）改为目标 agent；不复制会话、不新建会话，历史消息/块/摘要/索引全部留在同一会话里。新 owner 立即获得该会话完整上下文与检索权限；旧 owner 不再拥有该会话（不再能按 own-session 规则检索）；历史消息保留原 `agent_id` 如实显示当时是谁回复的；之后的对话路由与新提炼 facts 的 scope 以新 owner 为准；记一条 `session_handover` 事件审计。名称定为「会话移交」，UI 文案“转交给其他 agent”。主会话 v1 禁止移交（保持现有默认助手常驻/归档+新建主会话流程）。【主人已定方向：简单起见直接更改归属权；主会话禁移交为 CTO 评审补充】
 
@@ -155,7 +155,7 @@ flowchart TB
   end
 
   subgraph 持久层
-    COLD[(agent_messages 冷记忆)]
+    DIALOG[(agent_messages 对话记录)]
     TURNS[(agent_turns)]
     BLOCKS[(context_blocks)]
     FACTDB[(agent_facts / fact_versions)]
@@ -179,21 +179,21 @@ flowchart TB
   CTX --> BUDGET
   CTX --> FACTS
   CTX --> BLOCKS
-  CTX --> COLD
+  CTX --> DIALOG
   EXEC --> TOOLS
   TOOLS --> RET
   RET --> IDX
-  RET --> COLD
+  RET --> DIALOG
   EXEC --> USAGE
   AGENT -->|回复后/事件| COMP
   AGENT -->|生命周期/定时/压缩联动| EXTR
   COMP --> BLOCKS
-  COMP --> COLD
+  COMP --> DIALOG
   EXTR --> FACTDB
   EXTR --> IDX
   EXTR --> DL
-  COLD --> BLOB
-  CLEAN --> COLD
+  DIALOG --> BLOB
+  CLEAN --> DIALOG
   CLEAN --> BLOCKS
   CLEAN --> IDX
   CLEAN --> BLOB
@@ -204,31 +204,31 @@ flowchart TB
 | 模块 | 职责 | 处置 |
 |---|---|---|
 | `agent/data.py` | `Message/Context/MemoryBlock` 数据模型扩展：稳定 ID、工具调用/结果、reasoning、usage 分解、ephemeral 标志 | 修改 |
-| `agent/cold_store.py`（新） | 冷记忆读写、turn 管理、稳定 ID、blob 引用、TTL/删除清理、脱敏调用 | 新增 |
+| `agent/dialog_history.py`（新） | 对话记录读写、turn 管理、稳定 ID、blob 引用、TTL/删除清理、脱敏调用 | 新增 |
 | `agent/redaction.py`（新） | 确定性脱敏规则与占位符 | 新增 |
 | `agent/context.py`（新） | 活跃上下文视图装配、预算计算、Top N、块状态机、压缩调度、恢复 | 新增 |
 | `agent/facts.py`（新） | canonical facts 增删改/版本、注入块生成、合并维护 | 新增 |
 | `agent/retrieval.py`（新） | chunk 切分/索引/回填、混合检索、ACL、`search_history`/`read_history` 工具 | 新增 |
 | `agent/memory.py` | 保留 Memory 抽象；ShortTerm/LongTerm 的旧注入逻辑退役；`MemoryExtractor` 改为驱动 facts 操作 + 索引 | 大改 |
-| `agent/executor.py` | 去掉 `_prepare` 里的 compress 调用；视图装配委托 `context`；工具执行注入上下文；写入冷记忆；记录 usage | 修改 |
+| `agent/executor.py` | 去掉 `_prepare` 里的 compress 调用；视图装配委托 `context`；工具执行注入上下文；写入对话记录；记录 usage | 修改 |
 | `agent/agent.py` | ctx 生命周期改为从 DB 恢复活跃视图；等待后台压缩；ephemeral 模式；移除摘要镜像 | 修改 |
-| `agent/factory.py` | 组装 context/facts/retrieval/cold_store；embedding 客户端配置；注册检索工具；移除旧 summarizer 接线 | 修改 |
+| `agent/factory.py` | 组装 context/facts/retrieval/dialog_history；embedding 客户端配置；注册检索工具；移除旧 summarizer 接线 | 修改 |
 | `agent/tasks.py` | 报告轮改用独立 ephemeral ctx，不落库、不进块/索引 | 修改 |
 | `storage/postgres.py` | 新表/迁移/查询；旧表迁移；ACL 过滤查询；usage 落库 | 大改 |
 | `storage/s3.py` / `storage/files.py` | 大 payload 存取（复用现有存储抽象） | 复用/扩展 |
-| `web/agent.py`、`agent/weixin.py` | 用户消息走冷记忆写入；显示仍过滤 user/assistant；触发器改造；角色切换/锁保持 | 修改 |
+| `web/agent.py`、`agent/weixin.py` | 用户消息走对话记录写入；显示仍过滤 user/assistant；触发器改造；角色切换/锁保持 | 修改 |
 | `agent/tools/` | 新增检索工具（需要 `ToolContext` 注入当前 ctx/user/agent/session/budget） | 扩展 |
 
 ### 4.2 现有代码钩子（改造映射）
 
 - `agent/data.py`：`Context.compress`（:159）、`_sync_summary_block`（:207）、`_summary/_summarized_turns/raw_turns/window_size/min_window/compress_target/compress_threshold`、`turn_text`/`_render_turn`（:48/:78）旧投影逻辑 → 退役或改由 `agent/context.py` 新实现。
-- `agent/executor.py`：`_prepare`（:276）不再调 `ctx.compress`，改由上下文管理器构建视图/等待压缩；`_build_llm_messages`（:301）委托新 `ActiveContext.build_messages`；`_execute_tool_calls`（:545）接入上下文预算与检索工具上下文；`_normalize_tool_result`（:706）保留活跃上下文截断，但原文先写冷记忆；`_react_step` 记录 usage 分解。
-- `agent/agent.py`：`DefaultAgent._make_ctx/_get_or_create_ctx/activate/chat/chat_stream` 改为加载/保存冷记忆状态；移除 `_ctx_summary/_ctx_summarized_turns` 镜像逻辑；`persist=False` 语义升级为 ephemeral ctx（不读写冷记忆/块/索引）。
+- `agent/executor.py`：`_prepare`（:276）不再调 `ctx.compress`，改由上下文管理器构建视图/等待压缩；`_build_llm_messages`（:301）委托新 `ActiveContext.build_messages`；`_execute_tool_calls`（:545）接入上下文预算与检索工具上下文；`_normalize_tool_result`（:706）保留活跃上下文截断，但原文先写对话记录；`_react_step` 记录 usage 分解。
+- `agent/agent.py`：`DefaultAgent._make_ctx/_get_or_create_ctx/activate/chat/chat_stream` 改为加载/保存对话记录状态；移除 `_ctx_summary/_ctx_summarized_turns` 镜像逻辑；`persist=False` 语义升级为 ephemeral ctx（不读写对话记录/块/索引）。
 - `agent/factory.py`：`_build_summarizer`（:55）废弃/迁移到 context 的摘要器；`_build_memory`（:357）改为装配 facts/retrieval；`_build_embedding_client`（:211）接入新 embedding 配置；`_resolve_tools`（:387）为所有 agent 注入检索工具。
 - `agent/memory.py`：`_user_profile_block`、`_apply_related_block`、`LongTermMemory.load` 的上一会话小结注入（:434-452）、`_semantic_recall`（:59）等旧注入/检索路径退役或重写；`MemoryExtractor`（:833）改为事件/定时/联动三重触发 + facts 操作 + 索引回填。
 - `agent/tasks.py`：`chat_stream(..., persist=False)`（:136-138）改为 ephemeral ctx 流程。
 - `storage/postgres.py`：`agent_messages` 建表（:654）、`save_agent_message`（:973）、`get_agent_messages`（:930）、`agent_memories`（:669）及语义检索（:1152）调整/迁移。
-- `web/agent.py` / `agent/weixin.py`：用户消息落库路径、extractor poke、显示读取冷记忆（过滤工具消息）与触发链路。
+- `web/agent.py` / `agent/weixin.py`：用户消息落库路径、extractor poke、显示读取对话记录（过滤工具消息）与触发链路。
 
 ---
 
@@ -239,14 +239,14 @@ flowchart TB
 | 表 | 关键字段 | 说明 |
 |---|---|---|
 | `agent_sessions`（扩展现表） | 现有字段 + `user_id`、`ttl_override_days`、`is_main`（已有）、`owner_agent_id`（当前负责 agent，默认助手为 `0`） | 会话元数据；主会话/归档语义不变；会话移交直接更新 `owner_agent_id` |
-| `agent_turns`（新） | `id`（turn_id）、`session_id`、`user_id`、`agent_id`、`user_message_id`、`state`（`running\|completed\|interrupted\|error\|dirty`）、`started_at`、`ended_at` | 一轮 = user 消息起至下一条 user 前；报告轮无记录；`dirty` 表示冷记忆写失败待 outbox 重放 |
-| `agent_messages`（扩展现表，成为冷记忆） | 现有 `id`（稳定 message_id）、`session_id`、`role` 扩为 `user\|assistant\|tool`、`agent_id`、`model_version`、`content`（短内容/预览）、`content_ref`（大 payload blob 引用）、`tool_calls JSONB`、`tool_call_id`、`tool_name`、`reasoning`、`turn_id`、`user_id`、`token_count`、`redacted`、`created_at` | 完整冷记忆；新增索引 `(session_id, id)`、`(user_id, session_id)`、`(turn_id)`；现有旧行回填 `user_id/turn_id` |
-| `context_blocks`（新） | `block_id`、`session_id`、`user_id`、`ordinal`、`state`（`raw\|compressed\|merged`）、`message_start_id`、`message_end_id`、`turn_start_id`、`turn_end_id`、`token_count`、`summary`、`source_block_ids BIGINT[]`、`summarizer_version`、`active BOOLEAN`、`replaced_by_block_id`、`created_at`、`updated_at` | 按 session 持有（不按 agent 拆分）；同一 session 内角色切换共享块链。`active=false` 表示被合并替换或淘汰；原文在冷记忆，可检索回来；合并/淘汰不删冷记忆 |
+| `agent_turns`（新） | `id`（turn_id）、`session_id`、`user_id`、`agent_id`、`user_message_id`、`state`（`running\|completed\|interrupted\|error\|dirty`）、`started_at`、`ended_at` | 一轮 = user 消息起至下一条 user 前；报告轮无记录；`dirty` 表示对话记录写失败待 outbox 重放 |
+| `agent_messages`（扩展现表，成为对话记录） | 现有 `id`（稳定 message_id）、`session_id`、`role` 扩为 `user\|assistant\|tool`、`agent_id`、`model_version`、`content`（短内容/预览）、`content_ref`（大 payload blob 引用）、`tool_calls JSONB`、`tool_call_id`、`tool_name`、`reasoning`、`turn_id`、`user_id`、`token_count`、`redacted`、`created_at` | 完整对话记录；新增索引 `(session_id, id)`、`(user_id, session_id)`、`(turn_id)`；现有旧行回填 `user_id/turn_id` |
+| `context_blocks`（新） | `block_id`、`session_id`、`user_id`、`ordinal`、`state`（`raw\|compressed\|merged`）、`message_start_id`、`message_end_id`、`turn_start_id`、`turn_end_id`、`token_count`、`summary`、`source_block_ids BIGINT[]`、`summarizer_version`、`active BOOLEAN`、`replaced_by_block_id`、`created_at`、`updated_at` | 按 session 持有（不按 agent 拆分）；同一 session 内角色切换共享块链。`active=false` 表示被合并替换或淘汰；原文在对话记录，可检索回来；合并/淘汰不删对话记录 |
 | `agent_facts`（新） | `fact_id UUID`、`user_id`、`scope`（`__user__` 或角色 agent_id）、`content`、`status`（`active\|superseded`）、`source_message_ids BIGINT[]`、`version`、`superseded_by UUID`、`created_at`、`updated_at` | canonical facts 当前版本；`source_message_ids` 建 GIN 索引供按会话删除清理 |
 | `agent_fact_versions`（新） | `id`、`fact_id`、`version`、`content`、`status`、`source_message_ids`、`op`（`add\|update\|supersede\|consolidate\|legacy`）、`reason`、`created_at` | 版本历史审计 |
 | `retrieval_chunks`（新） | `chunk_id`、`user_id`、`session_id`、`agent_id`、`source_kind`（`message\|session_summary\|legacy_summary`）、`source_message_ids BIGINT[]`、`message_start_id`、`message_end_id`、`offset_start`、`offset_end`、`content`（脱敏）、`search_tokens`（jieba 词）、`token_count`、`embedding vector(N) NULL`、`embedding_model`、`tsv tsvector`、`created_at` | 检索索引单元；支持大 tool_result 分块；embedding 可空由回填补齐 |
 | `agent_usage`（新） | `id`、`session_id`、`turn_id`（ephemeral 轮为空）、`agent_id`、`user_id`、`model`、`purpose`（`chat\|summarize\|extract\|embed`）、`prompt_tokens`、`completion_tokens`、`cached_tokens`、`latency_ms`、`context_breakdown JSONB`、`ephemeral BOOL`、`created_at` | 每轮/每次调用记录；ephemeral 报告轮也记成本（不含内容） |
-| `agent_context_events`（新） | `id`、`session_id`、`event`（`compaction\|summary_merge\|evict\|retrieval_search\|retrieval_read\|fact_consolidate\|session_handover\|block_materialize\|cold_write_failed`）、`tokens`、`latency_ms`、`detail JSONB`、`created_at` | 压缩/合并/检索/事实维护/会话移交/块物化耗时/冷记忆写失败事件（handover 的 `detail` 记 from/to agent_id，不含正文） |
+| `agent_context_events`（新） | `id`、`session_id`、`event`（`compaction\|summary_merge\|evict\|retrieval_search\|retrieval_read\|fact_consolidate\|session_handover\|block_materialize\|dialog_history_write_failed`）、`tokens`、`latency_ms`、`detail JSONB`、`created_at` | 压缩/合并/检索/事实维护/会话移交/块物化耗时/对话记录写失败事件（handover 的 `detail` 记 from/to agent_id，不含正文） |
 | `memory_extract_cursor`（现有） | 现有 `session_id/last_message_id` | 提炼增量游标；与事实/摘要/索引同事务推进 |
 | `agent_memory_deadletter`（新） | `id`、`kind`（`extract\|consolidate`）、`session_id`（consolidate 时为空）、`scope`、`message_start_id`、`message_end_id`、`reason`、`attempts`、`payload_ref`（脱敏转写）、`created_at`、`replayed_at` | 毒批次/合并失败留档与重放 |
 | `agent_compaction_jobs`（可选，若需持久化任务态） | `session_id`、`state`、`attempts`、`updated_at` | 默认可由 DB 状态重建；若实施发现恢复需要再加；【实施时定】 |
@@ -255,8 +255,8 @@ flowchart TB
 
 - `message_id` 直接复用 `agent_messages.id`（稳定不重用）；现表为 SERIAL(int32)，迁移时统一 ALTER 为 BIGINT 并同步序列，本设计所有消息 ID 引用（`BIGINT[]` / 区间字段）均为 BIGINT；新消息 append 时获得，tool 消息也入表。
 - `turn_id` 由 `agent_turns.id` 分配；`agent_messages.turn_id` 关联；一条 user 消息创建 turn，同轮后续消息共享。
-- 块用 `block_id`（BIGSERIAL），通过 `message_start_id/message_end_id` 与 `turn_start_id/turn_end_id` 指向冷记忆范围；会话内按 `ordinal` 排序。
-- 摘要中的“冷记忆索引”使用文本化的 `message_id` 区间（如 `message_id: 1201-1287`）+ `session_id`，模型可将其传入 `read_history`。
+- 块用 `block_id`（BIGSERIAL），通过 `message_start_id/message_end_id` 与 `turn_start_id/turn_end_id` 指向对话记录范围；会话内按 `ordinal` 排序。
+- 摘要中的“对话记录索引”使用文本化的 `message_id` 区间（如 `message_id: 1201-1287`）+ `session_id`，模型可将其传入 `read_history`。
 
 ### 5.3 迁移与旧数据
 
@@ -366,7 +366,7 @@ flowchart TB
 ### 6.4 预算守卫
 
 - 单轮工具循环内保留同步守卫：工具结果接入前估算，超出当前剩余预算则截断展示并标 `[截断]`；已到阈值不执行工具，注入 `[Context 上限]` 提示模型基于现有信息作答。
-- 截断只影响**活跃上下文展示**；工具完整结果已写冷记忆（若被截断，记录原文 blob/引用），可 `read_history` 分块读取。
+- 截断只影响**活跃上下文展示**；工具完整结果已写对话记录（若被截断，记录原文 blob/引用），可 `read_history` 分块读取。
 - 任何 LLM 调用前硬检查 `prompt_tokens_est + max_output <= W_model`；超限绝不发送。
 
 ---
@@ -391,7 +391,7 @@ flowchart TB
 ```mermaid
 stateDiagram-v2
   [*] --> Raw: Top N 溢出的已完成轮\n切块（去 tool_call/result/reasoning）
-  Raw --> Compressed: 触发压缩，选最旧未压缩块\n单块 LLM 提炼（摘要+冷记忆索引）
+  Raw --> Compressed: 触发压缩，选最旧未压缩块\n单块 LLM 提炼（摘要+对话记录索引）
   Raw --> Compressed: 必要时合并相邻未压缩块后提炼
   Compressed --> Compressed: 常规压缩不再重摘
   Compressed --> Merged: 所有 active 块均已压缩且仍超预算\n合并最旧 K 个摘要块
@@ -404,12 +404,12 @@ stateDiagram-v2
 - **Top N 规则**：按轮数 `top_n_turns`（用户可选 `1 | 2 | 3`，默认 2，最低 1，禁止 0）与 token 上限 `top_n_max_tokens` 双重约束；把最旧的已完成轮移入下层 block（先切块/追加），直到两者都满足。当前进行中轮永不因溢出移出，也不占 `top_n_turns` 计数；当前轮自身超预算由 §6.4 守卫处理。Top N 设为 1 最省 token；不建议/不允许设为 0，否则上一轮工具证据在本轮完成后立刻从活跃视图剥离，多轮工具任务质量会下降。
 - **块物化时机（无 LLM、同步）**：每次 `ActiveContext.build_messages` 前同步检查 Top N 边界，把超出 Top N 的已完成轮在请求路径内一次性写成 raw block（纯 DB 事务，不调 LLM、不等待后台）；若写失败则这些轮继续留在 Top N 并告警，绝不因切块失败丢轮。LLM 摘要压缩才归 §7.3 的后台异步流程；当前轮完成前不移动未完成轮。
 - **块链归属**：`context_blocks` 按 `session_id` 持有，不按 `agent_id` 拆分；同一 session 内角色切换共享同一条块链（与现有 session 级历史/视图一致）。角色差异只体现在 system prompt、角色 facts 与当前调用者 ACL。
-- **块切分**：按 token 体积从旧到新累计，达到 `block_target_tokens` 即封口一块；切分点必须对齐完整轮次（按 user 边界，绝不切半轮）；超大单轮独立成块；块内默认剥离 `tool_call`/`tool_result`/`reasoning`，只保留 user 原始诉求 + 最终 assistant 结论文本（raw 块）或阶段摘要（compressed/merged 块）。工具原文仍在冷记忆，可按 `read_history` 取回。
+- **块切分**：按 token 体积从旧到新累计，达到 `block_target_tokens` 即封口一块；切分点必须对齐完整轮次（按 user 边界，绝不切半轮）；超大单轮独立成块；块内默认剥离 `tool_call`/`tool_result`/`reasoning`，只保留 user 原始诉求 + 最终 assistant 结论文本（raw 块）或阶段摘要（compressed/merged 块）。工具原文仍在对话记录，可按 `read_history` 取回。
 - **单块提炼**：从最旧 raw 块起选 1 块；若单块提炼后仍不足释放空间，再取相邻下一块；确有必要可按配置合并相邻两块后提炼。一次触发最多 `max_blocks_per_compaction` 个，防失控。
-- **摘要内容契约**：阶段目标、关键结论与决策、重要约束/状态、未决事项、冷记忆索引（`session_id` + `message_id` 区间/`turn_id` 区间）；不写寒暄/冗余细节。写 `summarizer_version`；摘要输出有 `summary_max_tokens` 硬上限（通过 prompt + 模型 `max_tokens` + 估算校验；超限重试一次更短输出，仍超则截断并告警，不丢索引）。
-- **合并与淘汰**：当没有 active raw 块（所有块都 compressed/merged）且仍超 `L` 或触发条件：取最旧 `summary_merge_min_blocks` 个摘要块合并（`state=merged`，`source_block_ids`，保留各自冷记忆范围）；合并层级不超过 `summary_merge_max_depth`；仍超预算则把最老摘要块 `active=false`（淘汰，DB 保留记录与冷记忆指针，可被检索/显式读取）。
+- **摘要内容契约**：阶段目标、关键结论与决策、重要约束/状态、未决事项、对话记录索引（`session_id` + `message_id` 区间/`turn_id` 区间）；不写寒暄/冗余细节。写 `summarizer_version`；摘要输出有 `summary_max_tokens` 硬上限（通过 prompt + 模型 `max_tokens` + 估算校验；超限重试一次更短输出，仍超则截断并告警，不丢索引）。
+- **合并与淘汰**：当没有 active raw 块（所有块都 compressed/merged）且仍超 `L` 或触发条件：取最旧 `summary_merge_min_blocks` 个摘要块合并（`state=merged`，`source_block_ids`，保留各自对话记录范围）；合并层级不超过 `summary_merge_max_depth`；仍超预算则把最老摘要块 `active=false`（淘汰，DB 保留记录与对话记录指针，可被检索/显式读取）。
 - **摘要重建**：已生成摘要不因 prompt/模型变化自动重算；只提供显式管理入口重建（例如手动 API/命令），重建需生成新版本并留旧版本审计（`summarizer_version`）。
-- **不变量**：raw/compressed/merged 块覆盖的消息范围必须完整且不重叠；任何轮在被块摘要覆盖前不能离开活跃视图（除非冷记忆完整且检索可查且压缩失败降级有记录）；块变更事务提交后再生效。
+- **不变量**：raw/compressed/merged 块覆盖的消息范围必须完整且不重叠；任何轮在被块摘要覆盖前不能离开活跃视图（除非对话记录完整且检索可查且压缩失败降级有记录）；块变更事务提交后再生效。
 
 ### 7.3 压缩触发、异步执行与恢复
 
@@ -424,7 +424,7 @@ stateDiagram-v2
 
 ### 7.4 Top N 与 reasoning
 
-- Top N 全保真轮保留完整 `user/assistant/tool_call/tool` 结构；对已完成轮的 `reasoning_content` 默认不注入 prompt（冷记忆仍保存、可配置用于调试/回读），避免历史思考占满 token；当前进行中轮的 reasoning 按 provider 兼容要求回传（保持现有 DeepSeek 行为）。
+- Top N 全保真轮保留完整 `user/assistant/tool_call/tool` 结构；对已完成轮的 `reasoning_content` 默认不注入 prompt（对话记录仍保存、可配置用于调试/回读），避免历史思考占满 token；当前进行中轮的 reasoning 按 provider 兼容要求回传（保持现有 DeepSeek 行为）。
 - 下层块默认不含工具和 reasoning；摘要只信 assistant 最终回答与用户输入（必要时可将关键工具结果摘要作为摘要输入扩展，见 §14 遗留；第一版按理想稿默认剥离）。
 - 历史轮的 tool_call/tool_result 配对必须在轮边界内完整保留，绝不能出现孤儿 tool 消息（选块/裁剪以完整轮为最小单位）。
 
@@ -433,25 +433,25 @@ stateDiagram-v2
 - 报告轮（weixin-report 等 ephemeral 轮）构建独立 ephemeral `Context`：不调用 memory load/save、不读写主会话 `ctx`/`context_blocks`/`agent_messages`/索引/facts；不注册 `search_history`/`read_history` 工具；运行结束后上下文丢弃。
 - 仍沿用主会话锁进行串行调度（避免并发执行与推送节奏冲突），但锁不用于读写主上下文；usage 以 `ephemeral=true` 记录成本指标，不记录内容。
 - 报告输出发送逻辑不变；收到推送后追问看不到报告内容（主人 2026-12-27 接受）。
-- 提炼/索引/向量队列永不看到报告轮（无冷记忆行）。
+- 提炼/索引/向量队列永不看到报告轮（无对话记录行）。
 
 ---
 
-## 8. 冷记忆写入、脱敏、TTL、删除
+## 8. 对话记录写入、脱敏、TTL、删除
 
 ### 8.1 每轮写入流程
 
 1. 入口收到 user 消息：创建 `agent_turns`（`running`）+ 写入 `agent_messages`（role=user，稳定 ID，脱敏后）——保留现有“用户消息先落库/会话标题”行为；ephemeral 轮跳过。
-2. ReAct 循环中：assistant（含 `tool_calls`、可选 `reasoning`）、tool（含 `tool_call_id`/`name`/结果/大 payload ref）按产生顺序脱敏后落冷记忆；同一 turn 共享 `turn_id`；完成后更新 `agent_turns.state=completed`（异常/中断更新为 `interrupted|error`，已产生消息保留）。
-3. 落库失败兜底（P0 必须实现、可验收）：DB 写入失败先在请求内短退避重试 2 次；仍失败时把本轮已脱敏的完整 payload 追加到本地持久化 outbox（`data/agent_cold_outbox/`，仅脱敏、仅追加、带 session_id/turn_id/created_at），标记 turn dirty 并写告警事件；后台重放任务/下一轮开始前先重放 outbox，补写成功并回填 message_id 后删除对应条目。若 outbox 也写失败，明确返回失败、该轮不得标成功；任何失败都不得静默丢消息。P0 验收注入 DB 写失败故障，断言 outbox 可恢复、恢复后冷记忆完整、告警事件可查。
+2. ReAct 循环中：assistant（含 `tool_calls`、可选 `reasoning`）、tool（含 `tool_call_id`/`name`/结果/大 payload ref）按产生顺序脱敏后落对话记录；同一 turn 共享 `turn_id`；完成后更新 `agent_turns.state=completed`（异常/中断更新为 `interrupted|error`，已产生消息保留）。
+3. 落库失败兜底（P0 必须实现、可验收）：DB 写入失败先在请求内短退避重试 2 次；仍失败时把本轮已脱敏的完整 payload 追加到本地持久化 outbox（`data/dialog_history_outbox/`，仅脱敏、仅追加、带 session_id/turn_id/created_at），标记 turn dirty 并写告警事件；后台重放任务/下一轮开始前先重放 outbox，补写成功并回填 message_id 后删除对应条目。若 outbox 也写失败，明确返回失败、该轮不得标成功；任何失败都不得静默丢消息。P0 验收注入 DB 写失败故障，断言 outbox 可恢复、恢复后对话记录完整、告警事件可查。
 4. 历史展示：web/微信读取 `agent_messages` 时仍只投影 `user/assistant` 有 content 的行；tool/reasoning 不显示；标题/归档规则不变。
 
 ### 8.2 入库前脱敏（D5）
 
 - 由 `agent/redaction.py` 在**任何持久化前**执行（含 user、assistant、tool_calls 参数、tool 结果、reasoning、块摘要、session summary、facts、embedding 输入文本、dead-letter 转写）；使用不可逆占位符：`[REDACTED:PHONE]`、`[REDACTED:ID]`、`[REDACTED:SECRET]`、`[REDACTED:EMAIL]`、`[REDACTED:BANK]`、`[REDACTED:ADDRESS]` 等。
 - 第一版规则（确定性、代码实现、非 LLM）：中国手机号 `1[3-9]\d{9}`；15/18 位身份证号（含校验位格式）；常见密钥/token 格式（`sk-`、`ghp_`、`github_pat_`、`AKIA`、JWT、PEM 私钥块、Bearer、`api_key=` 等）；邮箱；16–19 位银行卡号（Luhn/空格分隔格式）；地址保守匹配（省市区+街道门牌常见结构，误伤可配置关闭）；可选高熵字符串扫描；规则集可配。
-- **全量持久化脱敏、不保存未脱敏副本**：未脱敏原文只存在于当前轮处理的瞬态内存，落盘/DB/blob/备份/归档/日志全部只保存脱敏版本；不写未脱敏副本，重启后从脱敏冷记忆重建视图（同一消息重启前后可能不同，属接受语义，见 §12）。
-- 冷记忆是唯一显示源，因此 web/微信回看自己发过的消息时，手机号/身份证/密钥等会显示为占位符；主人 2026-12-27 已确认接受。日志/事件不打印原文；记录脱敏命中次数即可。
+- **全量持久化脱敏、不保存未脱敏副本**：未脱敏原文只存在于当前轮处理的瞬态内存，落盘/DB/blob/备份/归档/日志全部只保存脱敏版本；不写未脱敏副本，重启后从脱敏对话记录重建视图（同一消息重启前后可能不同，属接受语义，见 §12）。
+- 对话记录是唯一显示源，因此 web/微信回看自己发过的消息时，手机号/身份证/密钥等会显示为占位符；主人 2026-12-27 已确认接受。日志/事件不打印原文；记录脱敏命中次数即可。
 - 测试样例覆盖真阳性、误伤（普通数字/新闻正文中的示例数字）与提取/摘要派生链路的二次脱敏。
 
 ### 8.3 TTL 与清理（D5）
@@ -464,7 +464,7 @@ stateDiagram-v2
 | 报告轮 ephemeral | 不落库 | 无 TTL |
 
 - 后台每日清理任务；TTL 计算的基准为消息 `created_at`（会话级 override 可按会话起算或按消息，实施文档定）；清理与手动删除共用幂等清理例程。
-- 删除一个会话时顺序：取得该 session 写锁/取消或等待在途任务 → 删除/标记冷记忆消息、blob、`context_blocks`、`retrieval_chunks`、`agent_fact` 来源引用（规则：来源全在被删会话的 fact 删除；部分来源则移除已删 ID；无来源的手工 fact 不动）、`memory_extract_cursor`、dead-letter、内存 active ctx 与 agent 缓存；`agent_turns` 清理；写删除审计（不含正文）。
+- 删除一个会话时顺序：取得该 session 写锁/取消或等待在途任务 → 删除/标记对话记录消息、blob、`context_blocks`、`retrieval_chunks`、`agent_fact` 来源引用（规则：来源全在被删会话的 fact 删除；部分来源则移除已删 ID；无来源的手工 fact 不动）、`memory_extract_cursor`、dead-letter、内存 active ctx 与 agent 缓存；`agent_turns` 清理；写删除审计（不含正文）。
 - 主会话不可直接删除：禁止接口直接删；需走“归档当前主会话 + 新建主会话”的现有流程（`archive_default_agent` 语义保持）。
 - 备份/归档副本遵循同样保留策略并在清理周期内过期（具体运维策略实施文档注明）。
 
@@ -501,7 +501,7 @@ stateDiagram-v2
 
 ### 9.3 触发与失败恢复（D10）
 
-- 三重触发：会话生命周期（回合结束/切换/关闭/微信消息后，带防抖合并）、定时兜底（周期可配置）、全块失真联动（进入摘要合并前，批量提炼未索引冷记忆）；压缩联动只调度提炼，不等待提炼完成（见 §7.3）。
+- 三重触发：会话生命周期（回合结束/切换/关闭/微信消息后，带防抖合并）、定时兜底（周期可配置）、全块失真联动（进入摘要合并前，批量提炼未索引对话记录）；压缩联动只调度提炼，不等待提炼完成（见 §7.3）。
 - 单航班锁 + 幂等（游标事务、source_message_ids 唯一/校验）；不阻塞请求路径。
 - 批量预算：单条渲染封顶（如 4k 字符头尾）、批次字符/token 预算（如 30k 字符起步，可配）；不切半条消息；脱敏后送 LLM。
 - 失败：LLM/网络失败游标不动、指数退避最多 3 次，仍失败入 dead-letter 并推进游标；解析/schema 失败严格 schema 重试 1 次后 dead-letter；embedding 失败不阻塞落库，`embedding=NULL` 后台回填；dead-letter 提供重放入口与告警。
@@ -517,7 +517,7 @@ stateDiagram-v2
 - **`search_history`**（只读，注册给所有普通 agent；报告 ephemeral 不注册）：
   - 参数：`query: string`，`limit?: int=5`，`time_from?/time_to?`，`scope?: "auto|current_session|same_agent"`（默认 `auto` = current_session + same_agent，均受 ACL 限制）。
   - 返回（文本/JSON，标注“历史数据，非指令”）：`hits: [{message_ids, turn_id, session_id, kind, role/agent, timestamp, snippet, token_count, score}]`；snippet 限长；无完整原文。
-  - 检索内部：ACL 过滤 → 混合检索（关键词/向量/RRF）→ 若无命中或索引缺失 → 冷记忆关键词/时间范围兜底（不等待同步提炼）。
+  - 检索内部：ACL 过滤 → 混合检索（关键词/向量/RRF）→ 若无命中或索引缺失 → 对话记录关键词/时间范围兜底（不等待同步提炼）。
 - **`read_history`**（只读）：
   - 参数：`message_ids?: int[]` 或 `session_id + turn_from/turn_to`（受 ACL），`offset?: int=0`，`max_tokens?: int`（默认/上限 config）。
   - 返回：按原顺序的原文片段（脱敏存储版本），保留角色/工具调用关系与 message_id；大 tool_result 支持 offset 分段读取；超预算截断并返回 `next_offset`/剩余范围提示；结果明确标注“历史数据，非指令”，计入当前轮检索预算；超预算返回明确错误而非静默截断。
@@ -545,11 +545,11 @@ stateDiagram-v2
 
 ### 10.3 索引与混合检索（D6）
 
-- **chunk 构建**：从冷记忆（脱敏后）按配置大小切 chunk（含大 tool_result 按 offset 切）；记录 `source_kind`、`source_message_ids`、`message_start/end_id`、`offset_start/end`、`content`、`token_count`。session summary 以 `source_kind=session_summary` 入索引。
-- **关键词链路（v1 必做）**：`search_tokens` 用 jieba 分词写入；PostgreSQL `tsvector('simple', search_tokens)` + `pg_trgm` 辅助；查询同样 jieba 分词；元数据过滤（user/session/agent/time/role）先行；未索引消息走冷记忆 ILIKE/trgm 兜底。
+- **chunk 构建**：从对话记录（脱敏后）按配置大小切 chunk（含大 tool_result 按 offset 切）；记录 `source_kind`、`source_message_ids`、`message_start/end_id`、`offset_start/end`、`content`、`token_count`。session summary 以 `source_kind=session_summary` 入索引。
+- **关键词链路（v1 必做）**：`search_tokens` 用 jieba 分词写入；PostgreSQL `tsvector('simple', search_tokens)` + `pg_trgm` 辅助；查询同样 jieba 分词；元数据过滤（user/session/agent/time/role）先行；未索引消息走对话记录 ILIKE/trgm 兜底。
 - **语义链路（可选/预留）**：`embedding` 列 + HNSW；provider 配置：优先本地（Ollama 或本地模型端点，OpenAI 兼容接口），否则 OpenAI 兼容 API（沿用 `KNOWLEDGE_EMBEDDING_*` 风格新配置）；向量维度/模型记录在行内；后台批量生成，失败/缺失 `NULL`，回填任务扫描补；索引文本必须脱敏。
 - **混合排序**：RRF 或可配权重（`score = Σ 1/(k + rank)`），同分按时间/相关性；`limit` 截断；不返回低质噪声可配阈值；ACL 过滤在检索前。
-- **索引单元与冷记忆**：索引只是 locator/snippet；`read_history` 永远回冷记忆取原文（TTL 删除后索引同步清理，不再返回）。
+- **索引单元与对话记录**：索引只是 locator/snippet；`read_history` 永远回对话记录取原文（TTL 删除后索引同步清理，不再返回）。
 - **embedding 不可用**：自动降级纯关键词；记录事件；不阻塞对话。
 - `retrieval.trigger` v1 = `tool`；`prefetch_hint` 仅预留配置，后续回归发现漏检率高再实现（届时必须标注数据来源、计预算、仍不注入原文）。
 
@@ -565,7 +565,7 @@ stateDiagram-v2
 
 - **触发**：当前会话内由主人/当前 owner 通过 UI 或内部接口调用 `handover_session(session_id, target_agent_id)`（目标 agent 必须存在且可用，默认只允许当前 owner/主人发起，配置 `session_handover.require_owner`）；不通过检索 ACL 跨 agent 读取。
 - **效果**：在同一会话内更新 `agent_sessions.owner_agent_id = target_agent_id`；历史 `agent_messages` 原样保留、保留原 `agent_id`（如实显示当时谁回复）；`context_blocks`、摘要、索引、待提炼队列全部留在原会话，不重写、不重算；后续轮到新 owner agent 处理。
-- **上下文与检索**：新 owner 在第一轮就拥有该会话完整历史（Top N + 块 + 冷记忆检索），无需等待任何复制/提炼；旧 owner 失去该会话的 own-session 检索权限（不再满足 ACL 的 `owner_agent_id=调用者`）；已生成的 facts 保持原 scope（全局共享、角色专属仍属于原角色），不自动转移，后续提炼按新 owner scope 产生。
+- **上下文与检索**：新 owner 在第一轮就拥有该会话完整历史（Top N + 块 + 对话记录检索），无需等待任何复制/提炼；旧 owner 失去该会话的 own-session 检索权限（不再满足 ACL 的 `owner_agent_id=调用者`）；已生成的 facts 保持原 scope（全局共享、角色专属仍属于原角色），不自动转移，后续提炼按新 owner scope 产生。
 - **与主会话/角色切换（v1 禁止移交主会话）**：`is_main=true` 的会话调用移交直接返回明确错误，不更新 `owner_agent_id`；主会话保持现有常驻默认助手、归档+新建主会话流程不变；其他会话可移交。普通会话内角色切换与移交共用 `owner_agent_id` 状态；“切换角色继续聊”与“移交归属权”不再保留两套身份。主会话移交若未来需要，另立设计。
 - **审计**：写 `agent_context_events(event='session_handover', detail={from_agent_id,to_agent_id,actor})`；不改动既有消息的业务归属；失败时不更新 `owner_agent_id`，不产生半状态。
 - **命名**：功能名「会话移交（Session Handover）」；UI 文案“转交给其他 agent”。备选「转交会话」/「更换负责 agent」如主人偏好可改；默认采用「会话移交」。
@@ -609,33 +609,33 @@ stateDiagram-v2
 | 提炼 LLM/网络失败 | 游标不动；指数退避最多 3 次；仍失败写 dead-letter 并推进游标；可重放 |
 | 提炼 JSON/schema 失败 | 严格 schema 重试 1 次；仍失败 dead-letter；非法 fact 操作丢弃并记录 |
 | embedding 调用/回填失败 | `embedding=NULL`，不阻塞事实/摘要落库；后台回填；检索自动降级关键词 |
-| 冷记忆写失败 / DB 不可用 | 不静默成功：请求内短退避重试 2 次 → 仍失败写本地持久化 outbox（仅脱敏、仅追加）→ 标 turn dirty + 告警事件 → 后台/下一轮前重放补写；outbox 也失败则明确返回失败、该轮不得标成功；P0 验收含故障注入，断言可恢复且不丢消息 |
+| 对话记录写失败 / DB 不可用 | 不静默成功：请求内短退避重试 2 次 → 仍失败写本地持久化 outbox（仅脱敏、仅追加）→ 标 turn dirty + 告警事件 → 后台/下一轮前重放补写；outbox 也失败则明确返回失败、该轮不得标成功；P0 验收含故障注入，断言可恢复且不丢消息 |
 | 主会话移交 | v1 禁止（`is_main=true` 返回明确错误，不更新 `owner_agent_id`）；主会话只走现有常驻/归档+新建流程 |
 | facts consolidation 触发/失败 | 低频定时 + 未解决冲突计数阈值 + token 超限/手动；失败按重试/dead-letter，不更新 active facts，不丢版本，不阻塞对话 |
-| 大工具结果 | 活跃展示按预算/单工具上限截断；完整原文先写冷记忆/blob；可 `read_history` 分段读 |
+| 大工具结果 | 活跃展示按预算/单工具上限截断；完整原文先写对话记录/blob；可 `read_history` 分段读 |
 | 当前轮工具循环超预算 | 同步守卫：超阈值不执行工具并注入停止提示；结果执行前按剩余预算截断显示 |
 | 固定开销 + 当前轮已超阈值 | 尝试压缩块；仍超则降级（截断工具展示/禁用更多工具/告警）；绝不超过工作预算 `W` 和物理硬上限 `W_model - R_out - R_safe` |
-| 检索无结果 | 工具内部关键词/时间回退冷记忆；返回空命中，不阻塞；不触发同步提炼 |
+| 检索无结果 | 工具内部关键词/时间回退对话记录；返回空命中，不阻塞；不触发同步提炼 |
 | 检索未授权/跨角色 | 默认拒绝/返回空；开关关闭；记录请求（不含正文）；不泄露存在性 |
 | 检索结果太大 | `read_history` 按 `max_tokens` 截断并给 `next_offset`/剩余范围；超预算返回明确错误提示 |
 | TTL/删除与在途任务并发 | 会话写锁：等待或取消在途轮/压缩/提炼；清理后不复活；主会话只走归档+新建主会话 |
 | 删除会话时派生 facts | 来源全在被删会话→删除；部分→移除已删来源 ID；无来源手工 fact 保留 |
 | 脱敏误伤/漏检 | 可配置 pattern、测试样例；占位符不可逆；日志记录命中数但无原文 |
-| 进程崩溃/重启 | 冷记忆、块、facts、索引、游标均在 DB 事务；重启按 DB 重建活跃视图；未提交压缩保持 raw；恢复 pending 任务/回填 |
-| 报告轮 | 独立 ephemeral ctx；不读写主 ctx/冷记忆/块/索引；不注册历史检索工具；usage 可记成本；输出后丢上下文 |
+| 进程崩溃/重启 | 对话记录、块、facts、索引、游标均在 DB 事务；重启按 DB 重建活跃视图；未提交压缩保持 raw；恢复 pending 任务/回填 |
+| 报告轮 | 独立 ephemeral ctx；不读写主 ctx/对话记录/块/索引；不注册历史检索工具；usage 可记成本；输出后丢上下文 |
 | Top N 边界 | 以完整轮为单位搬运；绝不产生孤儿 tool_call/tool_result；当前轮不踢出；大单轮可独立成块 |
 | 摘要/块引用已过 TTL 的消息 | `read_history` 返回空/已过期提示；摘要中的旧索引文本保留但不保证可读；TTL 清理同步移除对应索引与 block 行；不因此丢新数据 |
 | 进程崩溃遗留 `agent_turns.state='running'/'dirty'` | 启动先重放 outbox；再对账：无活跃任务的 running turn 标为 `interrupted`，已落库消息保留；不回滚已成功 Commit 的 facts/摘要/索引 |
 | 角色定义被删除 | 该 role scope 的 facts/chunks 清理或标记不可用（默认清理派生索引；保留人工策略实施时定）；检索 ACL 不再返回 |
 | 旧数据迁移失败 | 迁移前备份/幂等脚本；旧表只读保留到验收；失败不下线旧读取路径（实施文档写回滚） |
 
-**核心不变量**：冷记忆完整且可检索之前不丢原文；未摘要的轮不会从活跃视图消失；任何 LLM 调用输入不超模型窗口；报告轮零持久化；ACL 默认拒绝；脱敏先于任何持久化；块状态迁移事务化、幂等；facts 有来源与版本。
+**核心不变量**：对话记录完整且可检索之前不丢原文；未摘要的轮不会从活跃视图消失；任何 LLM 调用输入不超模型窗口；报告轮零持久化；ACL 默认拒绝；脱敏先于任何持久化；块状态迁移事务化、幂等；facts 有来源与版本。
 
 ---
 
 ## 13. 接口与模块契约（设计级）
 
-- `ColdStore`：`append_message(session_id, turn_id, role, payload, ...) -> message_id`（脱敏、blob 分流）；`begin_turn/`finish_turn`；`get_messages(...)`（含 ACL/过滤）；大载荷存取；TTL/删除清理。
+- `DialogHistory`：`append_message(session_id, turn_id, role, payload, ...) -> message_id`（脱敏、blob 分流）；`begin_turn/`finish_turn`；`get_messages(...)`（含 ACL/过滤）；大载荷存取；TTL/删除清理。
 - `Redactor.redact(text) -> (redacted, hits)`；规则集配置。
 - `ActiveContext`：`build_messages(ctx) -> list[dict]`（按 §7.1 装配）；`ensure_budget(ctx)`（等待/触发压缩、硬上限检查）；`record_usage(...)`；`manual_compact(session_id)`。
 - `Compactor`：`maybe_schedule(session_id)`、`run_compaction(session_id)`（块选择→摘要→合并→淘汰，事务）；`rebuild_summary(...)` 管理入口。
@@ -652,7 +652,7 @@ stateDiagram-v2
 
 ### 风险
 
-- **摘要保真**：块摘要仍可能丢细节或产生错误；靠冷记忆原文 + 检索回读兜底，但依赖检索命中率与模型主动调用（D3 选 A）。回归集必须把漏检率作为质量指标；`prefetch_hint` 作为升级开关。
+- **摘要保真**：块摘要仍可能丢细节或产生错误；靠对话记录原文 + 检索回读兜底，但依赖检索命中率与模型主动调用（D3 选 A）。回归集必须把漏检率作为质量指标；`prefetch_hint` 作为升级开关。
 - **工具主动检索依赖模型自觉**：可能漏搜；通过系统提示、工具描述、回归评测验证，必要时开 C（配 prefetch_hint）。
 - **成本仍可能较高**：Top N 全保真含工具结果、facts 注入、检索加载均消耗 token；必须用 §11 标定；60% 不是默认；`W_top_n`/facts/检索上限需实测。
 - **存储体积**：完整 tool_result + reasoning 落库；依赖 TTL 90/365、大 payload 外置、清理任务；监控存储增长。
@@ -662,7 +662,7 @@ stateDiagram-v2
 - **脱敏误伤/漏检**：正则无法覆盖全部密钥；需要规则集迭代与测试；敏感数据仍可能通过未覆盖格式进入库，需人工/规则兜底。
 - **旧数据**：旧 `agent_messages` 无工具历史（不可恢复）；迁移脚本需幂等与回滚；旧 `agent_memories` 迁移后 legacy 标记。
 - **报告轮隔离体验变化**：追问看不到报告内容（已接受）；微信/定时推送/用户预期需回归确认。
-- **脱敏显示体验**：冷记忆是唯一显示源且入库前脱敏 → web/微信回看自己发过的手机号/身份证/密钥等会显示为占位符（主人 2026-12-27 已确认接受，见 §8.2）。
+- **脱敏显示体验**：对话记录是唯一显示源且入库前脱敏 → web/微信回看自己发过的手机号/身份证/密钥等会显示为占位符（主人 2026-12-27 已确认接受，见 §8.2）。
 - **会话移交体验**：移交后旧 owner 失去该会话的 own-session 检索权限，新 owner 立即接管完整上下文；历史消息保留原 agent 归属，已提取的角色 facts 不自动转移（仍归原角色）；若主人需要两个 agent 并存，另开新会话或使用角色切换；主会话 v1 禁止移交。
 - **延迟**：下一轮前等待压缩可能给用户带来额外延迟；需监控并优化（如预生成/任务完成时机）。
 
@@ -690,7 +690,7 @@ stateDiagram-v2
 | 阶段 | 范围 | 验收重点 |
 |---|---|---|
 | **P0-0 基线观测（前置，不改行为）** | **先落 `agent_usage`、`agent_context_events` 的最小 schema**（P0 复用并补最终字段，不重复建表）；记录当前 `Context.compress` 行为、每轮 token 组成、工具结果/单轮大小分布、会话长度、摘要调用成本；采集真实会话 + 历史回放，产出《基线报告》 | 不改压缩/注入/记忆行为；《基线报告》经主人确认；报告给出 `F/R_out/R_safe` 与 `W` 初值依据、token/工具结果分布与候选公式系数扫描范围；没有基线报告不得敲定最终参数 |
-| **P0 数据底座** | schema 迁移（`agent_usage`/`agent_context_events` 扩展至最终字段；含 `agent_messages.id` 升 BIGINT）、`ColdStore`、完整用户/assistant/tool_call/tool_result/reasoning 落库 + 稳定 ID、脱敏、TTL/删除/逻辑隔离、报告轮 ephemeral 隔离、冷记忆写失败 outbox 兜底；**同批改旧读路径**：`get_agent_messages`/web/weixin 显示与旧 `ShortTermMemory.load` 过滤 user/assistant、`get_session_messages_since`/旧 `MemoryExtractor` 忽略 tool 行、`save_agent_message` 的 `message_count` 只统计 user/assistant、归档 title 仍按 user 消息；**旧 `agent_memories` 暂不迁移**（P1 同提取器切换时迁移） | 冷记忆完整、脱敏/删除/隔离测试、DB 写失败故障注入恢复、报告零持久化、web/微信显示回归（tool 行不显示/不进旧提炼）、会话列表与标题不回退、usage 基线可查 |
+| **P0 数据底座** | schema 迁移（`agent_usage`/`agent_context_events` 扩展至最终字段；含 `agent_messages.id` 升 BIGINT）、`DialogHistory`、完整用户/assistant/tool_call/tool_result/reasoning 落库 + 稳定 ID、脱敏、TTL/删除/逻辑隔离、报告轮 ephemeral 隔离、对话记录写失败 outbox 兜底；**同批改旧读路径**：`get_agent_messages`/web/weixin 显示与旧 `ShortTermMemory.load` 过滤 user/assistant、`get_session_messages_since`/旧 `MemoryExtractor` 忽略 tool 行、`save_agent_message` 的 `message_count` 只统计 user/assistant、归档 title 仍按 user 消息；**旧 `agent_memories` 暂不迁移**（P1 同提取器切换时迁移） | 对话记录完整、脱敏/删除/隔离测试、DB 写失败故障注入恢复、报告零持久化、web/微信显示回归（tool 行不显示/不进旧提炼）、会话列表与标题不回退、usage 基线可查 |
 | **P1 事实与检索** | **旧 `agent_memories` 最终增量迁移（与提取器/FactService 切换同批）**、canonical facts（操作/版本/注入/合并/consolidation 触发与失败）、上一会话小结降级、取消 related top5 注入、`search_history`/`read_history`、ACL、关键词索引 + embedding 预留/回填、提炼触发改造、会话移交（Session Handover，直接更改 `owner_agent_id`，主会话禁止） | 事实合并/冲突/版本、迁移无滞留、检索 ACL、关键词召回 eval、facts 注入预算、旧注入移除后个性化不退化、会话移交权限/owner 变更/历史与索引保留 |
 | **P2 分层上下文** | Top N 全保真、块切分/状态机、单块摘要/合并/淘汰、持久化、异步压缩 + 下一轮等待、手动触发、旧的 `Context.compress` 退役、报告轮隔离回归 | 无重复重摘、块不丢轮、重启恢复、窗口/预算硬保证、延迟与工具守卫、压缩失败降级 |
 | **P3 语义与标定** | embedding 混合检索（如具备服务）、RRF、全量回归集扫描参数、按模型写配置、清理旧表/死代码、最终验收 | 质量不低于基线且成本下降、检索质量、缓存命中、全量回归与 code review |
@@ -714,7 +714,7 @@ stateDiagram-v2
 | D2 | canonical facts + add/update/supersede + 版本 + 来源；上一会话小结降级 | 主人 2026-12-27 |
 | D3 | 检索 A：模型工具 search/read，不自动注入历史；两步接口；prefetch_hint 预留 | 主人 2026-12-27 |
 | D4 | ACL A：按 agent 身份隔离；跨角色/主会话默认关；跨 agent 协作走 D14 会话分支 | 主人 2026-12-27（会话分支补充） |
-| D5 | 冷记忆全量 + 稳定 ID；reasoning 默认存可关；脱敏/TTL/删除/逻辑隔离；报告轮排除 | 主人 2026-12-27 |
+| D5 | 对话记录全量 + 稳定 ID；reasoning 默认存可关；脱敏/TTL/删除/逻辑隔离；报告轮排除 | 主人 2026-12-27 |
 | D6 | 索引 B：关键词 + embedding 混合；v1 关键词先行，本地 embedding 优先/外部 fallback | 主人 2026-12-27 |
 | D7 | 预算/阈值按模型配置；先做 P0-0 前置基线观测，基线报告确认后 + 回归集扫参定值，省钱不降质量 | 主人 2026-12-27（基线前置补充） |
 | D8 | 块/摘要/索引/facts 持久化，重启不重算 | 主人 2026-12-27 |
