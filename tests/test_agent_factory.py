@@ -56,7 +56,7 @@ def make_registry(tool_names: list[str]) -> Registry:
 
 
 def retrieval_embedding_cfg(**overrides) -> dict:
-    from storage.postgres import KNOWLEDGE_EMBEDDING_DIM
+    from storage.postgres import RETRIEVAL_EMBEDDING_DIM
 
     cfg = {
         "embedding_enabled": True,
@@ -64,7 +64,7 @@ def retrieval_embedding_cfg(**overrides) -> dict:
         "embedding_model": "retrieval-embed",
         "embedding_base_url": "http://127.0.0.1:11434/v1",
         "embedding_api_key": "ollama",
-        "embedding_dim": KNOWLEDGE_EMBEDDING_DIM,
+        "embedding_dim": RETRIEVAL_EMBEDDING_DIM,
     }
     cfg.update(overrides)
     return cfg
@@ -491,7 +491,7 @@ class TestAgentFactoryBuild:
         import logging
 
         import agent.knowledge as knowledge
-        from storage.postgres import KNOWLEDGE_EMBEDDING_DIM
+        from storage.postgres import RETRIEVAL_EMBEDDING_DIM
 
         monkeypatch.delenv("KNOWLEDGE_EMBEDDING_API_KEY", raising=False)
 
@@ -500,7 +500,7 @@ class TestAgentFactoryBuild:
                 raise AssertionError("dimension mismatch must not build client")
 
         monkeypatch.setattr(knowledge, "EmbeddingClient", _Boom)
-        cfg = retrieval_embedding_cfg(embedding_dim=KNOWLEDGE_EMBEDDING_DIM + 1)
+        cfg = retrieval_embedding_cfg(embedding_dim=RETRIEVAL_EMBEDDING_DIM + 1)
         with caplog.at_level(logging.WARNING):
             factory = AgentFactory(
                 _models_cfg(), MagicMock(), Registry(), retrieval_config=cfg)
@@ -508,6 +508,28 @@ class TestAgentFactoryBuild:
             assert factory.retrieval_service._embedding is None
         assert any("dimension" in r.getMessage().lower()
                    for r in caplog.records)
+
+    def test_retrieval_dim_accepts_1024_while_knowledge_is_768(
+        self, monkeypatch,
+    ):
+        import agent.knowledge as knowledge
+        import storage.postgres as pg
+
+        monkeypatch.delenv("KNOWLEDGE_EMBEDDING_API_KEY", raising=False)
+        monkeypatch.setattr(pg, "KNOWLEDGE_EMBEDDING_DIM", 768)
+        monkeypatch.setattr(pg, "RETRIEVAL_EMBEDDING_DIM", 1024)
+
+        class _FakeEmbeddingClient:
+            def __init__(self, api_key="", base_url="", model=""):
+                self.api_key, self.base_url, self.model = api_key, base_url, model
+
+        monkeypatch.setattr(knowledge, "EmbeddingClient", _FakeEmbeddingClient)
+        factory = AgentFactory(
+            _models_cfg(), MagicMock(), Registry(),
+            retrieval_config=retrieval_embedding_cfg(embedding_dim=1024),
+        )
+        assert isinstance(factory._build_retrieval_embedding_client(),
+                          _FakeEmbeddingClient)
 
     def test_build_retrieval_embedding_client_requires_openai_compatible_key(
         self, monkeypatch,

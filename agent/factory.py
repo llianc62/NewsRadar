@@ -340,18 +340,18 @@ class AgentFactory:
         """Construct the opt-in retrieval embedding client; None if unusable."""
         if not bool(self._retrieval_cfg.get("embedding_enabled", False)):
             return None
-        from storage.postgres import KNOWLEDGE_EMBEDDING_DIM
+        from storage.postgres import RETRIEVAL_EMBEDDING_DIM
 
         raw_dim = self._retrieval_cfg.get("embedding_dim")
         try:
             dim = int(raw_dim) if raw_dim is not None else int(
-                KNOWLEDGE_EMBEDDING_DIM)
+                RETRIEVAL_EMBEDDING_DIM)
         except (TypeError, ValueError):
-            dim = int(KNOWLEDGE_EMBEDDING_DIM)
-        if dim != int(KNOWLEDGE_EMBEDDING_DIM):
+            dim = int(RETRIEVAL_EMBEDDING_DIM)
+        if dim != int(RETRIEVAL_EMBEDDING_DIM):
             logger.warning(
                 "retrieval embedding disabled: configured dimension %s != "
-                "column dimension %s", dim, KNOWLEDGE_EMBEDDING_DIM)
+                "column dimension %s", dim, RETRIEVAL_EMBEDDING_DIM)
             return None
         provider = str(
             self._retrieval_cfg.get("embedding_provider",

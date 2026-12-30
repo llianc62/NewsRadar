@@ -307,3 +307,21 @@ def test_pool_budget_invariant_in_config_yaml():
     cfg = load_config("config/config.yaml")
     c = cfg["crawler"]
     assert c["max_workers"] + c["image_max_workers"] + 12 <= cfg["postgresql"]["max_connections"]
+
+def test_retrieval_embedding_dim_independent_of_knowledge_dim(monkeypatch):
+    import storage.postgres as pg
+    from config import _default_embedding_dim, _load_retrieval_config
+
+    monkeypatch.setattr(pg, "KNOWLEDGE_EMBEDDING_DIM", 768)
+    monkeypatch.setattr(pg, "RETRIEVAL_EMBEDDING_DIM", 1024)
+    monkeypatch.delenv("RETRIEVAL_EMBEDDING_DIM", raising=False)
+    assert _default_embedding_dim() == 1024
+    assert _load_retrieval_config({})["embedding_dim"] == 1024
+
+    monkeypatch.setenv("RETRIEVAL_EMBEDDING_DIM", "1024")
+    assert _load_retrieval_config({})["embedding_dim"] == 1024
+
+    explicit = _load_retrieval_config(
+        {"retrieval": {"embedding": {"dim": 512}}})
+    assert explicit["embedding_dim"] == 512
+

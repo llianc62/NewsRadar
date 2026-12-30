@@ -50,6 +50,13 @@ def _contains_cjk(text: str) -> bool:
 # 注意：在 import 时读取——所有入口须先 import config（load_dotenv）再
 # import 本模块，否则 .env 里的维度不会生效。
 KNOWLEDGE_EMBEDDING_DIM = int(os.environ.get("KNOWLEDGE_EMBEDDING_DIM", "1536"))
+# 检索（retrieval_chunks）embedding 维度可独立于知识库维度（如 Ollama bge-m3
+# 1024 维），env RETRIEVAL_EMBEDDING_DIM 优先，未设回退 KNOWLEDGE_EMBEDDING_DIM。
+RETRIEVAL_EMBEDDING_DIM = int(
+    os.environ.get("RETRIEVAL_EMBEDDING_DIM")
+    or os.environ.get("KNOWLEDGE_EMBEDDING_DIM")
+    or "1536"
+)
 
 
 def _vec_to_str(vec: list[float]) -> str:
@@ -834,7 +841,7 @@ class PostgreSQL:
                         embedding_model TEXT NOT NULL DEFAULT '',
                         tsv TSVECTOR,
                         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-                    )""".replace("%s", str(KNOWLEDGE_EMBEDDING_DIM)),
+                    )""".replace("%s", str(RETRIEVAL_EMBEDDING_DIM)),
                     """CREATE INDEX IF NOT EXISTS idx_retrieval_chunks_tsv
                        ON retrieval_chunks USING GIN (tsv)""",
                     """CREATE INDEX IF NOT EXISTS idx_retrieval_chunks_user_session

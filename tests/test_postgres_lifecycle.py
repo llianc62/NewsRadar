@@ -251,6 +251,38 @@ class TestInitSchema:
         assert any("agent_context_events" in s for s in ddl_calls)
 
 
+    def test_agent_schema_uses_separate_retrieval_dimension(
+        self, pg_unconnected, monkeypatch,
+    ):
+        import storage.postgres as pg
+
+        monkeypatch.setattr(pg, "KNOWLEDGE_EMBEDDING_DIM", 768)
+        monkeypatch.setattr(pg, "RETRIEVAL_EMBEDDING_DIM", 1024)
+        pg_unconnected._pool = MagicMock()
+        mock_conn = MagicMock()
+        mock_cursor = MagicMock()
+        pg_unconnected._pool.getconn.return_value = mock_conn
+        mock_conn.cursor.return_value.__enter__.return_value = mock_cursor
+
+        pg_unconnected._init_agent_schema()
+        mock_cursor.fetchone.side_effect = [
+            [True], [True], [True], [True], ["jsonb"], [False], [False],
+            [True], [True], [True], [True], [True], ["bigint"], [False],
+        ]
+        pg_unconnected._run_migrations()
+        executes = [str(c[0][0]) for c in mock_cursor.execute.call_args_list
+                    if c[0]]
+        retrieval = next(s for s in executes if "retrieval_chunks" in s
+                         and "CREATE TABLE" in s)
+        knowledge = next(s for s in executes if "knowledge_chunks" in s
+                         and "CREATE TABLE" in s)
+        news = next(s for s in executes if "news_embeddings" in s
+                    and "CREATE TABLE" in s)
+        assert "vector(1024)" in retrieval
+        assert "vector(768)" in knowledge
+        assert "vector(768)" in news
+
+
 class TestRunMigrations:
     def _setup_pg_for_migration(self, pg_unconnected,
                                  idx_fulltext_with_content=True,

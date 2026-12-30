@@ -452,9 +452,9 @@ def _positive_int(value: Any, default: int) -> int:
 
 def _default_embedding_dim() -> int:
     try:
-        from storage.postgres import KNOWLEDGE_EMBEDDING_DIM
+        from storage.postgres import RETRIEVAL_EMBEDDING_DIM
 
-        return int(KNOWLEDGE_EMBEDDING_DIM) or 1536
+        return int(RETRIEVAL_EMBEDDING_DIM) or 1536
     except Exception:  # noqa: BLE001 - import/config fallback
         return 1536
 
