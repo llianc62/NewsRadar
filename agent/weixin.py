@@ -27,6 +27,7 @@ from uuid import uuid4
 import httpx
 
 from agent.factory import DEFAULT_ASSISTANT_ID, default_assistant_definition
+from agent.handover import resolve_session_owner_agent
 
 logger = logging.getLogger("agent.weixin")
 
@@ -802,6 +803,11 @@ class WeixinChannel:
                 self._current[sender_id] = ""  # 角色已删，路由回默认
         else:
             agent = self.agent_factory.default_agent
+        owner_agent, owner_id = await resolve_session_owner_agent(
+            session_id, agent, self.agent_factory, db=self.db)
+        if owner_id:
+            agent = owner_agent
+            self._current[sender_id] = owner_id
         async with self.agent_factory.default_lock:
             # Tool calls requiring human approval are rejected by the existing
             # normal-mode policy because no approval UI exists in this channel.
@@ -881,9 +887,19 @@ class WeixinChannel:
             await self._main_turn(sender_id, defn_id, text, context_token)
             return
 
-        agent, session_id, defn_id = await self._build_agent(
-            sender_id, defn_id, title_hint=text
-        )
+        session_id = await self._session_id(sender_id, title_hint=text)
+        cached = self._agents.get(f"{sender_id}|{defn_id}")
+        owner_agent, owner_id = await resolve_session_owner_agent(
+            session_id, cached, self.agent_factory, db=self.db)
+        if owner_id:
+            agent = owner_agent
+            self._agents[f"{sender_id}|{owner_id}"] = agent
+            self._current[sender_id] = owner_id
+            defn_id = owner_id
+        else:
+            agent, session_id, defn_id = await self._build_agent(
+                sender_id, defn_id, title_hint=text
+            )
         model_name = str(self.config.get("model") or "quick")
         configured_models = self.agent_config.get("models", {})
         if model_name not in configured_models:

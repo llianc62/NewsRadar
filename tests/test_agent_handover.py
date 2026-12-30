@@ -104,3 +104,63 @@ async def test_handover_acl_new_owner_readable_old_owner_denied():
     assert await retrieval.can_access(old_owner_ctx, 2) is False
     # messages unchanged by handover (no content argument passed)
     assert db.messages_unchanged is True
+
+
+@pytest.mark.asyncio
+async def test_resolve_session_owner_agent_non_main_handover():
+    from agent.data import AgentDefinition
+    from agent.handover import resolve_session_owner_agent
+
+    class DB:
+        def get_session_acl_row(self, sid):
+            if sid == 2:
+                return {"id": 2, "user_id": "owner",
+                        "owner_agent_id": "role-a", "is_main": False}
+            if sid == 94:
+                return {"id": 94, "user_id": "owner",
+                        "owner_agent_id": "role-a", "is_main": True}
+            return {"id": sid, "user_id": "owner",
+                    "owner_agent_id": "0", "is_main": False}
+
+        def get_agent_definition(self, defn_id):
+            if defn_id == "role-a":
+                return AgentDefinition(id=defn_id, name="A", system_prompt="x")
+            return None
+
+    class Agent:
+        def __init__(self):
+            self.activated = []
+
+        async def activate(self, sid):
+            self.activated.append(sid)
+
+    class Factory:
+        def __init__(self):
+            self.built = []
+
+        def build(self, defn):
+            agent = Agent()
+            agent.defn = defn
+            self.built.append(agent)
+            return agent
+
+    factory = Factory()
+    current = Agent()
+    agent, owner = await resolve_session_owner_agent(
+        2, current, factory, db=DB())
+    assert owner == "role-a" and agent is not current
+    assert agent.activated == ["2"]
+    assert agent.defn.id == "role-a"
+
+    cached, owner2 = await resolve_session_owner_agent(
+        2, agent, factory, db=DB())
+    assert cached is agent and owner2 == "role-a"
+    assert len(factory.built) == 1
+
+    same, owner3 = await resolve_session_owner_agent(
+        94, current, factory, db=DB())
+    assert same is current and owner3 == ""
+
+    same2, owner4 = await resolve_session_owner_agent(
+        3, current, factory, db=DB())
+    assert same2 is current and owner4 == ""

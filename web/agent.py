@@ -23,6 +23,7 @@ from agent.agent import (DefaultAgent, archive_default_agent,
                           ensure_default_agent)
 from agent.data import AgentDefinition, AgentKnowledge
 from agent.factory import DEFAULT_ASSISTANT_ID, default_assistant_definition
+from agent.handover import resolve_session_owner_agent
 from web.config import render_template
 
 router = APIRouter()
@@ -341,6 +342,23 @@ def _build_chat_agent(app_state) -> DefaultAgent:
     return app_state.agent_factory.build(default_assistant_definition())
 
 
+async def _refresh_session_owner(sess: ChatSession, app_state) -> str:
+    """Apply handover owner_agent_id routing to the session runtime cache."""
+    factory = getattr(app_state, "agent_factory", None)
+    db = getattr(app_state, "db", None)
+    if factory is None:
+        return ""
+    agent, owner_id = await resolve_session_owner_agent(
+        sess.session_id, sess.current_agent, factory, db=db)
+    if not owner_id:
+        return ""
+    key = f"agent:{owner_id}"
+    sess.agents[key] = agent
+    sess.current_agent = agent
+    sess.current_key = key
+    return owner_id
+
+
 async def _start_chat(
     sess: ChatSession,
     message: str,
@@ -376,6 +394,7 @@ async def _start_chat(
     else:
         if default_agent is not None:
             _evict_other_resumed(app_state, sess.session_id)
+        await _refresh_session_owner(sess, app_state)
         if sess.current_agent is None:
             agent = _build_chat_agent(app_state)
             await agent.activate(str(sess.session_id))
@@ -798,6 +817,11 @@ async def agent_websocket_endpoint(ws: WebSocket):
     sid = _parse_int_sid(session_param) if session_param else None
     if sid is not None:
         sess = get_session(sid, db=ws.app.state.db)
+        if not (sess.chat_task and not sess.chat_task.done):
+            try:
+                await _refresh_session_owner(sess, ws.app.state)
+            except Exception:
+                pass
         forward_task = asyncio.create_task(_forward(ws, sess, sid, snapshot=True))
 
     try:

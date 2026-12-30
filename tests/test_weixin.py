@@ -630,3 +630,48 @@ def test_push_text_to_owner_strips_markdown_and_chunks(
     assert all("**" not in c["text"] for c in sent)
     assert all(len(c["text"]) <= 200 for c in sent)
     assert all(c["recipient"] == OWNER for c in sent)
+
+
+# ── P4 handover owner auto-routing ──────────────────────────────
+
+
+def test_handover_owner_routes_non_main_weixin_session(tmp_path: Path):
+    buffett = _buffett()
+
+    class _HandoverDB(FakeDB):
+        def get_session_acl_row(self, sid):
+            return {"id": sid, "user_id": "owner",
+                    "owner_agent_id": buffett.id, "is_main": False}
+
+    db = _HandoverDB([buffett])
+    factory = FakeFactory()
+
+    async def run():
+        channel = _make_channel(tmp_path, db, factory)
+        await channel._handle_message(_msg("你好"))
+        role = factory.agents[buffett.id]
+        assert role.chat_calls == [("你好", "17", "quick")]
+        assert DEFAULT_ASSISTANT_ID not in factory.agents
+        assert channel._current[OWNER] == buffett.id
+        await channel._handle_message(_msg("再聊"))
+        assert len(role.chat_calls) == 2
+
+    asyncio.run(run())
+
+
+@pytest.mark.asyncio
+async def test_main_weixin_session_ignores_owner_agent_id(tmp_path: Path):
+    buffett = _buffett()
+
+    class _HandoverDB(FakeDB):
+        def get_session_acl_row(self, sid):
+            return {"id": sid, "user_id": "owner",
+                    "owner_agent_id": buffett.id, "is_main": True}
+
+    db = _HandoverDB([buffett])
+    factory = FakeFactory()
+    _wire_default_agent(factory)
+    channel = _make_default_channel(tmp_path, db, factory)
+    await channel._handle_message(_msg("你好"))
+    assert factory.default_agent.chat_calls == [("你好", "7", "quick")]
+    assert buffett.id not in factory.agents

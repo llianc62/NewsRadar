@@ -550,3 +550,65 @@ async def test_delete_main_waits_for_lock():
     result = await t
     assert result["ok"] is True
     assert factory.default_session_id != 7
+
+
+# ── P4 handover auto-routing by owner_agent_id ───────────────────
+
+
+def _handover_db(main_owner="0"):
+    from agent.data import AgentDefinition
+
+    class _HandoverDB(FakeDB):
+        def get_session_acl_row(self, sid):
+            return {
+                "id": sid, "user_id": "owner",
+                "owner_agent_id": main_owner if sid == 7 else "role-1",
+                "is_main": sid == 7,
+            }
+
+        def get_agent_definition(self, defn_id):
+            if defn_id == "role-1":
+                return AgentDefinition(
+                    id="role-1", name="角色", system_prompt="x", tools=[],
+                    knowledge_id=None, memory_type="short")
+            return None
+
+    return _HandoverDB()
+
+
+@pytest.mark.asyncio
+async def test_start_chat_routes_handover_owner_and_replaces_stale_cache():
+    db = _handover_db()
+    factory = FakeFactory()
+    _wire_default(factory, db)
+    state = _state(db, factory)
+    sess = get_session(8, db=db)
+    stale = FakeAgent("stale")
+    sess.current_agent = stale
+    sess.current_key = "agent:stale"
+    sess.agents["agent:stale"] = stale
+
+    ct = await _start_chat(sess, "hi", model_name="quick",
+                           running_mode="normal", app_state=state)
+    await ct.task
+    assert sess.current_agent is factory.built[0]
+    assert sess.current_key == "agent:role-1"
+    assert factory.built[0].activated == ["8"]
+    assert factory.built[0].chat_calls == [("hi", "8", "quick")]
+    assert stale.chat_calls == []
+
+
+@pytest.mark.asyncio
+async def test_main_session_ignores_owner_agent_id_routing():
+    db = _handover_db(main_owner="role-1")
+    factory = FakeFactory()
+    _wire_default(factory, db)
+    state = _state(db, factory)
+    sess = get_session(7, db=db)
+
+    ct = await _start_chat(sess, "hi", model_name="quick",
+                           running_mode="normal", app_state=state)
+    await ct.task
+    assert sess.current_agent is factory.default_agent
+    assert factory.default_agent.chat_calls == [("hi", "7", "quick")]
+    assert factory.built == []
