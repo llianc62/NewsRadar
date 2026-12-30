@@ -124,9 +124,10 @@ class FactService:
         out, _ = self.redactor.redact(text)
         return out or ""
 
-    async def apply_operations(self, user_id: str, agent_id: str,
-                               raw_ops: list[dict],
-                               batch_message_ids: list[int]) -> dict:
+    async def prepare_operations(self, user_id: str, agent_id: str,
+                                 raw_ops: list[dict],
+                                 batch_message_ids: list[int]) -> dict:
+        """Validate/redact fact operations without writing them."""
         allowed_scopes = set(self._scopes(agent_id))
         batch = {int(x) for x in (batch_message_ids or [])}
         rows = await self.active_facts(user_id, agent_id)
@@ -181,6 +182,15 @@ class FactService:
                     continue
                 op_dict["fact_id"] = fact_id
             valid.append(op_dict)
+        return {"operations": valid, "rejected": rejected}
+
+    async def apply_operations(self, user_id: str, agent_id: str,
+                               raw_ops: list[dict],
+                               batch_message_ids: list[int]) -> dict:
+        prepared = await self.prepare_operations(
+            user_id, agent_id, raw_ops, batch_message_ids)
+        valid = prepared["operations"]
+        rejected = prepared["rejected"]
         if not valid:
             return {"applied": 0, "conflicts": 0, "fact_ids": [],
                     "rejected": rejected}

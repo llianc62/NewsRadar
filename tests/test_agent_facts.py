@@ -153,6 +153,22 @@ async def test_apply_valid_operations_redacts_and_keeps_sources():
 
 
 @pytest.mark.asyncio
+async def test_prepare_operations_validates_and_redacts_without_writing():
+    db = FakeDB([_fact("f-a", "__user__", "旧偏好")])
+    svc = FactService(db)
+    res = await svc.prepare_operations("owner", "role-a", [
+        {"op": "add", "scope": "__user__", "content": "电话 13800138000",
+         "source_message_ids": [1]},
+        {"op": "add", "scope": "role-b", "content": "越权",
+         "source_message_ids": [1]},
+    ], [1])
+    assert res["rejected"] == 1
+    assert len(res["operations"]) == 1
+    assert res["operations"][0]["content"] == "电话 [REDACTED:PHONE]"
+    assert db.fact_ops == []
+
+
+@pytest.mark.asyncio
 async def test_injection_caps_and_warns_without_silent_drop(caplog):
     db = FakeDB([
         _fact("f1", "__user__", "全局规则" * 20),

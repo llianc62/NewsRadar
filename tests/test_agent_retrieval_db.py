@@ -51,6 +51,7 @@ def test_insert_retrieval_chunks_sets_tsv(pg_agent):
     assert n == 1
     sql, params = _executed(pg_agent)[-1]
     assert "INSERT INTO retrieval_chunks" in sql
+    assert "ON CONFLICT DO NOTHING" in sql
     assert "to_tsvector('simple', %s)" in sql
     assert params[10] == "热点 新闻"
     assert params[12] == "[0.1,0.2]"

@@ -97,13 +97,31 @@ class FakeDB:
             })
         return {"applied": len(operations), "conflicts": 0, "fact_ids": ids}
 
-    def commit_extraction_progress(self, session_id, last_message_id,
-                                   chunks=None):
-        self.commits.append((session_id, last_message_id, chunks))
+    def _advance_cursor(self, session_id, last_message_id):
         for s in self.sessions:
             if s["session_id"] == session_id:
                 s["last_message_id"] = max(
                     s["last_message_id"], last_message_id)
+
+    def commit_extraction_progress(self, session_id, last_message_id,
+                                   chunks=None):
+        self.commits.append((session_id, last_message_id, chunks))
+        self._advance_cursor(session_id, last_message_id)
+
+    def commit_extraction_batch(self, session_id, last_message_id,
+                                chunks=None, fact_operation_groups=None):
+        self.commits.append((session_id, last_message_id, chunks))
+        applied = 0
+        for group in fact_operation_groups or []:
+            ops = group.get("operations") or []
+            if not ops:
+                continue
+            res = self.apply_fact_operations(
+                group.get("user_id", "owner"), ops)
+            applied += int(res.get("applied", 0))
+        self._advance_cursor(session_id, last_message_id)
+        return {"applied": applied, "conflicts": 0, "fact_ids": [],
+                "chunks_inserted": len(chunks or [])}
 
     def record_deadletter(self, kind, session_id, scope, reason, attempts,
                           payload_ref="", message_start_id=None,
@@ -562,24 +580,28 @@ async def test_existing_facts_passed_to_llm_and_redaction():
 
 
 @pytest.mark.asyncio
-async def test_commit_failure_degrades_after_retries():
-    memory_mod._commit_failures.clear()
+async def test_commit_failure_deadletters_and_leaves_cursor():
+    class BrokenBatchDB(FakeDB):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.batch_attempts = 0
 
-    class BrokenCommitDB(FakeDB):
-        def commit_extraction_progress(self, session_id, last_message_id,
-                                       chunks=None):
-            if chunks is not None:
-                raise RuntimeError("vector dimension mismatch")
-            super().commit_extraction_progress(
-                session_id, last_message_id, chunks)
+        def commit_extraction_batch(self, session_id, last_message_id,
+                                    chunks=None, fact_operation_groups=None):
+            self.batch_attempts += 1
+            raise RuntimeError("vector dimension mismatch")
 
     sessions, messages = one_session(sid=77)
-    db = BrokenCommitDB(sessions=sessions, messages=messages)
+    db = BrokenBatchDB(sessions=sessions, messages=messages)
     llm = make_llm(json.dumps({"memories": []}))
-    for _ in range(3):
-        await extract_new_memories(db, {}, llm_chat=llm)
-    assert len(db.commits) == 1 and db.commits[0][2] is None
-    assert db.commits[0][:2] == (77, 4)
+    await extract_new_memories(db, {}, llm_chat=llm)
+    assert db.batch_attempts == 1
+    assert db.commits == []
+    assert sessions[0]["last_message_id"] == 0
+    assert len(db.deadletters) == 1
+    assert db.deadletters[0]["kind"] == "extract"
+    assert "commit failed" in db.deadletters[0]["reason"]
+    assert db.deadletters[0]["message_end_id"] == 4
 
 
 @pytest.mark.asyncio
@@ -618,12 +640,10 @@ async def test_drain_until_empty():
 
 
 @pytest.mark.asyncio
-async def test_drain_cap_warns_with_remaining(monkeypatch, caplog):
-    monkeypatch.setattr("agent.memory._DRAIN_MAX_PASSES", 2)
-
+async def test_drain_stops_when_cursor_does_not_advance(caplog):
     class NeverDrainsDB(FakeDB):
-        def commit_extraction_progress(self, session_id, last_message_id,
-                                       chunks=None):
+        def commit_extraction_batch(self, session_id, last_message_id,
+                                    chunks=None, fact_operation_groups=None):
             self.commits.append((session_id, last_message_id, chunks))
 
     sessions, messages = one_session(sid=79)
@@ -632,30 +652,29 @@ async def test_drain_cap_warns_with_remaining(monkeypatch, caplog):
         json.dumps({"memories": []})))
     with caplog.at_level(logging.WARNING, logger="agent.memory_extract"):
         await extractor.poke("close", 79)
-    assert any("drain hit 2 passes" in r.message for r in caplog.records)
+    assert len(db.commits) == 1
+    assert any("no progress" in r.message.lower() for r in caplog.records)
 
 
 @pytest.mark.asyncio
 async def test_drain_terminates_on_commit_failures():
-    memory_mod._commit_failures.clear()
-
-    class BrokenCommitDB(FakeDB):
-        def commit_extraction_progress(self, session_id, last_message_id,
-                                       chunks=None):
-            if chunks is not None:
-                raise RuntimeError("vector dimension mismatch")
-            super().commit_extraction_progress(
-                session_id, last_message_id, chunks)
+    class BrokenBatchDB(FakeDB):
+        def commit_extraction_batch(self, session_id, last_message_id,
+                                    chunks=None, fact_operation_groups=None):
+            raise RuntimeError("vector dimension mismatch")
 
     sessions, messages = one_session(sid=78)
-    db = BrokenCommitDB(sessions=sessions, messages=messages)
+    db = BrokenBatchDB(sessions=sessions, messages=messages)
     calls = []
     extractor = MemoryExtractor(db, {}, llm_chat=make_llm(
         json.dumps({"memories": []}), calls))
     await extractor.poke("close", 78)
-    assert len(calls) == 3
-    assert len(db.commits) == 1 and db.commits[0][2] is None
-    assert db.pending() == []
+    # Commit failure leaves the cursor unchanged, so the drain loop must stop
+    # after one no-progress pass instead of retrying LLM forever.
+    assert len(calls) == 1
+    assert db.commits == []
+    assert db.pending()
+    assert len(db.deadletters) == 1
 
 
 @pytest.mark.asyncio

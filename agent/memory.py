@@ -338,8 +338,6 @@ _MSG_CHAR_CAP = 4000
 _BATCH_CHAR_BUDGET = 30000
 _USER_SCOPE = "user"
 _LLM_RETRY_DELAYS = (1.0, 2.0)
-_COMMIT_MAX_FAILURES = 3
-_commit_failures: dict[int, int] = {}
 
 _EXTRACT_SYSTEM_PROMPT = """你是记忆提炼助手。阅读带消息 ID 的对话转写，提取/更新长期事实并写会话小结，以 JSON 输出。
 
@@ -650,12 +648,17 @@ async def extract_new_memories(
                 grouped: dict[str, list[dict]] = {}
                 for op in raw_ops:
                     grouped.setdefault(op["scope"], []).append(op)
-                applied_facts = 0
+                fact_operation_groups: list[dict] = []
                 for scope, ops in grouped.items():
                     agent_key = scope if scope != USER_MEMORY_ID else primary_agent
-                    res = await fact_service.apply_operations(
+                    prepared = await fact_service.prepare_operations(
                         user_id, agent_key, ops, batch_ids)
-                    applied_facts += int(res.get("applied", 0))
+                    valid_ops = list(prepared.get("operations") or [])
+                    if valid_ops:
+                        fact_operation_groups.append({
+                            "user_id": user_id,
+                            "operations": valid_ops,
+                        })
 
                 chunks: list[dict] = []
                 prep_msg = getattr(
@@ -693,27 +696,23 @@ async def extract_new_memories(
                             await idx
 
                 try:
-                    await asyncio.to_thread(
-                        db.commit_extraction_progress,
-                        session_id, batch_max_id, chunks)
+                    commit_res = await asyncio.to_thread(
+                        db.commit_extraction_batch,
+                        session_id, batch_max_id, chunks,
+                        fact_operation_groups)
                 except Exception as e:  # noqa: BLE001
-                    failures = _commit_failures.get(session_id, 0) + 1
-                    _commit_failures[session_id] = failures
+                    reason = f"commit failed: {e}"
                     extract_logger.error(
-                        "memory commit failed for session %s (attempt %d/%d): %s",
-                        session_id, failures, _COMMIT_MAX_FAILURES, e)
-                    if failures >= _COMMIT_MAX_FAILURES:
-                        extract_logger.error(
-                            "session %s commit keeps failing; advancing cursor "
-                            "without new index to avoid unbounded LLM retries",
-                            session_id)
-                        await asyncio.to_thread(
-                            db.commit_extraction_progress,
-                            session_id, raw_rows[-1]["id"], None)
-                        _commit_failures.pop(session_id, None)
+                        "memory commit failed for session %s: %s",
+                        session_id, e)
+                    _record_deadletter(
+                        db, "extract", session_id, "", reason, 1,
+                        batch_ids[0], batch_max_id)
                     break
-                _commit_failures.pop(session_id, None)
-                total += applied_facts + summary_count
+                applied = 0
+                if isinstance(commit_res, dict):
+                    applied = int(commit_res.get("applied", 0))
+                total += applied + summary_count
         except Exception as e:  # noqa: BLE001
             extract_logger.warning(
                 "memory extract failed for session %s: %s", session_id, e)
@@ -1023,6 +1022,11 @@ class MemoryExtractor:
                         self._db.get_sessions_with_pending_dialog_messages)
                     if not pending:
                         break
+                    before = {
+                        (p.get("session_id"), p.get("max_id"),
+                         p.get("last_message_id"))
+                        for p in pending
+                    }
                     extract_logger.info(
                         "memory extract trigger fired (%s, session=%s): "
                         "%d session(s) pending",
@@ -1032,6 +1036,18 @@ class MemoryExtractor:
                         llm_chat=self._llm_chat, embedding=self._embedding,
                         fact_service=self._fact_service,
                         retrieval_service=self._retrieval_service)
+                    after_pending = await asyncio.to_thread(
+                        self._db.get_sessions_with_pending_dialog_messages)
+                    after = {
+                        (p.get("session_id"), p.get("max_id"),
+                         p.get("last_message_id"))
+                        for p in after_pending
+                    }
+                    if after and after == before:
+                        extract_logger.warning(
+                            "memory extract made no progress; stopping drain "
+                            "(session=%s)", session_id)
+                        break
                 else:
                     remaining = await asyncio.to_thread(
                         self._db.get_sessions_with_pending_dialog_messages)

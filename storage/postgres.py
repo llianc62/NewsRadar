@@ -914,6 +914,35 @@ class PostgreSQL:
                 )
                 conn.commit()
 
+                # Migration 017: dedupe retrieval_chunks then enforce a unique
+                # source span so extraction retries are idempotent.
+                cur.execute(
+                    """DELETE FROM retrieval_chunks a
+                       USING retrieval_chunks b
+                       WHERE a.ctid <> b.ctid
+                         AND a.session_id = b.session_id
+                         AND a.source_kind = b.source_kind
+                         AND COALESCE(a.message_start_id, -1) = COALESCE(b.message_start_id, -1)
+                         AND COALESCE(a.message_end_id, -1) = COALESCE(b.message_end_id, -1)
+                         AND a.offset_start = b.offset_start
+                         AND a.offset_end = b.offset_end
+                         AND md5(a.content) = md5(b.content)
+                         AND (a.created_at, a.ctid) < (b.created_at, b.ctid)"""
+                )
+                cur.execute(
+                    """CREATE UNIQUE INDEX IF NOT EXISTS uq_retrieval_chunks_source_span
+                       ON retrieval_chunks (
+                           session_id,
+                           source_kind,
+                           COALESCE(message_start_id, -1),
+                           COALESCE(message_end_id, -1),
+                           offset_start,
+                           offset_end,
+                           md5(content)
+                       )"""
+                )
+                conn.commit()
+
         finally:
             self._pool.putconn(conn)
 
@@ -2375,15 +2404,13 @@ class PostgreSQL:
                 "fact_ids": [str(x) for x in (op.get("fact_ids") or [])],
                 "conflict_flag": bool(op.get("conflict_flag", kind == "conflict"))}
 
-    def apply_fact_operations(self, user_id: str, operations: list[dict]) -> dict:
-        if not user_id:
-            raise ValueError("user_id required")
+    def _apply_fact_operations_cur(
+        self, cur, user_id: str, operations: list[dict],
+    ) -> dict:
         applied = 0
         conflicts = 0
         fact_ids: list[str] = []
-        with self.get_conn() as conn:
-            with conn.cursor() as cur:
-                for raw in operations:
+        for raw in operations:
                     op = self._validate_fact_op(raw)
                     kind = op["op"]
                     if kind in ("add", "conflict", "legacy"):
@@ -2391,12 +2418,20 @@ class PostgreSQL:
                             """INSERT INTO agent_facts
                                (user_id, scope, content, status,
                                 source_message_ids, version, conflict_flag)
-                               VALUES (%s, %s, %s, 'active', %s, 1, %s)
+                               SELECT %s, %s, %s, 'active', %s, 1, %s
+                               WHERE NOT EXISTS (
+                                   SELECT 1 FROM agent_facts
+                                   WHERE user_id = %s AND scope = %s
+                                     AND content = %s AND status = 'active')
                                RETURNING fact_id""",
                             (user_id, op["scope"], op["content"],
-                             op["source_message_ids"], op["conflict_flag"]),
+                             op["source_message_ids"], op["conflict_flag"],
+                             user_id, op["scope"], op["content"]),
                         )
-                        fid = str(cur.fetchone()[0])
+                        row = cur.fetchone()
+                        if not row:
+                            continue
+                        fid = str(row[0])
                         version_op = "legacy" if kind == "legacy" else "add"
                         cur.execute(
                             """INSERT INTO agent_fact_versions
@@ -2555,6 +2590,49 @@ class PostgreSQL:
         return {"applied": applied, "conflicts": conflicts,
                 "fact_ids": fact_ids}
 
+    def apply_fact_operations(self, user_id: str, operations: list[dict]) -> dict:
+        if not user_id:
+            raise ValueError("user_id required")
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                return self._apply_fact_operations_cur(cur, user_id, operations)
+
+    def commit_extraction_batch(
+        self, session_id: int, last_message_id: int,
+        chunks: list[dict] | None = None,
+        fact_operation_groups: list[dict] | None = None,
+    ) -> dict:
+        """Commit facts + chunks + cursor in one transaction (idempotent)."""
+        applied = 0
+        conflicts = 0
+        fact_ids: list[str] = []
+        with self.get_conn() as conn:
+            with conn.cursor() as cur:
+                for group in fact_operation_groups or []:
+                    if not isinstance(group, dict):
+                        continue
+                    user_id = str(group.get("user_id") or "owner")
+                    operations = group.get("operations") or []
+                    if not operations:
+                        continue
+                    res = self._apply_fact_operations_cur(
+                        cur, user_id, operations)
+                    applied += int(res.get("applied", 0))
+                    conflicts += int(res.get("conflicts", 0))
+                    fact_ids.extend(res.get("fact_ids") or [])
+                inserted = self._insert_chunks_cur(cur, chunks)
+                cur.execute(
+                    """INSERT INTO memory_extract_cursor (session_id, last_message_id)
+                       VALUES (%s, %s)
+                       ON CONFLICT (session_id) DO UPDATE
+                       SET last_message_id = GREATEST(
+                           memory_extract_cursor.last_message_id,
+                           EXCLUDED.last_message_id)""",
+                    (session_id, last_message_id),
+                )
+        return {"applied": applied, "conflicts": conflicts,
+                "fact_ids": fact_ids, "chunks_inserted": inserted}
+
     def record_deadletter(self, kind: str, session_id: int | None, scope: str,
                           reason: str, attempts: int,
                           payload_ref: str = "",
@@ -2682,7 +2760,8 @@ class PostgreSQL:
                     token_count, embedding, embedding_model, tsv)
                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s,
                            %s, %s, %s, %s::vector, %s,
-                           to_tsvector('simple', %s))""",
+                           to_tsvector('simple', %s))
+                   ON CONFLICT DO NOTHING""",
                 (
                     c.get("user_id", "owner"), int(c["session_id"]),
                     str(c.get("agent_id") or "0"), c["source_kind"],
@@ -2694,7 +2773,8 @@ class PostgreSQL:
                     emb, str(c.get("embedding_model") or ""), tokens,
                 ),
             )
-            count += 1
+            rowcount = getattr(cur, "rowcount", None)
+            count += rowcount if isinstance(rowcount, int) else 1
         return count
 
     def insert_retrieval_chunks(self, chunks: list[dict]) -> int:

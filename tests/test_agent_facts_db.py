@@ -155,6 +155,67 @@ def test_handover_session_rejects_unknown_session_or_target(pg_agent):
         pg_agent.handover_session(2, "missing-role", "0", "owner")
 
 
+def test_apply_fact_operations_dedupes_active_content(pg_agent):
+    cursor = pg_agent._cursor
+    cursor.fetchone.return_value = None  # WHERE NOT EXISTS inserted no row
+    res = pg_agent.apply_fact_operations("owner", [
+        {"op": "add", "scope": "__user__", "content": "已有事实",
+         "source_message_ids": [1]},
+    ])
+    assert res["applied"] == 0 and res["fact_ids"] == []
+    sql = _sql(pg_agent)
+    assert "WHERE NOT EXISTS" in sql
+    assert "INSERT INTO agent_fact_versions" not in sql
+
+
+def test_commit_extraction_batch_applies_facts_chunks_cursor_in_one_tx(pg_agent):
+    cursor = pg_agent._cursor
+    cursor.fetchone.return_value = ["fact-1"]
+    chunks = [{
+        "user_id": "owner", "session_id": 7, "agent_id": "role-a",
+        "source_kind": "message", "source_message_ids": [11],
+        "message_start_id": 11, "message_end_id": 11,
+        "offset_start": 0, "offset_end": 5,
+        "content": "热点新闻", "search_tokens": "热点 新闻",
+        "token_count": 4, "embedding": None, "embedding_model": "",
+    }]
+    res = pg_agent.commit_extraction_batch(
+        7, 11, chunks,
+        [{"user_id": "owner", "operations": [{
+            "op": "add", "scope": "__user__", "content": "用户偏好",
+            "source_message_ids": [11]}]}])
+    assert res["applied"] == 1 and res["chunks_inserted"] == 1
+    sql = _sql(pg_agent)
+    assert "INSERT INTO agent_facts" in sql
+    assert "INSERT INTO retrieval_chunks" in sql
+    assert "ON CONFLICT DO NOTHING" in sql
+    assert "memory_extract_cursor" in sql
+    pg_agent._conn.commit.assert_called_once()
+
+
+def test_commit_extraction_batch_rolls_back_on_fact_error(pg_agent):
+    cursor = pg_agent._cursor
+    cursor.fetchone.return_value = None  # update target missing -> raise
+    with pytest.raises(ValueError):
+        pg_agent.commit_extraction_batch(
+            7, 11,
+            [{
+                "user_id": "owner", "session_id": 7, "agent_id": "role-a",
+                "source_kind": "message", "source_message_ids": [11],
+                "message_start_id": 11, "message_end_id": 11,
+                "offset_start": 0, "offset_end": 5,
+                "content": "热点", "search_tokens": "热点",
+                "token_count": 2, "embedding": None, "embedding_model": "",
+            }],
+            [{"user_id": "owner", "operations": [{
+                "op": "update", "fact_id": "f1", "scope": "__user__",
+                "content": "新内容", "source_message_ids": [11]}]}])
+    pg_agent._conn.rollback.assert_called_once()
+    pg_agent._conn.commit.assert_not_called()
+    sql = _sql(pg_agent)
+    assert "memory_extract_cursor" not in sql
+
+
 def test_deadletter_record_list_mark(pg_agent):
     pg_agent._cursor.fetchone.return_value = [7]
     did = pg_agent.record_deadletter(
