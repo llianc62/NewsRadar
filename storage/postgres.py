@@ -2128,8 +2128,8 @@ class PostgreSQL:
         cur.execute(
             """UPDATE agent_facts
                SET source_message_ids = ARRAY(
-                       SELECT x FROM unnest(source_message_ids) AS x
-                       WHERE NOT (x = ANY(%s::bigint[]))),
+                       SELECT elem FROM unnest(source_message_ids) AS t(elem)
+                       WHERE NOT (elem = ANY(%s::bigint[]))),
                    updated_at = NOW()
                WHERE user_id = %s
                  AND status = 'active'
