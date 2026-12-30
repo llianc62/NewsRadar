@@ -215,10 +215,12 @@ def test_get_session_blob_refs_unions_content_and_reasoning(pg_agent):
 
 def test_cleanup_dialog_history_returns_ids_and_blob_refs(pg_agent):
     cur = _cursor(pg_agent)
+    cur.rowcount = 1
     cur.fetchall.side_effect = [
-        [(11, "tool-content-ref", None)],
-        [(21, "reasoning-ref")],
-        [(31, "old-content-ref", "old-reasoning-ref")],
+        [(11, "tool-content-ref", None, "owner", 7)],
+        [(21, "reasoning-ref", None, "owner", 7)],
+        [(31, "old-content-ref", "old-reasoning-ref", "owner", 7)],
+        [],
     ]
     now = datetime.datetime(2026, 12, 27, tzinfo=datetime.timezone.utc)
     result = pg_agent.cleanup_dialog_history(now, 365, 90)
@@ -234,6 +236,55 @@ def test_cleanup_dialog_history_returns_ids_and_blob_refs(pg_agent):
     assert "DELETE FROM agent_messages" in joined
     assert "SET reasoning = NULL" in joined
     assert "DELETE FROM agent_turns" in joined
+    assert "DELETE FROM retrieval_chunks" in joined
+    assert "DELETE FROM context_blocks" in joined
+    assert "DELETE FROM agent_memory_deadletter" in joined
+    assert "DELETE FROM agent_memories" in joined
+    assert "UPDATE agent_facts" in joined
+
+
+def test_cleanup_dialog_history_skips_derived_cleanup_without_deleted_messages(pg_agent):
+    cur = _cursor(pg_agent)
+    cur.rowcount = 1
+    cur.fetchall.side_effect = [[], [], [], []]
+    now = datetime.datetime(2026, 12, 27, tzinfo=datetime.timezone.utc)
+    pg_agent.cleanup_dialog_history(now, 365, 90)
+    joined = "\n".join(
+        str(c[0][0]) for c in cur.execute.call_args_list if c[0])
+    assert "DELETE FROM retrieval_chunks" not in joined
+    assert "DELETE FROM context_blocks" not in joined
+    assert "UPDATE agent_facts" not in joined
+
+
+def test_cleanup_facts_helper_deletes_orphans_and_trims_mixed_sources(pg_agent):
+    cur = _cursor(pg_agent)
+    cur.fetchall.return_value = [("fact-gone",)]
+    result = pg_agent._cleanup_facts_for_deleted_messages(
+        cur, "owner", [11, 12])
+    assert result["deleted_facts"] == 1
+    sqls = [str(c[0][0]) for c in cur.execute.call_args_list if c[0]]
+    joined = "\n".join(sqls)
+    assert "source_message_ids <@ %s::bigint[]" in joined
+    assert "DELETE FROM agent_fact_versions" in joined and "fact_id = ANY" in joined
+    assert "DELETE FROM agent_facts WHERE" in joined and "fact_id = ANY" in joined
+    assert "UPDATE agent_facts" in joined
+    assert "status = 'active'" in joined
+    # partial trim only removes deleted ids and preserves other sources
+    update_calls = [
+        c for c in cur.execute.call_args_list
+        if c[0] and "UPDATE agent_facts" in str(c[0][0])
+    ]
+    assert update_calls
+    params = update_calls[0][0][1]
+    assert list(params[0]) == [11, 12]
+
+
+def test_cleanup_facts_helper_noop_for_empty_deleted_ids(pg_agent):
+    cur = _cursor(pg_agent)
+    result = pg_agent._cleanup_facts_for_deleted_messages(cur, "owner", [])
+    assert result == {"deleted_facts": 0, "deleted_versions": 0,
+                      "updated_facts": 0}
+    assert cur.execute.call_count == 0
 
 
 def test_reconcile_interrupted_turns_marks_only_running(pg_agent):
@@ -248,9 +299,28 @@ def test_reconcile_interrupted_turns_marks_only_running(pg_agent):
 
 def test_delete_agent_session_deletes_session_memories(pg_agent):
     cur = _cursor(pg_agent)
+    cur.fetchone.return_value = ["owner"]
+    cur.fetchall.side_effect = [[(11,), (31,)], []]
     cur.rowcount = 1
     assert pg_agent.delete_agent_session(7) is True
     sqls = [str(c[0][0]) for c in cur.execute.call_args_list if c[0]]
-    assert any("DELETE FROM agent_memories WHERE session_id = %s" in s
-               for s in sqls)
-    assert any("DELETE FROM agent_sessions WHERE id = %s" in s for s in sqls)
+    joined = "\n".join(sqls)
+    assert "DELETE FROM agent_memories WHERE session_id = %s" in joined
+    assert "DELETE FROM agent_sessions WHERE id = %s" in joined
+    assert "DELETE FROM context_blocks WHERE session_id = %s" in joined
+    assert "DELETE FROM retrieval_chunks WHERE session_id = %s" in joined
+    assert "DELETE FROM agent_memory_deadletter WHERE session_id = %s" in joined
+    assert "DELETE FROM agent_usage WHERE session_id = %s" in joined
+    assert "DELETE FROM agent_context_events WHERE session_id = %s" in joined
+    assert "source_message_ids <@ %s::bigint[]" in joined
+    assert "UPDATE agent_facts" in joined
+
+
+def test_delete_agent_session_returns_false_when_missing(pg_agent):
+    cur = _cursor(pg_agent)
+    cur.fetchone.return_value = None
+    cur.fetchall.return_value = []
+    cur.rowcount = 0
+    assert pg_agent.delete_agent_session(999) is False
+    sqls = "\n".join(str(c[0][0]) for c in cur.execute.call_args_list if c[0])
+    assert "UPDATE agent_facts" not in sqls

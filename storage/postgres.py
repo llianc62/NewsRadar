@@ -249,6 +249,13 @@ _SEARCH_TEXT_DISTILLED = (
 )
 
 
+def _rowcount(cur, fallback: int = 0) -> int:
+    value = getattr(cur, "rowcount", None)
+    if isinstance(value, int) and value >= 0:
+        return value
+    return int(fallback or 0)
+
+
 def _load_schema() -> str:
     """Read the PostgreSQL schema DDL from schema_postgres.sql."""
     schema_path = Path(__file__).parent / "postgres.sql"
@@ -1212,27 +1219,60 @@ class PostgreSQL:
             self._pool.putconn(conn)
 
     def delete_agent_session(self, session_id: int) -> bool:
-        """删除会话及其消息（CASCADE）与旧 agent_memories 行。返回是否成功删除。"""
-        conn = self._pool.getconn()
-        try:
+        """Delete a session and all session-scoped derived rows atomically.
+
+        Cascades agent_messages/agent_turns/cursor via FK, and explicitly
+        removes retrieval chunks, blocks, deadletters, legacy memories,
+        usage/events, and trims or deletes facts sourced from this session.
+        """
+        with self.get_conn() as conn:
             with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT user_id FROM agent_sessions WHERE id = %s",
+                    (session_id,),
+                )
+                row = cur.fetchone()
+                user_id = str(row[0] or "owner") if row else "owner"
+                cur.execute(
+                    "SELECT id FROM agent_messages WHERE session_id = %s",
+                    (session_id,),
+                )
+                message_ids = [
+                    int(r[0]) if isinstance(r, (tuple, list)) else int(r)
+                    for r in (cur.fetchall() or []) if r is not None
+                ]
                 cur.execute(
                     "DELETE FROM agent_memories WHERE session_id = %s",
                     (str(session_id),),
+                )
+                cur.execute(
+                    "DELETE FROM retrieval_chunks WHERE session_id = %s",
+                    (session_id,),
                 )
                 cur.execute(
                     "DELETE FROM context_blocks WHERE session_id = %s",
                     (session_id,),
                 )
                 cur.execute(
+                    "DELETE FROM agent_memory_deadletter WHERE session_id = %s",
+                    (session_id,),
+                )
+                cur.execute(
+                    "DELETE FROM agent_usage WHERE session_id = %s",
+                    (str(session_id),),
+                )
+                cur.execute(
+                    "DELETE FROM agent_context_events WHERE session_id = %s",
+                    (str(session_id),),
+                )
+                self._cleanup_facts_for_deleted_messages(
+                    cur, user_id, message_ids)
+                cur.execute(
                     "DELETE FROM agent_sessions WHERE id = %s",
                     (session_id,),
                 )
-                deleted = cur.rowcount > 0
-            conn.commit()
-            return deleted
-        finally:
-            self._pool.putconn(conn)
+                deleted = _rowcount(cur) > 0
+        return deleted
 
     # ── 主会话标记 ──────────────────────────────────────────────────
 
@@ -2022,9 +2062,57 @@ class PostgreSQL:
         finally:
             self._pool.putconn(conn)
 
+    @staticmethod
+    def _cleanup_facts_for_deleted_messages(
+        cur, user_id: str, deleted_message_ids: list[int],
+    ) -> dict:
+        """Delete facts/source refs for deleted messages; keep manual facts."""
+        ids = sorted({int(x) for x in (deleted_message_ids or [])})
+        result = {
+            "deleted_facts": 0,
+            "deleted_versions": 0,
+            "updated_facts": 0,
+        }
+        if not ids:
+            return result
+        cur.execute(
+            """SELECT fact_id FROM agent_facts
+               WHERE user_id = %s
+                 AND cardinality(source_message_ids) > 0
+                 AND source_message_ids <@ %s::bigint[]""",
+            (user_id, ids),
+        )
+        gone = [str(r[0]) for r in (cur.fetchall() or []) if r]
+        if gone:
+            cur.execute(
+                """DELETE FROM agent_fact_versions
+                   WHERE fact_id = ANY(%s::uuid[])""",
+                (gone,),
+            )
+            deleted_versions = _rowcount(cur, len(gone))
+            cur.execute(
+                "DELETE FROM agent_facts WHERE fact_id = ANY(%s::uuid[])",
+                (gone,),
+            )
+            result["deleted_versions"] = deleted_versions
+            result["deleted_facts"] = _rowcount(cur, len(gone))
+        cur.execute(
+            """UPDATE agent_facts
+               SET source_message_ids = ARRAY(
+                       SELECT x FROM unnest(source_message_ids) AS x
+                       WHERE NOT (x = ANY(%s::bigint[]))),
+                   updated_at = NOW()
+               WHERE user_id = %s
+                 AND status = 'active'
+                 AND source_message_ids && %s::bigint[]""",
+            (ids, user_id, ids),
+        )
+        result["updated_facts"] = _rowcount(cur)
+        return result
+
     def cleanup_dialog_history(self, now: datetime, message_days: int,
                                   tool_days: int) -> dict:
-        """Delete/clear cold rows past TTL and return affected IDs + blob refs.
+        """Delete/clear dialog rows past TTL and return IDs, refs and counts.
 
         Session ``agent_sessions.ttl_override_days`` overrides BOTH TTLs:
         NULL uses ``tool_days`` for tool rows / reasoning and ``message_days``
@@ -2035,7 +2123,8 @@ class PostgreSQL:
         with self.get_conn() as conn:
             with conn.cursor() as cur:
                 cur.execute(
-                    """SELECT m.id, m.content_ref, m.reasoning_ref
+                    """SELECT m.id, m.content_ref, m.reasoning_ref,
+                              m.user_id, m.session_id
                        FROM agent_messages m
                        JOIN agent_sessions s ON s.id = m.session_id
                        WHERE m.role = 'tool'
@@ -2047,7 +2136,7 @@ class PostgreSQL:
                 )
                 tool_rows = cur.fetchall() or []
                 cur.execute(
-                    """SELECT m.id, m.reasoning_ref
+                    """SELECT m.id, m.reasoning_ref, m.user_id, m.session_id
                        FROM agent_messages m
                        JOIN agent_sessions s ON s.id = m.session_id
                        WHERE m.role = 'assistant'
@@ -2061,7 +2150,8 @@ class PostgreSQL:
                 )
                 reasoning_rows = cur.fetchall() or []
                 cur.execute(
-                    """SELECT m.id, m.content_ref, m.reasoning_ref
+                    """SELECT m.id, m.content_ref, m.reasoning_ref,
+                              m.user_id, m.session_id
                        FROM agent_messages m
                        JOIN agent_sessions s ON s.id = m.session_id
                        WHERE COALESCE(s.ttl_override_days, %s) > 0
@@ -2094,7 +2184,74 @@ class PostgreSQL:
                            WHERE id = ANY(%s)""",
                         (cleared_ids,),
                     )
+                counts = {
+                    "deleted_retrieval_chunks": 0,
+                    "deleted_context_blocks": 0,
+                    "deleted_deadletters": 0,
+                    "deleted_old_memories": 0,
+                    "deleted_facts": 0,
+                    "deleted_fact_versions": 0,
+                    "updated_facts": 0,
+                }
                 if deleted_ids:
+                    sessions: set[int] = set()
+                    by_user: dict[str, list[int]] = {}
+                    for row in [*tool_rows, *old_rows]:
+                        if not row:
+                            continue
+                        uid = str(row[3]) if len(row) > 3 and row[3] else "owner"
+                        sid = row[4] if len(row) > 4 else None
+                        if sid is not None:
+                            sessions.add(int(sid))
+                        by_user.setdefault(uid, []).append(int(row[0]))
+                    session_ids = sorted(sessions)
+                    cur.execute(
+                        """DELETE FROM retrieval_chunks
+                           WHERE session_id = ANY(%s)
+                             AND (source_message_ids && %s::bigint[]
+                                  OR message_start_id = ANY(%s::bigint[])
+                                  OR message_end_id = ANY(%s::bigint[]))""",
+                        (session_ids, deleted_ids, deleted_ids, deleted_ids),
+                    )
+                    counts["deleted_retrieval_chunks"] = _rowcount(cur)
+                    cur.execute(
+                        """DELETE FROM context_blocks b
+                           WHERE b.session_id = ANY(%s)
+                             AND EXISTS (
+                                 SELECT 1 FROM unnest(%s::bigint[]) AS d(mid)
+                                 WHERE b.message_start_id IS NOT NULL
+                                   AND b.message_end_id IS NOT NULL
+                                   AND d.mid BETWEEN b.message_start_id
+                                                 AND b.message_end_id)""",
+                        (session_ids, deleted_ids),
+                    )
+                    counts["deleted_context_blocks"] = _rowcount(cur)
+                    cur.execute(
+                        """DELETE FROM agent_memory_deadletter dl
+                           WHERE dl.session_id = ANY(%s)
+                             AND (dl.message_start_id = ANY(%s::bigint[])
+                                  OR dl.message_end_id = ANY(%s::bigint[]))""",
+                        (session_ids, deleted_ids, deleted_ids),
+                    )
+                    counts["deleted_deadletters"] = _rowcount(cur)
+                    cur.execute(
+                        """DELETE FROM agent_memories mem
+                           USING agent_sessions s
+                           WHERE s.id = ANY(%s)
+                             AND mem.session_id = s.id::text
+                             AND COALESCE(s.ttl_override_days, %s) > 0
+                             AND mem.created_at < %s::timestamptz
+                                 - (COALESCE(s.ttl_override_days, %s)
+                                    * INTERVAL '1 day')""",
+                        (session_ids, message_days, now, message_days),
+                    )
+                    counts["deleted_old_memories"] = _rowcount(cur)
+                    for uid, mids in by_user.items():
+                        res = self._cleanup_facts_for_deleted_messages(
+                            cur, uid, mids)
+                        counts["deleted_facts"] += res["deleted_facts"]
+                        counts["deleted_fact_versions"] += res["deleted_versions"]
+                        counts["updated_facts"] += res["updated_facts"]
                     cur.execute(
                         "DELETE FROM agent_messages WHERE id = ANY(%s)",
                         (deleted_ids,),
@@ -2113,6 +2270,7 @@ class PostgreSQL:
                     "deleted_message_ids": deleted_ids,
                     "cleared_reasoning_message_ids": cleared_ids,
                     "blob_refs": blob_refs,
+                    **counts,
                 }
 
     def reconcile_interrupted_turns(self) -> int:
