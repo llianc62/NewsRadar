@@ -272,7 +272,7 @@ async def test_save_skips_write_but_advances_watermark():
     assert [c for _, _, c, _ in mem._db.saved] == ["真人回复"]
 
 
-class _RecordingColdStore:
+class _RecordingDialogHistory:
     def __init__(self):
         self.begun = []
         self.flushed = []
@@ -288,9 +288,9 @@ class _RecordingColdStore:
 
 
 @pytest.mark.asyncio
-async def test_short_term_begin_turn_and_save_delegate_cold_store():
-    cold = _RecordingColdStore()
-    mem = ShortTermMemory(None, cold_store=cold, user_id="u1", agent_id="a1")
+async def test_short_term_begin_turn_and_save_delegate_dialog_history():
+    cold = _RecordingDialogHistory()
+    mem = ShortTermMemory(None, dialog_history=cold, user_id="u1", agent_id="a1")
     assert mem.agent_id == "a1" and mem.user_id == "u1"
     ctx = Context(session_id="1", turn_start_index=0)
     user_msg = Message(role="user", content="q")
@@ -303,10 +303,10 @@ async def test_short_term_begin_turn_and_save_delegate_cold_store():
 
 
 @pytest.mark.asyncio
-async def test_long_term_forwards_cold_store_and_user_id():
-    cold = _RecordingColdStore()
+async def test_long_term_forwards_dialog_history_and_user_id():
+    cold = _RecordingDialogHistory()
     mem = LongTermMemory(None, memory_id="m1", agent_id="a1",
-                         cold_store=cold, user_id="u1")
+                         dialog_history=cold, user_id="u1")
     assert mem.agent_id == "a1" and mem.user_id == "u1"
     ctx = Context(session_id="1", turn_start_index=0,
                   messages=[Message(role="user", content="q")])
@@ -315,19 +315,19 @@ async def test_long_term_forwards_cold_store_and_user_id():
 
 
 @pytest.mark.asyncio
-async def test_flush_turn_through_cold_store_writes_user_row_with_agent_id(tmp_path):
-    from agent.cold_store import ColdStore
+async def test_flush_turn_through_dialog_history_writes_user_row_with_agent_id(tmp_path):
+    from agent.dialog_history import DialogHistory
     from agent.redaction import Redactor
 
     class _DB:
         def __init__(self):
             self.calls = []
 
-        def begin_cold_turn(self, session_id, agent_id, user_id, record):
+        def begin_dialog_turn(self, session_id, agent_id, user_id, record):
             self.calls.append(("begin", session_id, agent_id, user_id, record))
             return 5, 501
 
-        def save_cold_turn(self, session_id, turn_id, agent_id, user_id, records):
+        def save_dialog_turn(self, session_id, turn_id, agent_id, user_id, records):
             self.calls.append(("save", session_id, turn_id, agent_id, user_id, records))
             return turn_id, [1, 2]
 
@@ -339,9 +339,9 @@ async def test_flush_turn_through_cold_store_writes_user_row_with_agent_id(tmp_p
             return True
 
     db = _DB()
-    store = ColdStore(db, Redactor(), _Blob(), outbox_dir=str(tmp_path))
+    store = DialogHistory(db, Redactor(), _Blob(), outbox_dir=str(tmp_path))
     mem = LongTermMemory(None, memory_id="role-1",
-                         agent_id="role-1", cold_store=store, user_id="owner")
+                         agent_id="role-1", dialog_history=store, user_id="owner")
     ctx = Context(session_id="1", agent_id="role-1", user_id="owner",
                   turn_start_index=0)
     user_msg = Message(role="user", content="hello")

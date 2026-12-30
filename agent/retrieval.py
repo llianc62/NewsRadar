@@ -50,7 +50,7 @@ class RetrievalService:
                  chunk_max_tokens: int = 800,
                  snippet_max_tokens: int = 120,
                  read_max_tokens: int = 8000,
-                 cold_store=None,
+                 dialog_history=None,
                  rrf_k: int = 60,
                  top_k: int = 5,
                  backfill_batch_size: int = 32):
@@ -61,7 +61,7 @@ class RetrievalService:
          self._chunk_max_tokens = max(16, int(chunk_max_tokens))
          self._snippet_max_tokens = max(8, int(snippet_max_tokens))
          self._read_max_tokens = max(1, int(read_max_tokens))
-         self._cold_store = cold_store
+         self._dialog_history = dialog_history
          self.rrf_k = max(1, int(rrf_k))
          self.top_k = max(1, int(top_k))
          self.backfill_batch_size = max(1, int(backfill_batch_size))
@@ -111,8 +111,8 @@ class RetrievalService:
     async def _row_text(self, row: dict) -> str:
         content = row.get("content") or ""
         ref = row.get("content_ref")
-        if ref and self._cold_store is not None:
-            blob = getattr(self._cold_store, "_blob", None)
+        if ref and self._dialog_history is not None:
+            blob = getattr(self._dialog_history, "_blob", None)
             if blob is not None:
                 try:
                     data = await asyncio.to_thread(blob.get_bytes, ref)
@@ -327,7 +327,7 @@ class RetrievalService:
         return scope == caller_agent
 
     def _chunk_allowed(self, chunk: dict, current: int | None,
-                       cold_by_id: dict[int, dict], caller_agent: str,
+                       dialog_by_id: dict[int, dict], caller_agent: str,
                        caller_owner: str) -> bool:
         sid = chunk.get("session_id")
         if current is not None and int(sid or 0) == current:
@@ -338,7 +338,7 @@ class RetrievalService:
         ids = chunk.get("source_message_ids") or []
         if not ids:
             return False
-        rows = [cold_by_id.get(int(i)) for i in ids]
+        rows = [dialog_by_id.get(int(i)) for i in ids]
         rows = [r for r in rows if r]
         if not rows:
             return False
@@ -511,11 +511,11 @@ class RetrievalService:
         need_ids: list[int] = []
         for r in all_rows:
             need_ids.extend(int(i) for i in (r.get("source_message_ids") or []))
-        cold_by_id: dict[int, dict] = {}
+        dialog_by_id: dict[int, dict] = {}
         if need_ids:
             cold_rows = await asyncio.to_thread(
-                self._db.get_cold_messages_by_ids, list(dict.fromkeys(need_ids)))
-            cold_by_id = {int(r["id"]): r for r in (cold_rows or []) if r}
+                self._db.get_dialog_messages_by_ids, list(dict.fromkeys(need_ids)))
+            dialog_by_id = {int(r["id"]): r for r in (cold_rows or []) if r}
 
         keyword_hits = 0
         semantic_hits = 0
@@ -529,7 +529,7 @@ class RetrievalService:
             rank = 0
             for r in rows:
                 if not self._chunk_allowed(
-                        r, current, cold_by_id, caller_agent, caller_owner):
+                        r, current, dialog_by_id, caller_agent, caller_owner):
                     continue
                 if not self._in_time(r.get("created_at"),
                                      time_from, time_to):
@@ -567,7 +567,7 @@ class RetrievalService:
             r = item["row"]
             sid = int(r.get("session_id") or 0)
             ids = list(r.get("source_message_ids") or [])
-            first = cold_by_id.get(int(ids[0])) if ids else None
+            first = dialog_by_id.get(int(ids[0])) if ids else None
             snippet = self._snippet(r.get("content") or "")
             hits.append({
                 "message_ids": [int(i) for i in ids],
@@ -583,7 +583,7 @@ class RetrievalService:
             })
         if not hits:
             cold_rows = await asyncio.to_thread(
-                self._db.search_cold_messages, user_id, sessions,
+                self._db.search_dialog_history, user_id, sessions,
                 query, max(limit_n * 2, limit_n))
             for row in cold_rows or []:
                 if not isinstance(row, dict):
@@ -708,8 +708,8 @@ class RetrievalService:
     async def _full_content(self, row: dict) -> str:
         content = row.get("content") or ""
         ref = row.get("content_ref")
-        if ref and self._cold_store is not None:
-            blob = getattr(self._cold_store, "_blob", None)
+        if ref and self._dialog_history is not None:
+            blob = getattr(self._dialog_history, "_blob", None)
             if blob is not None:
                 try:
                     data = await asyncio.to_thread(blob.get_bytes, ref)
@@ -775,7 +775,7 @@ class RetrievalService:
         target_session: int | None = None
         if message_ids:
             fetched = await asyncio.to_thread(
-                self._db.get_cold_messages_by_ids,
+                self._db.get_dialog_messages_by_ids,
                 [int(i) for i in message_ids])
             by_id = {int(r["id"]): r for r in (fetched or []) if r}
             for mid in message_ids:
@@ -806,7 +806,7 @@ class RetrievalService:
                         "error": "not_found", "next_offset": None,
                         "remaining": 0, "message_ids": []}
             fetched = await asyncio.to_thread(
-                self._db.get_cold_messages, target_session)
+                self._db.get_dialog_messages, target_session)
             for row in fetched or []:
                 tid = row.get("turn_id")
                 if turn_from is not None and (

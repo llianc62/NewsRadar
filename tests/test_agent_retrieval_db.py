@@ -173,13 +173,13 @@ def test_list_chunk_signatures_filters_user_and_kind(pg_agent):
     assert params == ("owner", "legacy_summary")
 
 
-def test_search_cold_messages_filters_user_and_keeps_tool_rows(pg_agent):
+def test_search_dialog_history_filters_user_and_keeps_tool_rows(pg_agent):
     now = datetime.datetime(2026, 12, 27, 10, 0, 0)
     pg_agent._cursor.fetchall.return_value = [
         (3, 7, 2, "tool", "role-a", "owner", "工具结果热点", None,
          "search_news", "tc1", 5, now),
     ]
-    rows = pg_agent.search_cold_messages("owner", [7], "热点", 5)
+    rows = pg_agent.search_dialog_history("owner", [7], "热点", 5)
     assert rows[0]["role"] == "tool"
     sql, params = _executed(pg_agent)[-1]
     assert "user_id = %s" in sql
@@ -217,19 +217,19 @@ def test_list_sessions_for_retrieval(pg_agent):
     assert params == ("owner", "role-a")
 
 
-def test_get_cold_messages_by_ids_and_between(pg_agent):
+def test_get_dialog_messages_by_ids_and_between(pg_agent):
     now = datetime.datetime(2026, 12, 27, 10, 0, 0)
     row = (11, 7, 2, "assistant", "role-a", "owner", "", "回答",
            None, None, None, None, None, None, 4, True, now)
     pg_agent._cursor.fetchall.return_value = [row]
-    rows = pg_agent.get_cold_messages_by_ids([11])
+    rows = pg_agent.get_dialog_messages_by_ids([11])
     assert rows[0]["id"] == 11 and rows[0]["role"] == "assistant"
     sql, params = _executed(pg_agent)[-1]
     assert "id = ANY(%s)" in sql
     assert params == ([11],)
 
     pg_agent._cursor.fetchall.return_value = [row]
-    rows = pg_agent.get_cold_messages_between(7, 10, 12)
+    rows = pg_agent.get_dialog_messages_between(7, 10, 12)
     assert rows[0]["id"] == 11
     sql, params = _executed(pg_agent)[-1]
     assert "id BETWEEN %s AND %s" in sql

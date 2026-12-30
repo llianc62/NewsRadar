@@ -307,3 +307,37 @@ def test_pool_budget_invariant_in_config_yaml():
     cfg = load_config("config/config.yaml")
     c = cfg["crawler"]
     assert c["max_workers"] + c["image_max_workers"] + 12 <= cfg["postgresql"]["max_connections"]
+
+
+def test_agent_dialog_history_outbox_dir_and_legacy_fallback(caplog):
+    import logging
+    from config import _load_agent_config
+
+    models = {"default": {"protocol": "openai", "model": "m"}}
+    cfg = _load_agent_config({"agent": {
+        "models": models,
+        "dialog_history_outbox_dir": "data/new_outbox"}})
+    assert cfg["dialog_history_outbox_dir"] == "data/new_outbox"
+    assert "cold_outbox_dir" not in cfg
+
+    with caplog.at_level(logging.WARNING):
+        legacy = _load_agent_config({"agent": {
+            "models": models,
+            "cold_outbox_dir": "data/agent_cold_outbox"}})
+    assert legacy["dialog_history_outbox_dir"] == "data/agent_cold_outbox"
+    assert any("cold_outbox_dir" in r.message for r in caplog.records)
+
+    # New key wins over legacy when both are present.
+    both = _load_agent_config({"agent": {
+        "models": models,
+        "dialog_history_outbox_dir": "data/new",
+        "cold_outbox_dir": "data/old"}})
+    assert both["dialog_history_outbox_dir"] == "data/new"
+
+    default = _load_agent_config({"agent": {"models": models}})
+    assert default["dialog_history_outbox_dir"] == "data/dialog_history_outbox"
+
+
+def test_config_yaml_uses_dialog_history_outbox_dir():
+    cfg = load_config("config/config.yaml")["agent"]
+    assert cfg["dialog_history_outbox_dir"] == "data/dialog_history_outbox"

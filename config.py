@@ -16,12 +16,15 @@ would shadow this module under the same ``config`` name.
 
 from __future__ import annotations
 
+import logging
 import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 
 import yaml
+
+logger = logging.getLogger(__name__)
 
 # 加载项目根目录的 .env（env.example 的 export 格式），让 main.py / `python -m cli`
 # / MCP server 等所有入口都吃到同一份配置；已在 shell 里 export 的变量优先级更高。
@@ -371,6 +374,12 @@ def _load_context_config(raw: Dict) -> Dict:
 
 def _load_agent_config(raw: dict) -> dict:
     agent = raw.get("agent", {})
+    outbox_dir = agent.get("dialog_history_outbox_dir")
+    if not outbox_dir and agent.get("cold_outbox_dir"):
+        outbox_dir = agent.get("cold_outbox_dir")
+        logger.warning(
+            "agent.cold_outbox_dir is deprecated; "
+            "use agent.dialog_history_outbox_dir")
     return {
         "window_size": agent.get("window_size", 20),
         "max_context_tokens": agent.get("max_context_tokens", 128000),
@@ -381,8 +390,8 @@ def _load_agent_config(raw: dict) -> dict:
         "compression_strategy": agent.get("compression_strategy", "window"),
         "default_model": agent.get("default_model", "quick"),
         "user_id": str(agent.get("user_id") or "owner"),
-        "cold_outbox_dir": str(
-            agent.get("cold_outbox_dir") or "data/agent_cold_outbox"),
+        "dialog_history_outbox_dir": str(
+            outbox_dir or "data/dialog_history_outbox"),
         "models": _load_models_config(agent),
     }
 

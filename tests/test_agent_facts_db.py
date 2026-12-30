@@ -185,14 +185,14 @@ def test_migration_state_guard(pg_agent):
 
 def test_sessions_pending_and_messages_since_include_tool_rows(pg_agent):
     pg_agent._cursor.fetchall.return_value = [(5, 9, 4)]
-    rows = pg_agent.get_sessions_with_pending_cold_messages()
+    rows = pg_agent.get_sessions_with_pending_dialog_messages()
     assert rows == [{"session_id": 5, "max_id": 9, "last_message_id": 4}]
     sql = _sql(pg_agent)
     assert "memory_extract_cursor" in sql
     assert "role IN" not in sql
 
     pg_agent._cursor.fetchall.return_value = []
-    pg_agent.get_cold_messages_since(5, 4, 200)
+    pg_agent.get_dialog_messages_since(5, 4, 200)
     sql = _sql(pg_agent)
     assert "role IN" not in sql
     assert "content_ref" in sql and "reasoning" in sql

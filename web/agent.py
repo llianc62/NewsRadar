@@ -122,7 +122,7 @@ class ChatSession:
         return self.agents[key]
 
     async def history_messages(self) -> list[dict]:
-        """有序对话记录 -- DB 冷记忆投影(user/assistant)权威,不读内存窗口。
+        """有序对话记录 -- DB 对话记录投影(user/assistant)权威,不读内存窗口。
 
         P2 memory.load 不再把全量历史载入 ctx.messages;重连/角色切换后
         只有 DB 投影能保证历史不截断。DB 不可用/异常时才退回内存视图。
@@ -247,7 +247,7 @@ async def _drive(
     """泵 agent.chat_stream -- buffer 累积 + 广播给订阅者。
 
     主会话时在任务内取 ``default_lock``（不阻塞 WS 收包）；
-    user/assistant/tool 落库由 agent 内部 ColdStore 路径负责。
+    user/assistant/tool 落库由 agent 内部 DialogHistory 路径负责。
     """
     try:
         if default_lock is not None:
@@ -516,9 +516,9 @@ async def delete_session(request: Request, session_id: int):
     """删除会话；删的是主会话则兜底重建（锁内，防与在跑轮竞态）。"""
     db = request.app.state.db
     factory = getattr(request.app.state, "agent_factory", None)
-    cold_store = getattr(factory, "cold_store", None) if factory else None
-    if cold_store is not None:
-        deleted = await cold_store.delete_session(session_id)
+    dialog_history = getattr(factory, "dialog_history", None) if factory else None
+    if dialog_history is not None:
+        deleted = await dialog_history.delete_session(session_id)
     else:
         deleted = db.delete_agent_session(session_id)
     if not deleted:

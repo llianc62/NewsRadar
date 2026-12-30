@@ -67,10 +67,10 @@ def test_set_agent_turn_state_validates_and_updates(pg_agent):
         pg_agent.set_agent_turn_state(10, "bogus")
 
 
-def test_save_cold_turn_inserts_turn_and_messages(pg_agent):
+def test_save_dialog_turn_inserts_turn_and_messages(pg_agent):
     cur = _cursor(pg_agent)
     cur.fetchone.side_effect = [[10], [101], [102]]
-    turn_id, ids = pg_agent.save_cold_turn(1, None, "0", "owner", [
+    turn_id, ids = pg_agent.save_dialog_turn(1, None, "0", "owner", [
         {"role": "user", "content": "q", "content_ref": None,
          "tool_calls": None, "tool_call_id": None, "tool_name": None,
          "reasoning": None, "reasoning_ref": None, "token_count": 1,
@@ -95,10 +95,10 @@ def test_save_cold_turn_inserts_turn_and_messages(pg_agent):
     assert any(1 in c[0][1] for c in session_updates)
 
 
-def test_begin_cold_turn_persists_user_in_same_transaction(pg_agent):
+def test_begin_dialog_turn_persists_user_in_same_transaction(pg_agent):
     cur = _cursor(pg_agent)
     cur.fetchone.side_effect = [[10], [101]]
-    turn_id, msg_id = pg_agent.begin_cold_turn(7, "a1", "owner", {
+    turn_id, msg_id = pg_agent.begin_dialog_turn(7, "a1", "owner", {
         "role": "user", "content": "hello", "content_ref": None,
         "tool_calls": None, "tool_call_id": None, "tool_name": None,
         "reasoning": None, "reasoning_ref": None, "token_count": 1,
@@ -120,10 +120,10 @@ def test_begin_cold_turn_persists_user_in_same_transaction(pg_agent):
     assert msg_inserts[0][0][1][3] == "hello"
 
 
-def test_save_cold_turn_reuses_turn_id(pg_agent):
+def test_save_dialog_turn_reuses_turn_id(pg_agent):
     cur = _cursor(pg_agent)
     cur.fetchone.side_effect = [["running", None], [101]]
-    turn_id, ids = pg_agent.save_cold_turn(1, 9, "0", "owner", [
+    turn_id, ids = pg_agent.save_dialog_turn(1, 9, "0", "owner", [
         {"role": "assistant", "content": "a", "content_ref": None,
          "tool_calls": None, "tool_call_id": None, "tool_name": None,
          "reasoning": None, "reasoning_ref": None, "token_count": 1,
@@ -137,7 +137,7 @@ def test_save_cold_turn_reuses_turn_id(pg_agent):
     assert "state = 'completed'" in sqls
 
 
-def test_save_cold_turn_is_idempotent_after_completed(pg_agent):
+def test_save_dialog_turn_is_idempotent_after_completed(pg_agent):
     cur = _cursor(pg_agent)
     cur.fetchone.side_effect = [["running", None], [201], ["completed", 55]]
     recs = [{
@@ -146,14 +146,14 @@ def test_save_cold_turn_is_idempotent_after_completed(pg_agent):
         "reasoning": None, "reasoning_ref": None, "token_count": 1,
         "redacted": True, "model_version": "",
     }]
-    assert pg_agent.save_cold_turn(7, 9, "0", "owner", recs) == (9, [201])
-    assert pg_agent.save_cold_turn(7, 9, "0", "owner", recs) == (9, [])
+    assert pg_agent.save_dialog_turn(7, 9, "0", "owner", recs) == (9, [201])
+    assert pg_agent.save_dialog_turn(7, 9, "0", "owner", recs) == (9, [])
     sqls = [str(c[0][0]) for c in cur.execute.call_args_list if c[0]]
     assert len([s for s in sqls if "INSERT INTO agent_messages" in s]) == 1
     assert len([s for s in sqls if "SET state = 'completed'" in s]) == 1
 
 
-def test_save_cold_turn_skips_user_when_turn_already_has_one(pg_agent):
+def test_save_dialog_turn_skips_user_when_turn_already_has_one(pg_agent):
     cur = _cursor(pg_agent)
     cur.fetchone.side_effect = [["running", 55], [201]]
     user_rec = {
@@ -168,7 +168,7 @@ def test_save_cold_turn_skips_user_when_turn_already_has_one(pg_agent):
         "reasoning": None, "reasoning_ref": None, "token_count": 1,
         "redacted": True, "model_version": "",
     }
-    turn_id, ids = pg_agent.save_cold_turn(
+    turn_id, ids = pg_agent.save_dialog_turn(
         7, 9, "0", "owner", [user_rec, assistant_rec])
     assert turn_id == 9 and ids == [201]
     inserts = [
@@ -184,14 +184,14 @@ def test_save_cold_turn_skips_user_when_turn_already_has_one(pg_agent):
     assert session_updates and 1 in session_updates[0][0][1]
 
 
-def test_get_cold_messages_filters_and_returns_full_fields(pg_agent):
+def test_get_dialog_messages_filters_and_returns_full_fields(pg_agent):
     cur = _cursor(pg_agent)
     now = datetime.datetime(2026, 12, 27, 12, 0, 0)
     cur.fetchall.return_value = [
         (7, 1, 10, "tool", "0", "owner", "", "preview", "ref",
          {"name": "t"}, "tc1", "t", None, None, 5, True, now),
     ]
-    rows = pg_agent.get_cold_messages(
+    rows = pg_agent.get_dialog_messages(
         1, after_id=3, limit=10, roles=("tool", "user"))
     sql, params = capture_sql(cur)
     assert "role = ANY(%s)" in sql
@@ -213,7 +213,7 @@ def test_get_session_blob_refs_unions_content_and_reasoning(pg_agent):
     assert params == (7, 7)
 
 
-def test_cleanup_agent_cold_memory_returns_ids_and_blob_refs(pg_agent):
+def test_cleanup_dialog_history_returns_ids_and_blob_refs(pg_agent):
     cur = _cursor(pg_agent)
     cur.fetchall.side_effect = [
         [(11, "tool-content-ref", None)],
@@ -221,7 +221,7 @@ def test_cleanup_agent_cold_memory_returns_ids_and_blob_refs(pg_agent):
         [(31, "old-content-ref", "old-reasoning-ref")],
     ]
     now = datetime.datetime(2026, 12, 27, tzinfo=datetime.timezone.utc)
-    result = pg_agent.cleanup_agent_cold_memory(now, 365, 90)
+    result = pg_agent.cleanup_dialog_history(now, 365, 90)
     assert result["deleted_message_ids"] == [11, 31]
     assert result["cleared_reasoning_message_ids"] == [21]
     assert result["blob_refs"] == [

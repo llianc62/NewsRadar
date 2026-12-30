@@ -43,7 +43,7 @@ class Memory(ABC):
         """收尾后:保存当前对话。"""
 
     async def begin_turn(self, ctx: "Context", user_message) -> int | None:
-        """每轮开始前登记 turn（默认 no-op；冷记忆实现用）。"""
+        """每轮开始前登记 turn（默认 no-op；对话记录实现用）。"""
         return None
 
 
@@ -63,14 +63,14 @@ class ShortTermMemory(Memory):
     """
 
     def __init__(self, db, window_size: int = 20, agent_id: str = "0",
-                 cold_store=None, user_id: str = "owner",
+                 dialog_history=None, user_id: str = "owner",
                  fact_service: FactService | None = None):
         if window_size < 1:
             raise ValueError("window_size must be >= 1")
         self._db = db
         self._window_size = window_size
         self._agent_id = agent_id
-        self._cold_store = cold_store
+        self._dialog_history = dialog_history
         self._user_id = user_id or "owner"
         self._fact_service = fact_service
         self._saved_up_to = 0
@@ -119,17 +119,17 @@ class ShortTermMemory(Memory):
         self._saved_up_to = len(ctx.messages)  # 已加载 = 已在库,建立基线
 
     async def begin_turn(self, ctx, user_message) -> int | None:
-        if self._cold_store is None:
+        if self._dialog_history is None:
             return None
-        return await self._cold_store.begin_turn(ctx, user_message)
+        return await self._dialog_history.begin_turn(ctx, user_message)
 
     async def save(self, ctx) -> int:
-        """收尾落库：有 cold_store 时整轮交 ColdStore；否则旧 assistant 水位逻辑。"""
-        if self._cold_store is not None:
+        """收尾落库：有 dialog_history 时整轮交 DialogHistory；否则旧 assistant 水位逻辑。"""
+        if self._dialog_history is not None:
             if not getattr(ctx, "persist", True):
                 return 0
             start = getattr(ctx, "turn_start_index", 0)
-            written = await self._cold_store.flush_turn(
+            written = await self._dialog_history.flush_turn(
                 ctx, ctx.messages[start:])
             ctx.turn_start_index = len(ctx.messages)
             ctx.turn_id = None
@@ -315,10 +315,10 @@ class LongTermMemory(ShortTermMemory):
     不再注入上一会话小结或每轮相关记忆 top-5（历史改由检索工具按需读取）。"""
 
     def __init__(self, db, memory_id: str, window_size: int = 20,
-                 agent_id: str = "0", cold_store=None, user_id: str = "owner",
+                 agent_id: str = "0", dialog_history=None, user_id: str = "owner",
                  fact_service: FactService | None = None):
         super().__init__(db, window_size=window_size, agent_id=agent_id,
-                         cold_store=cold_store, user_id=user_id,
+                         dialog_history=dialog_history, user_id=user_id,
                          fact_service=fact_service)
         self._memory_id = memory_id
 
@@ -329,7 +329,7 @@ class LongTermMemory(ShortTermMemory):
         return await super().save(ctx)
 
 
-# ── 记忆提炼（冷记忆游标 → facts + 检索索引） ──────────────────
+# ── 记忆提炼（对话记录游标 → facts + 检索索引） ──────────────────
 
 extract_logger = logging.getLogger("agent.memory_extract")
 
@@ -572,8 +572,8 @@ async def extract_new_memories(
     fact_service: FactService | None = None,
     retrieval_service: RetrievalService | None = None,
 ) -> int:
-    """按 session 游标提炼冷记忆为 canonical facts + 检索索引。"""
-    sessions = await asyncio.to_thread(db.get_sessions_with_pending_cold_messages)
+    """按 session 游标提炼对话记录为 canonical facts + 检索索引。"""
+    sessions = await asyncio.to_thread(db.get_sessions_with_pending_dialog_messages)
     if not sessions:
         return 0
     if llm_chat is None:
@@ -592,7 +592,7 @@ async def extract_new_memories(
         session_id = entry["session_id"]
         try:
             raw_rows = await asyncio.to_thread(
-                db.get_cold_messages_since,
+                db.get_dialog_messages_since,
                 session_id, entry["last_message_id"], _EXTRACT_BATCH_LIMIT,
             )
             if not raw_rows:
@@ -870,7 +870,7 @@ _DRAIN_MAX_PASSES = 20
 
 
 class MemoryExtractor:
-    """会话生命周期/定时触发 → 提炼冷记忆为 facts + 检索索引。
+    """会话生命周期/定时触发 → 提炼对话记录为 facts + 检索索引。
 
     游标设计下任何时刻触发都等价，时机只影响延迟。fire-and-forget：
     调用方只拿到 ``asyncio.Task``，绝不 await 提炼本身。
@@ -1020,7 +1020,7 @@ class MemoryExtractor:
             async with self._lock:
                 for _ in range(_DRAIN_MAX_PASSES):
                     pending = await asyncio.to_thread(
-                        self._db.get_sessions_with_pending_cold_messages)
+                        self._db.get_sessions_with_pending_dialog_messages)
                     if not pending:
                         break
                     extract_logger.info(
@@ -1034,7 +1034,7 @@ class MemoryExtractor:
                         retrieval_service=self._retrieval_service)
                 else:
                     remaining = await asyncio.to_thread(
-                        self._db.get_sessions_with_pending_cold_messages)
+                        self._db.get_sessions_with_pending_dialog_messages)
                     if remaining:
                         extract_logger.warning(
                             "memory extract drain hit %d passes, %d session(s) "

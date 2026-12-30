@@ -264,7 +264,7 @@ async def test_budget_exhausted_still_backfills_cap_result():
 
 @pytest.mark.asyncio
 async def test_execute_tool_keeps_raw_result_after_normalization():
-    """冷记忆用 raw_result 保留完整工具输出，LLM 视图仍按上限截断。"""
+    """对话记录用 raw_result 保留完整工具输出，LLM 视图仍按上限截断。"""
     raw = "{" + '"items": [' + ",".join(
         '{"title": "标题' + str(i) + '", "summary": "' + "长" * 100 + '"}' for i in range(300)
     ) + "]}"  # > MAX_LEN JSON

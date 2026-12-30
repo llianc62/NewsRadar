@@ -143,7 +143,7 @@ class _FakeAgentBase:
 
 @pytest.mark.asyncio
 async def test_history_prefers_db_projection_over_memory_agent(monkeypatch):
-    """P2: DB 冷记忆投影权威；内存窗口不再承担历史显示。"""
+    """P2: DB 对话记录投影权威；内存窗口不再承担历史显示。"""
     monkeypatch.setattr("web.agent._sessions", {})
 
     class _DB:
@@ -524,7 +524,7 @@ async def test_start_chat_builds_default_and_saves_user(monkeypatch):
     assert sess.current_agent is fake_agent
     assert sess.current_key == "chat"
     assert sess.agents["chat"] is fake_agent
-    # 接口层不再直接落库 user；由 agent 的 ColdStore/executor 按 turn 写
+    # 接口层不再直接落库 user；由 agent 的 DialogHistory/executor 按 turn 写
     assert db.saved == []
     assert fake_agent.chat_calls == [("hello", "1", "quick")]
     assert fake_agent.activate_calls == 1         # 构建后 activate
@@ -601,7 +601,7 @@ async def test_start_chat_user_row_carries_agent_id(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_start_chat_user_row_default_agent_id(monkeypatch):
-    """默认助手收到本轮；user 行 agent_id 由 ColdStore/executor 写入。"""
+    """默认助手收到本轮；user 行 agent_id 由 DialogHistory/executor 写入。"""
     monkeypatch.setattr("web.agent._sessions", {})
     db = _CaptureDB()
     sess = get_session(1, db=db)
@@ -805,7 +805,7 @@ def test_ws_reconnect_after_done_sends_snapshot(monkeypatch):
         # 跑完后 agent 对话记录(热源)含完整轮次
         assert fake_agent.get_conversation() == [{"role": "user", "content": "hi"}]
 
-        # 重连:只收 snapshot(DB 冷记忆投影),不 replay resume/done
+        # 重连:只收 snapshot(DB 对话记录投影),不 replay resume/done
         with client.websocket_connect("/api/agent/ws?session_id=11") as ws2:
             msg = ws2.receive_json()
             assert msg["type"] == "snapshot"

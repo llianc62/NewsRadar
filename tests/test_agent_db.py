@@ -395,7 +395,7 @@ class TestColdMemorySchema:
         pg_agent._run_migrations()
         return mock_cursor
 
-    def test_init_agent_schema_creates_turns_and_cold_columns(self, pg_agent):
+    def test_init_agent_schema_creates_turns_and_dialog_columns(self, pg_agent):
         mock_cursor = pg_agent._pool.getconn.return_value.cursor.return_value.__enter__.return_value
         pg_agent._init_agent_schema()
         executes = [str(c[0][0]) for c in mock_cursor.execute.call_args_list if c[0]]

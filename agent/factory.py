@@ -98,7 +98,7 @@ def _build_block_summarizer(hub: ModelHub):
         messages = [
             {"role": "system", "content":
                 "你是对话历史摘要助手。把给定阶段压缩成结构化中文摘要，"
-                "保留阶段目标、关键结论与决策、重要约束/状态、未决事项与冷记忆索引；"
+                "保留阶段目标、关键结论与决策、重要约束/状态、未决事项与对话记录索引；"
                 "不要寒暄，不要编造。"},
             {"role": "user", "content": text},
         ]
@@ -229,7 +229,7 @@ class AgentFactory:
         compress_target: float = 0.5,
         min_window: int = 2,
         timezone: str | None = None,
-        cold_store=None,
+        dialog_history=None,
         user_id: str = "owner",
         facts_config: dict | None = None,
         retrieval_config: dict | None = None,
@@ -240,7 +240,7 @@ class AgentFactory:
         self._models_config = models_config
         self._context_config = context_config or {}
         self._db = db
-        self.cold_store = cold_store
+        self.dialog_history = dialog_history
         self._user_id = user_id or "owner"
         self._facts_cfg = facts_config or {}
         self._retrieval_cfg = retrieval_config or {}
@@ -300,7 +300,7 @@ class AgentFactory:
                 "snippet_max_tokens", 120)),
             read_max_tokens=int(self._retrieval_cfg.get(
                 "read_max_tokens", 8000)),
-            cold_store=self.cold_store,
+            dialog_history=self.dialog_history,
             rrf_k=int(self._retrieval_cfg.get("rrf_k", 60)),
             top_k=int(self._retrieval_cfg.get("top_k", 5)),
             backfill_batch_size=int(self._retrieval_cfg.get(
@@ -394,9 +394,9 @@ class AgentFactory:
                 无 MCP 工具的 daemon(角色 agent 会因此退化成 DSML 纯文本)。
         """
         await asyncio.to_thread(self._seed_default_assistant)
-        if self.cold_store is not None:
-            await self.cold_store.replay_outbox()
-            await self.cold_store.reconcile_interrupted_turns()
+        if self.dialog_history is not None:
+            await self.dialog_history.replay_outbox()
+            await self.dialog_history.reconcile_interrupted_turns()
         try:
             await migrate_legacy_memories(
                 self._db, self.fact_service, self.retrieval_service)
@@ -553,12 +553,12 @@ class AgentFactory:
             return ShortTermMemory(
                 self._db, window_size=self._window_size,
                 agent_id=defn.id or "0",
-                cold_store=self.cold_store, user_id=self._user_id,
+                dialog_history=self.dialog_history, user_id=self._user_id,
                 fact_service=self.fact_service,
             )
         return LongTermMemory(
             self._db, memory_id=defn.id, window_size=self._window_size,
-            agent_id=defn.id, cold_store=self.cold_store,
+            agent_id=defn.id, dialog_history=self.dialog_history,
             user_id=self._user_id, fact_service=self.fact_service,
         )
 

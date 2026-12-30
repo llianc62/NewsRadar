@@ -25,7 +25,7 @@ from web.app import create_app
 from news.crawler import Crawler
 from news.downloader import HostChannelPolicy
 from agent.agent import ensure_default_agent
-from agent.cold_store import ColdStore
+from agent.dialog_history import DialogHistory
 from agent.factory import AgentFactory, load_base_prompt
 from agent.mcp.supervisor import MCPSupervisor
 from agent.redaction import Redactor
@@ -131,7 +131,7 @@ class NewsRadarDaemon:
 
     # ── Agent factory ────────────────────────────────────────────
 
-    def _build_cold_store(self) -> ColdStore:
+    def _build_dialog_history(self) -> DialogHistory:
         storage_cfg = self.config.get("storage") or {}
         resources = storage_cfg.get("resource") or {}
         required = ("endpoint_url", "bucket_name",
@@ -149,10 +149,10 @@ class NewsRadarDaemon:
             enabled=bool(redaction_cfg.get("enabled", True)),
             extra_patterns=redaction_cfg.get("patterns") or [],
         )
-        return ColdStore(
+        return DialogHistory(
             self.db, redactor, blob_storage,
-            outbox_dir=str(agent_cfg.get("cold_outbox_dir")
-                           or "data/agent_cold_outbox"),
+            outbox_dir=str(agent_cfg.get("dialog_history_outbox_dir")
+                           or "data/dialog_history_outbox"),
             blob_threshold_tokens=int(
                 blob_cfg.get("threshold_tokens", 8000)),
             user_id=str(agent_cfg.get("user_id") or "owner"),
@@ -164,10 +164,10 @@ class NewsRadarDaemon:
 
     async def _agent_cleanup_job(self) -> dict:
         factory = getattr(self, "_agent_factory", None)
-        cold_store = getattr(factory, "cold_store", None)
-        if cold_store is None:
+        dialog_history = getattr(factory, "dialog_history", None)
+        if dialog_history is None:
             return {"skipped": True}
-        return await cold_store.cleanup_expired()
+        return await dialog_history.cleanup_expired()
 
     async def _build_agent_factory(self, mcp_cfg: dict, base_prompt: str) -> AgentFactory:
         """构建 AgentFactory 并注册 MCP 工具。
@@ -182,7 +182,7 @@ class NewsRadarDaemon:
         if deprecated:
             print("[Config] deprecated agent compression keys ignored by "
                   f"P2 context: {', '.join(deprecated)}")
-        cold_store = self._build_cold_store()
+        dialog_history = self._build_dialog_history()
         try:
             agent_factory = AgentFactory(
                 agent_cfg["models"],
@@ -196,7 +196,7 @@ class NewsRadarDaemon:
                 compress_target=agent_cfg.get("compress_target", 0.5),
                 min_window=agent_cfg.get("min_window", 2),
                 timezone=self.config["app"]["timezone"],
-                cold_store=cold_store,
+                dialog_history=dialog_history,
                 user_id=str(agent_cfg.get("user_id") or "owner"),
                 facts_config=self.config.get("facts", {}),
                 retrieval_config=self.config.get("retrieval", {}),

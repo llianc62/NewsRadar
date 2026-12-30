@@ -1,4 +1,4 @@
-"""Cold-memory persistence: redaction, blob offload, retry/outbox, TTL, delete."""
+"""Dialog-history persistence: redaction, blob offload, retry/outbox, TTL, delete."""
 
 from __future__ import annotations
 
@@ -20,11 +20,11 @@ logger = logging.getLogger(__name__)
 _PREVIEW_CHARS = 500
 
 
-class ColdStoreError(RuntimeError):
-    """Raised when cold-memory persistence cannot even write the outbox."""
+class DialogHistoryError(RuntimeError):
+    """Raised when dialog-history persistence cannot even write the outbox."""
 
 
-class ColdStore:
+class DialogHistory:
     """Persist redacted turns/messages with blob offload and outbox fallback."""
 
     def __init__(
@@ -33,7 +33,8 @@ class ColdStore:
         redactor: Redactor,
         blob_storage,
         *,
-        outbox_dir: str = "data/agent_cold_outbox",
+        outbox_dir: str = "data/dialog_history_outbox",
+        legacy_outbox_dirs: tuple[str, ...] = ("data/agent_cold_outbox",),
         blob_threshold_tokens: int = 8000,
         user_id: str = "owner",
         retention_message_days: int = 365,
@@ -44,6 +45,8 @@ class ColdStore:
         self._redactor = redactor
         self._blob = blob_storage
         self._outbox_dir = Path(outbox_dir)
+        self._legacy_outbox_dirs = tuple(
+            Path(p) for p in (legacy_outbox_dirs or ()) if str(p) != str(self._outbox_dir))
         self._blob_threshold_tokens = int(blob_threshold_tokens)
         self._user_id = user_id or "owner"
         self._retention_message_days = int(retention_message_days)
@@ -167,7 +170,7 @@ class ColdStore:
                     self._db.set_agent_turn_state, turn_id, "dirty")
             except Exception as exc:  # noqa: BLE001 - best effort
                 logger.warning(
-                    "cold turn dirty mark failed (turn=%s): %s", turn_id, exc)
+                    "dialog-history turn dirty mark failed (turn=%s): %s", turn_id, exc)
         payload = {
             "session_id": session_id,
             "turn_id": turn_id,
@@ -181,23 +184,23 @@ class ColdStore:
             await asyncio.to_thread(self._write_outbox_file, payload)
         except Exception as exc:  # noqa: BLE001 - must surface failure
             logger.error(
-                "cold outbox write failed (session=%s, messages=%d): %s",
+                "dialog-history outbox write failed (session=%s, messages=%d): %s",
                 session_id, len(records), exc)
-            raise ColdStoreError(f"cold outbox write failed: {exc}") from exc
+            raise DialogHistoryError(f"dialog-history outbox write failed: {exc}") from exc
         ctx.turn_id = None
         ctx.turn_user_message_id = None
         observer = getattr(ctx, "observer", None)
         if observer is not None:
             try:
                 await observer.record_event(
-                    ctx, "cold_write_failed",
+                    ctx, "dialog_history_write_failed",
                     detail={"turn_id": turn_id,
                             "message_count": len(records)},
                 )
             except Exception as exc:  # noqa: BLE001 - best effort
-                logger.warning("cold_write_failed event failed: %s", exc)
+                logger.warning("dialog_history_write_failed event failed: %s", exc)
         logger.warning(
-            "cold flush failed, wrote outbox (session=%s, turn=%s, messages=%d): %s",
+            "dialog-history flush failed, wrote outbox (session=%s, turn=%s, messages=%d): %s",
             session_id, turn_id, len(records), error)
 
     # ── lifecycle ───────────────────────────────────────────────────
@@ -217,18 +220,18 @@ class ColdStore:
         try:
             await self.replay_outbox()
         except Exception as exc:  # noqa: BLE001 - never block the turn
-            logger.warning("cold outbox replay failed: %s", exc)
+            logger.warning("dialog-history outbox replay failed: %s", exc)
         agent_id, user_id = self._ctx_ids(ctx)
         record = self._build_record(user_message)
         record["role"] = "user"
         try:
             await self._offload_blobs([record], user_id, session_id)
             turn_id, user_message_id = await self._with_retries(
-                lambda: self._db.begin_cold_turn(
+                lambda: self._db.begin_dialog_turn(
                     session_id, agent_id, user_id, record))
         except Exception as exc:  # noqa: BLE001 - flush will create turn
             logger.warning(
-                "cold begin_turn failed (session=%s): %s", session_id, exc)
+                "dialog-history begin_turn failed (session=%s): %s", session_id, exc)
             return None
         ctx.turn_id = turn_id
         ctx.turn_user_message_id = user_message_id
@@ -251,7 +254,7 @@ class ColdStore:
         try:
             await self._offload_blobs(records, user_id, session_id)
             await self._with_retries(
-                lambda: self._db.save_cold_turn(
+                lambda: self._db.save_dialog_turn(
                     session_id, ctx.turn_id, agent_id, user_id, records))
         except Exception as exc:  # noqa: BLE001 - fallback to outbox
             await self._handle_flush_failure(
@@ -266,9 +269,16 @@ class ColdStore:
             return 0
 
         def _list_files() -> list[Path]:
-            if not self._outbox_dir.is_dir():
-                return []
-            return sorted(self._outbox_dir.glob("*.json"))
+            if self._outbox_dir.is_dir():
+                files = sorted(self._outbox_dir.glob("*.json"))
+                if files:
+                    return files
+            for legacy in self._legacy_outbox_dirs:
+                if legacy.is_dir():
+                    files = sorted(legacy.glob("*.json"))
+                    if files:
+                        return files
+            return []
 
         files = await asyncio.to_thread(_list_files)
         restored = 0
@@ -282,11 +292,11 @@ class ColdStore:
                 agent_id = payload.get("agent_id") or "0"
                 user_id = payload.get("user_id") or self._user_id
                 await self._with_retries(
-                    lambda: self._db.save_cold_turn(
+                    lambda: self._db.save_dialog_turn(
                         session_id, turn_id, agent_id, user_id, records))
             except Exception as exc:  # noqa: BLE001 - keep file for next replay
                 logger.warning(
-                    "cold outbox replay failed (file=%s): %s",
+                    "dialog-history outbox replay failed (file=%s): %s",
                     path.name, exc)
                 continue
             try:
@@ -295,7 +305,7 @@ class ColdStore:
                 pass
             except Exception as exc:  # noqa: BLE001
                 logger.warning(
-                    "cold outbox unlink failed (file=%s): %s",
+                    "dialog-history outbox unlink failed (file=%s): %s",
                     path.name, exc)
                 continue
             restored += 1
@@ -316,18 +326,19 @@ class ColdStore:
         return await asyncio.to_thread(fn)
 
     def _delete_outbox_for_session(self, session_id: int) -> None:
-        if not self._outbox_dir.is_dir():
-            return
-        for path in self._outbox_dir.glob("*.json"):
-            try:
-                payload = json.loads(path.read_text(encoding="utf-8"))
-            except Exception:  # noqa: BLE001
+        for directory in (self._outbox_dir, *self._legacy_outbox_dirs):
+            if not directory.is_dir():
                 continue
-            if str(payload.get("session_id")) == str(session_id):
+            for path in directory.glob("*.json"):
                 try:
-                    path.unlink()
-                except OSError:
-                    pass
+                    payload = json.loads(path.read_text(encoding="utf-8"))
+                except Exception:  # noqa: BLE001
+                    continue
+                if str(payload.get("session_id")) == str(session_id):
+                    try:
+                        path.unlink()
+                    except OSError:
+                        pass
 
     async def delete_session(self, session_id: int) -> None:
         if self._db is None:
@@ -337,7 +348,7 @@ class ColdStore:
                 self._db.get_session_blob_refs, session_id)
         except Exception as exc:  # noqa: BLE001 - still delete rows
             logger.warning(
-                "cold session blob refs failed (session=%s): %s",
+                "dialog-history session blob refs failed (session=%s): %s",
                 session_id, exc)
             refs = []
         for ref in refs:
@@ -345,7 +356,7 @@ class ColdStore:
                 await asyncio.to_thread(self._blob.delete, ref)
             except Exception as exc:  # noqa: BLE001
                 logger.warning(
-                    "cold blob delete failed (ref=%s): %s", ref, exc)
+                    "dialog-history blob delete failed (ref=%s): %s", ref, exc)
         await asyncio.to_thread(
             self._delete_outbox_for_session, session_id)
         return await asyncio.to_thread(
@@ -358,7 +369,7 @@ class ColdStore:
                     "blob_refs": []}
         now = now or datetime.now(timezone.utc)
         result = await asyncio.to_thread(
-            self._db.cleanup_agent_cold_memory,
+            self._db.cleanup_dialog_history,
             now, self._retention_message_days, self._retention_tool_days,
         )
         for ref in (result or {}).get("blob_refs", []):
@@ -366,5 +377,5 @@ class ColdStore:
                 await asyncio.to_thread(self._blob.delete, ref)
             except Exception as exc:  # noqa: BLE001
                 logger.warning(
-                    "cold blob delete failed (ref=%s): %s", ref, exc)
+                    "dialog-history blob delete failed (ref=%s): %s", ref, exc)
         return result or {}

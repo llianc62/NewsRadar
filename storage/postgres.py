@@ -1453,7 +1453,7 @@ class PostgreSQL:
     _TURN_STATES = ("running", "completed", "interrupted", "error", "dirty")
 
     @staticmethod
-    def _insert_cold_message(cur, session_id: int, turn_id: int,
+    def _insert_dialog_message(cur, session_id: int, turn_id: int,
                              rec: dict, agent_id: str,
                              user_id: str) -> tuple[int, str]:
         role = rec.get("role", "user")
@@ -1523,7 +1523,7 @@ class PostgreSQL:
         finally:
             self._pool.putconn(conn)
 
-    def begin_cold_turn(self, session_id: int, agent_id: str,
+    def begin_dialog_turn(self, session_id: int, agent_id: str,
                         user_id: str, record: dict) -> tuple[int, int]:
         """Create a running turn + persist its redacted user row atomically.
 
@@ -1542,7 +1542,7 @@ class PostgreSQL:
                     (session_id, user_id, agent_id),
                 )
                 turn_id = cur.fetchone()[0]
-                message_id, content = self._insert_cold_message(
+                message_id, content = self._insert_dialog_message(
                     cur, session_id, turn_id, rec, agent_id, user_id)
                 cur.execute(
                     """UPDATE agent_turns
@@ -1566,14 +1566,14 @@ class PostgreSQL:
                     )
             return turn_id, message_id
 
-    def save_cold_turn(self, session_id: int, turn_id: int | None,
+    def save_dialog_turn(self, session_id: int, turn_id: int | None,
                        agent_id: str, user_id: str,
                        records: list[dict]) -> tuple[int, list[int]]:
         """Persist a turn's remaining records and mark it completed.
 
         Idempotent per turn: an already-completed ``turn_id`` skips all
         inserts (safe for outbox replay after a lost commit reply). When the
-        turn already has a user row (begin_cold_turn), duplicate user records
+        turn already has a user row (begin_dialog_turn), duplicate user records
         are skipped too.
         """
         with self.get_conn() as conn:
@@ -1609,7 +1609,7 @@ class PostgreSQL:
                             first_user_id is not None
                             or existing_user_id is not None):
                         continue
-                    msg_id, content = self._insert_cold_message(
+                    msg_id, content = self._insert_dialog_message(
                         cur, session_id, turn_id, rec, agent_id, user_id)
                     ids.append(msg_id)
                     if role in ("user", "assistant"):
@@ -1646,7 +1646,7 @@ class PostgreSQL:
                 )
             return turn_id, ids
 
-    def get_cold_messages(
+    def get_dialog_messages(
         self, session_id: int, *, after_id: int | None = None,
         limit: int | None = None, roles: tuple[str, ...] | None = None,
     ) -> list[dict]:
@@ -1727,7 +1727,7 @@ class PostgreSQL:
         return out
 
     @staticmethod
-    def _cold_message_dict(row) -> dict:
+    def _dialog_message_dict(row) -> dict:
         if isinstance(row, dict):
             return dict(row)
         keys = (
@@ -1974,7 +1974,7 @@ class PostgreSQL:
             with conn.cursor() as cur:
                 cur.execute(sql, tuple(params))
                 rows = cur.fetchall() or []
-        return [self._cold_message_dict(r) for r in rows]
+        return [self._dialog_message_dict(r) for r in rows]
 
     def get_context_block_messages(self, block_id: int) -> list[dict]:
         sql = (
@@ -1989,7 +1989,7 @@ class PostgreSQL:
             with conn.cursor() as cur:
                 cur.execute(sql, (block_id,))
                 rows = cur.fetchall() or []
-        return [self._cold_message_dict(r) for r in rows]
+        return [self._dialog_message_dict(r) for r in rows]
 
     def get_turn_messages(self, session_id: int, turn_id: int) -> list[dict]:
         sql = (
@@ -2002,7 +2002,7 @@ class PostgreSQL:
             with conn.cursor() as cur:
                 cur.execute(sql, (session_id, turn_id))
                 rows = cur.fetchall() or []
-        return [self._cold_message_dict(r) for r in rows]
+        return [self._dialog_message_dict(r) for r in rows]
 
     def get_session_blob_refs(self, session_id: int) -> list[str]:
         conn = self._pool.getconn()
@@ -2022,7 +2022,7 @@ class PostgreSQL:
         finally:
             self._pool.putconn(conn)
 
-    def cleanup_agent_cold_memory(self, now: datetime, message_days: int,
+    def cleanup_dialog_history(self, now: datetime, message_days: int,
                                   tool_days: int) -> dict:
         """Delete/clear cold rows past TTL and return affected IDs + blob refs.
 
@@ -2030,7 +2030,7 @@ class PostgreSQL:
         NULL uses ``tool_days`` for tool rows / reasoning and ``message_days``
         for messages / turns; a positive value replaces both defaults;
         ``0`` means forever (never expire). Blob refs are collected before
-        deletion so ColdStore can remove the objects afterwards.
+        deletion so DialogHistory can remove the objects afterwards.
         """
         with self.get_conn() as conn:
             with conn.cursor() as cur:
@@ -2680,7 +2680,7 @@ class PostgreSQL:
                         total += rowcount
         return total
 
-    def search_cold_messages(self, user_id: str,
+    def search_dialog_history(self, user_id: str,
                              session_ids: list[int] | None,
                              query: str, limit: int) -> list[dict]:
         if session_ids is not None and not session_ids:
@@ -2738,13 +2738,13 @@ class PostgreSQL:
                     (session_id, last_message_id),
                 )
 
-    _COLD_RETURN = """id, session_id, turn_id, role, agent_id, user_id,
+    _DIALOG_RETURN = """id, session_id, turn_id, role, agent_id, user_id,
                       model_version, content, content_ref, tool_calls,
                       tool_call_id, tool_name, reasoning, reasoning_ref,
                       token_count, redacted, created_at"""
 
     @staticmethod
-    def _cold_row(r) -> dict:
+    def _dialog_row(r) -> dict:
         return {
             "id": r[0], "session_id": r[1], "turn_id": r[2],
             "role": r[3], "agent_id": r[4], "user_id": r[5],
@@ -2755,7 +2755,7 @@ class PostgreSQL:
             "created_at": r[16].isoformat() if r[16] else None,
         }
 
-    def get_sessions_with_pending_cold_messages(self) -> list[dict]:
+    def get_sessions_with_pending_dialog_messages(self) -> list[dict]:
         with self.get_conn() as conn:
             with conn.cursor() as cur:
                 cur.execute(
@@ -2778,38 +2778,38 @@ class PostgreSQL:
             for r in rows
         ]
 
-    def get_cold_messages_since(self, session_id: int, last_message_id: int,
+    def get_dialog_messages_since(self, session_id: int, last_message_id: int,
                                 limit: int = 200) -> list[dict]:
         with self.get_conn() as conn:
             with conn.cursor() as cur:
                 cur.execute(
-                    f"""SELECT {self._COLD_RETURN}
+                    f"""SELECT {self._DIALOG_RETURN}
                         FROM agent_messages
                         WHERE session_id = %s AND id > %s
                         ORDER BY id ASC LIMIT %s""",
                     (session_id, last_message_id, limit),
                 )
                 rows = cur.fetchall() or []
-        return [self._cold_row(r) for r in rows]
+        return [self._dialog_row(r) for r in rows]
 
-    def get_cold_messages_by_ids(self, ids: list[int]) -> list[dict]:
+    def get_dialog_messages_by_ids(self, ids: list[int]) -> list[dict]:
         if not ids:
             return []
         with self.get_conn() as conn:
             with conn.cursor() as cur:
                 cur.execute(
-                    f"""SELECT {self._COLD_RETURN}
+                    f"""SELECT {self._DIALOG_RETURN}
                         FROM agent_messages
                         WHERE id = ANY(%s) ORDER BY id ASC""",
                     (list(ids),),
                 )
                 rows = cur.fetchall() or []
-        return [self._cold_row(r) for r in rows]
+        return [self._dialog_row(r) for r in rows]
 
-    def get_cold_messages_between(self, session_id: int, start_id: int,
+    def get_dialog_messages_between(self, session_id: int, start_id: int,
                                   end_id: int,
                                   limit: int | None = None) -> list[dict]:
-        sql = f"""SELECT {self._COLD_RETURN}
+        sql = f"""SELECT {self._DIALOG_RETURN}
                   FROM agent_messages
                   WHERE session_id = %s AND id BETWEEN %s AND %s
                   ORDER BY id ASC"""
@@ -2821,7 +2821,7 @@ class PostgreSQL:
             with conn.cursor() as cur:
                 cur.execute(sql, tuple(params))
                 rows = cur.fetchall() or []
-        return [self._cold_row(r) for r in rows]
+        return [self._dialog_row(r) for r in rows]
 
     def get_session_acl_row(self, session_id: int) -> dict | None:
         with self.get_conn() as conn:

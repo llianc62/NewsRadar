@@ -442,7 +442,7 @@ async def test_main_session_role_switch_survives_next_message():
     assert sess.current_agent is factory.built[0], "回复者必须是角色实例"
     assert factory.default_agent.chat_calls == [], "常驻助手不得被调用"
     assert factory.built[0].chat_calls == [("hi", "7", "quick")]
-    assert db.saved == []          # user 行由 executor/ColdStore 负责
+    assert db.saved == []          # user 行由 executor/DialogHistory 负责
 
 
 @pytest.mark.asyncio
@@ -463,41 +463,41 @@ async def test_start_chat_realigns_only_default_slot():
 
 
 @pytest.mark.asyncio
-async def test_completed_web_turn_cold_store_persists_user_row(tmp_path):
-    """完成的 web 轮通过 ColdStore.flush_turn 写入 user 行（session/agent id 正确）。"""
-    from agent.cold_store import ColdStore
+async def test_completed_web_turn_dialog_history_persists_user_row(tmp_path):
+    """完成的 web 轮通过 DialogHistory.flush_turn 写入 user 行（session/agent id 正确）。"""
+    from agent.dialog_history import DialogHistory
     from agent.data import Context, Message
     from agent.memory import ShortTermMemory
     from agent.redaction import Redactor
 
-    class _ColdDB:
+    class _DialogDB:
         def __init__(self):
             self.calls = []
 
-        def begin_cold_turn(self, session_id, agent_id, user_id, record):
+        def begin_dialog_turn(self, session_id, agent_id, user_id, record):
             self.calls.append(("begin", session_id, agent_id, user_id, record))
             return 5, 501
 
-        def save_cold_turn(self, session_id, turn_id, agent_id, user_id, records):
+        def save_dialog_turn(self, session_id, turn_id, agent_id, user_id, records):
             self.calls.append(("save", session_id, turn_id, agent_id, user_id, records))
             return turn_id, list(range(len(records)))
 
-    class _ColdBlob:
+    class _DialogBlob:
         def save(self, data, path, content_type=""):
             return path
 
         def delete(self, path):
             return True
 
-    class _ColdAgent(FakeAgent):
+    class _DialogAgent(FakeAgent):
         def __init__(self, cold_db, agent_id):
-            super().__init__("cold-reply")
-            self._cold_db = cold_db
+            super().__init__("dialog-reply")
+            self._dialog_db = cold_db
             self._agent_id = agent_id
-            store = ColdStore(cold_db, Redactor(), _ColdBlob(),
+            store = DialogHistory(cold_db, Redactor(), _DialogBlob(),
                               outbox_dir=str(tmp_path))
             self._memory = ShortTermMemory(
-                cold_db, agent_id=agent_id, cold_store=store, user_id="owner")
+                cold_db, agent_id=agent_id, dialog_history=store, user_id="owner")
 
         async def chat_stream(self, message, *, session_id, model_name):
             ctx = Context(session_id=session_id, agent_id=self._agent_id,
@@ -510,10 +510,10 @@ async def test_completed_web_turn_cold_store_persists_user_row(tmp_path):
                 yield token
 
     db = FakeDB()
-    cold_db = _ColdDB()
+    cold_db = _DialogDB()
     factory = FakeFactory()
     _wire_default(factory, db)
-    factory.default_agent = _ColdAgent(cold_db, web_agent.DEFAULT_ASSISTANT_ID)
+    factory.default_agent = _DialogAgent(cold_db, web_agent.DEFAULT_ASSISTANT_ID)
     state = _state(db, factory)
     sess = get_session(7, db=db)
 

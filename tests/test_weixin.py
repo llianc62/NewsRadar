@@ -279,7 +279,7 @@ def test_message_routes_to_newsradar_agent_and_sends_reply(tmp_path: Path):
         assert channel.client.sent == [
             {"recipient": OWNER, "text": "reply:默认助手", "context_token": "ctx"}
         ]
-        # 接口层不再直接落库 user；user 行由 executor/ColdStore 按 turn 写入
+        # 接口层不再直接落库 user；user 行由 executor/DialogHistory 按 turn 写入
         assert db.saved == []
         assert factory.agents[DEFAULT_ASSISTANT_ID].chat_calls == [
             ("最近有什么热点", "17", "quick")]

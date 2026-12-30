@@ -58,10 +58,10 @@ class FakeDB:
                    for r in self.messages.get(s["session_id"], []))
         ]
 
-    def get_sessions_with_pending_cold_messages(self):
+    def get_sessions_with_pending_dialog_messages(self):
         return self.pending()
 
-    def get_cold_messages_since(self, session_id, after_id, limit):
+    def get_dialog_messages_since(self, session_id, after_id, limit):
         self.since_calls.append((session_id, after_id, limit))
         rows = [r for r in self.messages.get(session_id, [])
                 if r["id"] > after_id]
@@ -442,7 +442,7 @@ async def test_extraction_indexes_message_chunks_with_tool_blob_and_redaction():
         def get_bytes(self, ref):
             return self.data[ref]
 
-    class FakeColdStore:
+    class FakeDialogHistory:
         def __init__(self):
             self._blob = FakeBlob({
                 "blob/1": "完整正文 13800138000 热点内容".encode("utf-8"),
@@ -455,7 +455,7 @@ async def test_extraction_indexes_message_chunks_with_tool_blob_and_redaction():
     ])
     db = FakeDB(sessions=sessions, messages=messages,
                 definitions=[FakeDefn("a1", "巴菲特")])
-    retrieval = RetrievalService(db, cold_store=FakeColdStore())
+    retrieval = RetrievalService(db, dialog_history=FakeDialogHistory())
     n = await extract_new_memories(
         db, {}, llm_chat=make_llm(
             summary_reply("a1", "会话小结 热点", ("__user__", "用户偏好"))),
@@ -690,7 +690,7 @@ async def test_cancelling_trigger_propagates_and_leaves_waited_task_alive():
 @pytest.mark.asyncio
 async def test_db_failure_logged_not_raised(caplog):
     class BoomDB(FakeDB):
-        def get_sessions_with_pending_cold_messages(self):
+        def get_sessions_with_pending_dialog_messages(self):
             raise RuntimeError("db down")
 
     extractor = MemoryExtractor(BoomDB(), {}, llm_chat=make_llm("{}"))

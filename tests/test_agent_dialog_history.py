@@ -1,11 +1,11 @@
-"""ColdStore: redaction, blob offload, retry/outbox, replay, TTL and delete."""
+"""DialogHistory: redaction, blob offload, retry/outbox, replay, TTL and delete."""
 import datetime
 import json
 from pathlib import Path
 
 import pytest
 
-from agent.cold_store import ColdStore, ColdStoreError
+from agent.dialog_history import DialogHistory, DialogHistoryError
 from agent.data import Context, Message, ToolResult
 from agent.redaction import Redactor
 
@@ -48,7 +48,7 @@ class FakeDB:
         self.cleanup_calls = []
         self.reconciled = 2
 
-    def begin_cold_turn(self, session_id, agent_id, user_id, record):
+    def begin_dialog_turn(self, session_id, agent_id, user_id, record):
         self.turns.append((session_id, agent_id, user_id))
         turn_id = 10 + len(self.turns)
         msg_id = 500 + turn_id
@@ -60,7 +60,7 @@ class FakeDB:
         self.turn_users[turn_id] = msg_id
         return turn_id, msg_id
 
-    def save_cold_turn(self, session_id, turn_id, agent_id, user_id, records):
+    def save_dialog_turn(self, session_id, turn_id, agent_id, user_id, records):
         self.save_attempts += 1
         self.save_calls.append((session_id, turn_id, agent_id, user_id,
                                 [r.get("role") for r in records]))
@@ -98,7 +98,7 @@ class FakeDB:
         self.deleted_sessions.append(session_id)
         return True
 
-    def cleanup_agent_cold_memory(self, now, message_days, tool_days):
+    def cleanup_dialog_history(self, now, message_days, tool_days):
         self.cleanup_calls.append((now, message_days, tool_days))
         return self.cleanup_result
 
@@ -126,7 +126,7 @@ def fake_blob():
 
 @pytest.mark.asyncio
 async def test_flush_persists_full_tool_result_and_reasoning(fake_db, fake_blob, tmp_path):
-    store = ColdStore(
+    store = DialogHistory(
         fake_db, Redactor(), fake_blob,
         outbox_dir=str(tmp_path), blob_threshold_tokens=1000,
         retry_delays=(0, 0),
@@ -147,7 +147,7 @@ async def test_flush_persists_full_tool_result_and_reasoning(fake_db, fake_blob,
 
 @pytest.mark.asyncio
 async def test_flush_redacts_content_tool_calls_reasoning_and_blob(fake_db, fake_blob, tmp_path):
-    store = ColdStore(
+    store = DialogHistory(
         fake_db, Redactor(), fake_blob,
         outbox_dir=str(tmp_path), blob_threshold_tokens=10,
         retry_delays=(0, 0),
@@ -173,7 +173,7 @@ async def test_flush_redacts_content_tool_calls_reasoning_and_blob(fake_db, fake
 async def test_flush_retries_then_writes_redacted_outbox(fake_db, fake_blob, tmp_path):
     fake_db.fail_save_times = 3
     observer = FakeObserver()
-    store = ColdStore(
+    store = DialogHistory(
         fake_db, Redactor(), fake_blob,
         outbox_dir=str(tmp_path), retry_delays=(0, 0),
     )
@@ -187,7 +187,7 @@ async def test_flush_retries_then_writes_redacted_outbox(fake_db, fake_blob, tmp
     assert "[REDACTED:PHONE]" in files[0].read_text()
     assert fake_db.dirty_turns == [7]
     assert fake_db.records == []
-    assert observer.events[0][0] == "cold_write_failed"
+    assert observer.events[0][0] == "dialog_history_write_failed"
     assert observer.events[0][1]["detail"]["message_count"] == 1
     assert ctx.turn_id is None
 
@@ -195,7 +195,7 @@ async def test_flush_retries_then_writes_redacted_outbox(fake_db, fake_blob, tmp
 @pytest.mark.asyncio
 async def test_flush_retries_once_then_succeeds(fake_db, fake_blob, tmp_path):
     fake_db.fail_save_times = 1
-    store = ColdStore(
+    store = DialogHistory(
         fake_db, Redactor(), fake_blob,
         outbox_dir=str(tmp_path), retry_delays=(0, 0),
     )
@@ -210,7 +210,7 @@ async def test_flush_retries_once_then_succeeds(fake_db, fake_blob, tmp_path):
 @pytest.mark.asyncio
 async def test_replay_outbox_restores_and_deletes_file(fake_db, fake_blob, tmp_path):
     fake_db.fail_save_times = 3
-    store = ColdStore(
+    store = DialogHistory(
         fake_db, Redactor(), fake_blob,
         outbox_dir=str(tmp_path), retry_delays=(0, 0),
     )
@@ -226,16 +226,16 @@ async def test_replay_outbox_restores_and_deletes_file(fake_db, fake_blob, tmp_p
 
 
 @pytest.mark.asyncio
-async def test_outbox_write_failure_raises_cold_store_error(fake_db, fake_blob, tmp_path):
+async def test_outbox_write_failure_raises_dialog_history_error(fake_db, fake_blob, tmp_path):
     fake_db.fail_save_times = 3
     blocker = tmp_path / "outbox-is-a-file"
     blocker.write_text("x")
-    store = ColdStore(
+    store = DialogHistory(
         fake_db, Redactor(), fake_blob,
         outbox_dir=str(blocker), retry_delays=(0, 0),
     )
     ctx = Context(session_id="1", turn_id=7)
-    with pytest.raises(ColdStoreError):
+    with pytest.raises(DialogHistoryError):
         await store.flush_turn(ctx, [Message(role="user", content="q")])
     assert ctx.turn_id == 7
     assert fake_db.dirty_turns == [7]
@@ -243,7 +243,7 @@ async def test_outbox_write_failure_raises_cold_store_error(fake_db, fake_blob, 
 
 @pytest.mark.asyncio
 async def test_flush_noop_for_persist_false_and_empty(fake_db, fake_blob, tmp_path):
-    store = ColdStore(fake_db, Redactor(), fake_blob, outbox_dir=str(tmp_path))
+    store = DialogHistory(fake_db, Redactor(), fake_blob, outbox_dir=str(tmp_path))
     ephem = Context(session_id="1", persist=False)
     assert await store.flush_turn(ephem, [Message(role="user", content="q")]) == 0
     real = Context(session_id="1", turn_id=7)
@@ -253,7 +253,7 @@ async def test_flush_noop_for_persist_false_and_empty(fake_db, fake_blob, tmp_pa
 
 @pytest.mark.asyncio
 async def test_begin_turn_noop_and_failure_fallback(fake_db, fake_blob, tmp_path):
-    store = ColdStore(fake_db, Redactor(), fake_blob, outbox_dir=str(tmp_path))
+    store = DialogHistory(fake_db, Redactor(), fake_blob, outbox_dir=str(tmp_path))
     ephem = Context(session_id="1", persist=False)
     assert await store.begin_turn(ephem, Message(role="user", content="q")) is None
     assert fake_db.turns == []
@@ -267,7 +267,7 @@ async def test_begin_turn_noop_and_failure_fallback(fake_db, fake_blob, tmp_path
 
     def boom(*a, **k):
         raise RuntimeError("db down")
-    fake_db.begin_cold_turn = boom
+    fake_db.begin_dialog_turn = boom
     ctx = Context(session_id="1")
     assert await store.begin_turn(ctx, Message(role="user", content="q")) is None
     assert ctx.turn_id is None
@@ -275,7 +275,7 @@ async def test_begin_turn_noop_and_failure_fallback(fake_db, fake_blob, tmp_path
 
 @pytest.mark.asyncio
 async def test_begin_turn_persists_redacted_user_row_immediately(fake_db, fake_blob, tmp_path):
-    store = ColdStore(fake_db, Redactor(), fake_blob, outbox_dir=str(tmp_path))
+    store = DialogHistory(fake_db, Redactor(), fake_blob, outbox_dir=str(tmp_path))
     ctx = Context(session_id="1", agent_id="a1", user_id="u1")
     user = Message(role="user", content="call 13800138000")
     turn_id = await store.begin_turn(ctx, user)
@@ -293,7 +293,7 @@ async def test_begin_turn_persists_redacted_user_row_immediately(fake_db, fake_b
 
 @pytest.mark.asyncio
 async def test_normal_finalize_does_not_duplicate_persisted_user(fake_db, fake_blob, tmp_path):
-    store = ColdStore(fake_db, Redactor(), fake_blob, outbox_dir=str(tmp_path))
+    store = DialogHistory(fake_db, Redactor(), fake_blob, outbox_dir=str(tmp_path))
     ctx = Context(session_id="1", agent_id="a1")
     user = Message(role="user", content="q")
     await store.begin_turn(ctx, user)
@@ -308,7 +308,7 @@ async def test_normal_finalize_does_not_duplicate_persisted_user(fake_db, fake_b
 
 @pytest.mark.asyncio
 async def test_outbox_replay_does_not_duplicate_persisted_user(fake_db, fake_blob, tmp_path):
-    store = ColdStore(fake_db, Redactor(), fake_blob,
+    store = DialogHistory(fake_db, Redactor(), fake_blob,
                       outbox_dir=str(tmp_path), retry_delays=(0, 0))
     ctx = Context(session_id="1", agent_id="a1")
     user = Message(role="user", content="q")
@@ -332,12 +332,12 @@ async def test_outbox_replay_does_not_duplicate_persisted_user(fake_db, fake_blo
 
 @pytest.mark.asyncio
 async def test_replay_skips_completed_turn_after_lost_ack(fake_db, fake_blob, tmp_path):
-    store = ColdStore(fake_db, Redactor(), fake_blob, outbox_dir=str(tmp_path))
+    store = DialogHistory(fake_db, Redactor(), fake_blob, outbox_dir=str(tmp_path))
     ctx = Context(session_id="1")
     user = Message(role="user", content="q")
     turn_id = await store.begin_turn(ctx, user)
     assistant_rec = store._build_record(Message(role="assistant", content="a"))
-    fake_db.save_cold_turn(1, turn_id, "0", "owner", [assistant_rec])
+    fake_db.save_dialog_turn(1, turn_id, "0", "owner", [assistant_rec])
     assert [m["role"] for m in fake_db.messages] == ["user", "assistant"]
 
     payload = {
@@ -360,7 +360,7 @@ async def test_cleanup_expired_calls_db_and_deletes_blobs(fake_db, fake_blob, tm
         "cleared_reasoning_message_ids": [2],
         "blob_refs": ["ref1", "ref2"],
     }
-    store = ColdStore(fake_db, Redactor(), fake_blob,
+    store = DialogHistory(fake_db, Redactor(), fake_blob,
                       outbox_dir=str(tmp_path), retention_message_days=30,
                       retention_tool_days=7)
     now = datetime.datetime(2026, 12, 27, tzinfo=datetime.timezone.utc)
@@ -377,7 +377,7 @@ async def test_delete_session_deletes_blob_outbox_and_db(fake_db, fake_blob, tmp
     outbox.mkdir()
     (outbox / "a.json").write_text(json.dumps({"session_id": 7, "records": []}))
     (outbox / "b.json").write_text(json.dumps({"session_id": 8, "records": []}))
-    store = ColdStore(fake_db, Redactor(), fake_blob, outbox_dir=str(outbox))
+    store = DialogHistory(fake_db, Redactor(), fake_blob, outbox_dir=str(outbox))
     await store.delete_session(7)
     assert fake_blob.deleted == ["ref1"]
     assert fake_db.deleted_sessions == [7]
@@ -386,5 +386,56 @@ async def test_delete_session_deletes_blob_outbox_and_db(fake_db, fake_blob, tmp
 
 @pytest.mark.asyncio
 async def test_reconcile_interrupted_turns_delegates(fake_db, fake_blob, tmp_path):
-    store = ColdStore(fake_db, Redactor(), fake_blob, outbox_dir=str(tmp_path))
+    store = DialogHistory(fake_db, Redactor(), fake_blob, outbox_dir=str(tmp_path))
     assert await store.reconcile_interrupted_turns() == 2
+
+
+@pytest.mark.asyncio
+async def test_replay_outbox_falls_back_to_legacy_dir_when_new_empty(fake_db, fake_blob, tmp_path):
+    new_dir = tmp_path / "new"
+    legacy_dir = tmp_path / "legacy"
+    legacy_dir.mkdir()
+    payload = {
+        "session_id": 1, "turn_id": None, "agent_id": "0",
+        "user_id": "owner", "created_at": "2026-12-27T00:00:00+00:00",
+        "records": [{
+            "role": "user", "content": "legacy question", "content_ref": None,
+            "tool_calls": None, "tool_call_id": None, "tool_name": None,
+            "reasoning": None, "reasoning_ref": None, "token_count": 1,
+            "redacted": True, "model_version": "",
+        }],
+    }
+    legacy_file = legacy_dir / "old.json"
+    legacy_file.write_text(json.dumps(payload), encoding="utf-8")
+    store = DialogHistory(
+        fake_db, Redactor(), fake_blob, outbox_dir=str(new_dir),
+        legacy_outbox_dirs=(str(legacy_dir),), retry_delays=(0, 0))
+    assert await store.replay_outbox() == 1
+    assert fake_db.records[0]["content"] == "legacy question"
+    assert not legacy_file.exists()
+
+
+@pytest.mark.asyncio
+async def test_replay_outbox_prefers_new_dir_over_legacy(fake_db, fake_blob, tmp_path):
+    new_dir = tmp_path / "new"
+    legacy_dir = tmp_path / "legacy"
+    new_dir.mkdir()
+    legacy_dir.mkdir()
+    rec = {
+        "role": "user", "content": "old", "content_ref": None,
+        "tool_calls": None, "tool_call_id": None, "tool_name": None,
+        "reasoning": None, "reasoning_ref": None, "token_count": 1,
+        "redacted": True, "model_version": "",
+    }
+    payload = {"session_id": 1, "turn_id": None, "agent_id": "0",
+               "user_id": "owner", "records": [rec]}
+    (new_dir / "new.json").write_text(json.dumps(payload), encoding="utf-8")
+    legacy_file = legacy_dir / "old.json"
+    legacy_file.write_text(json.dumps(payload), encoding="utf-8")
+    store = DialogHistory(
+        fake_db, Redactor(), fake_blob, outbox_dir=str(new_dir),
+        legacy_outbox_dirs=(str(legacy_dir),), retry_delays=(0, 0))
+    assert await store.replay_outbox() == 1
+    assert fake_db.records[0]["content"] == "old"
+    assert legacy_file.exists()
+    assert not (new_dir / "new.json").exists()

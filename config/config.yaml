@@ -385,8 +385,8 @@ agent:
   memory_enabled: true
   compression_strategy: window
   default_model: quick
-  user_id: "owner"           # 冷记忆逻辑隔离用户（P0 默认单用户 owner）
-  cold_outbox_dir: "data/agent_cold_outbox"  # 冷记忆写失败本地脱敏 outbox
+  user_id: "owner"           # 对话记录逻辑隔离用户（默认单用户 owner）
+  dialog_history_outbox_dir: "data/dialog_history_outbox"  # 对话记录写失败本地脱敏 outbox
   # 模型配置 - key 为别名(default/quick/deep)，value 为 {protocol, model, base_url, api_key}。
   # env 覆盖：MODELS_<NAME>_MODEL / _BASE_URL / _API_KEY。必填，缺失时 load_config 报错。
   models:
@@ -418,7 +418,7 @@ agent:
       base_url: "https://api.deepseek.com"
       api_key: ""
 
-# 冷记忆大 payload 外置阈值（按 token 估算）与分层 TTL（天；0=永久）。
+# 对话记录大 payload 外置阈值（按 token 估算）与分层 TTL（天；0=永久）。
 blob:
   threshold_tokens: 8000
 retention:

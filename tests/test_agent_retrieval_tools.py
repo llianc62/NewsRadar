@@ -73,13 +73,13 @@ class FakeDB:
                 and (source_kind is None
                      or c.get("source_kind") == source_kind)]
 
-    def search_cold_messages(self, user_id, session_ids, query, limit):
+    def search_dialog_history(self, user_id, session_ids, query, limit):
         return []
 
-    def get_cold_messages_by_ids(self, ids):
+    def get_dialog_messages_by_ids(self, ids):
         return [m for m in self.messages if m["id"] in ids]
 
-    def get_cold_messages(self, sid):
+    def get_dialog_messages(self, sid):
         return [m for m in self.messages if m["session_id"] == sid]
 
     def record_agent_context_event(self, session_id, event, tokens=0,

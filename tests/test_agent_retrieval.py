@@ -126,7 +126,7 @@ class FakeDB:
                     c["embedding_model"] = model
         return len(rows)
 
-    def search_cold_messages(self, user_id, session_ids, query, limit):
+    def search_dialog_history(self, user_id, session_ids, query, limit):
         return [
             m for m in self.messages
             if m["user_id"] == user_id and m["session_id"] in session_ids
@@ -138,11 +138,11 @@ class FakeDB:
         self.chunks.extend(chunks)
         return len(chunks)
 
-    def get_cold_messages_by_ids(self, ids):
+    def get_dialog_messages_by_ids(self, ids):
         wanted = set(ids)
         return [m for m in self.messages if m["id"] in wanted]
 
-    def get_cold_messages(self, sid):
+    def get_dialog_messages(self, sid):
         return sorted(
             [m for m in self.messages if m["session_id"] == sid],
             key=lambda m: m["id"])
