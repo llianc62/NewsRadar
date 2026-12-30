@@ -42,6 +42,16 @@ class TestCctvParser:
         )
         assert CctvParser().parse(html) is None
 
+    def test_no_contentdate_short_page_fallback_keeps_50_threshold(self):
+        """无 contentdate 走整页兜底时，20–49 字文本仍判空（不放宽整页路径）。"""
+        body = "这是一段二十到四十九字的整页普通文本用于确保整页兜底阈值仍是五十。"
+        assert 20 <= len(body) < 50
+        html = (
+            "<html><head><title>无正文变量</title></head><body>"
+            f"<article><p>{body}</p></article></body></html>"
+        )
+        assert CctvParser().parse(html) is None
+
     def test_extract_contentdate_from_script(self):
         """Content in var contentdate = '...' should be extracted."""
         content_parts = "".join(
