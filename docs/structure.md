@@ -81,4 +81,4 @@ NewsRadar/
    ```
 3. 在 `tests/parser_sites/` 添加真实 HTML fixture 测试
 
-详见 [docs/parser.md](docs/parser.md)。
+详见 [docs/parser.md](parser.md)。
