@@ -658,3 +658,32 @@ async def test_search_ephemeral_never_embeds_or_backfills():
     assert result["error"] == "unavailable"
     assert emb.calls == []
     assert db.semantic_calls == []
+
+
+class _RetrievalObserver:
+    def __init__(self):
+        self.events = []
+
+    async def record_event(self, ctx, event, **kwargs):
+        self.events.append((ctx, event, kwargs))
+
+
+@pytest.mark.asyncio
+async def test_backfill_embeddings_records_observer_event():
+    db = FakeDB(backfill_chunks=[
+        {"chunk_id": "c1", "content": "热点一", "embedding": None},
+        {"chunk_id": "c2", "content": "热点二", "embedding": None},
+    ])
+    emb = FakeEmbedding()
+    obs = _RetrievalObserver()
+    svc = RetrievalService(db, embedding=emb, backfill_batch_size=2,
+                           observer=obs)
+    result = await svc.backfill_embeddings()
+    assert result["updated"] == 2
+    events = [e for e in obs.events if e[1] == "embedding_backfill"]
+    assert len(events) == 1
+    kw = events[0][2]
+    assert kw["detail"]["processed"] == 2
+    assert kw["detail"]["updated"] == 2
+    assert kw["detail"]["failed"] == 0
+    assert kw["latency_ms"] >= 0

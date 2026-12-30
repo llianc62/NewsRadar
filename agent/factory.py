@@ -34,7 +34,7 @@ from .memory import (
 )
 from .model_hub import ModelHub
 from .data import AgentDefinition, _chunk_text, current_ctx
-from .observability import UsageObserver, extract_usage
+from .observability import LLMReply, UsageObserver, extract_usage
 from .tools import Registry
 from .tools.tools import setup_builtin_tools
 
@@ -297,6 +297,7 @@ class AgentFactory:
             interval_hours=int(self._facts_cfg.get(
                 "consolidate_interval_hours", 24)),
             llm_chat=_make_llm_chat(models_config),
+            observer=self._observer,
         )
         self.retrieval_service = RetrievalService(
             db, embedding=self._retrieval_embedding,
@@ -313,6 +314,7 @@ class AgentFactory:
             top_k=int(self._retrieval_cfg.get("top_k", 5)),
             backfill_batch_size=int(self._retrieval_cfg.get(
                 "backfill_batch_size", 32)),
+            observer=self._observer,
         )
         self._register_retrieval_tools()
         # web 层经 app.state.agent_factory.memory_extractor 消费
@@ -323,6 +325,7 @@ class AgentFactory:
             interval_minutes=int(self._extraction_cfg.get(
                 "interval_minutes", 5)),
             user_id=self._user_id,
+            observer=self._observer,
         )
         # 默认助手常驻包活（daemon 启动 ensure_default_agent 后挂载）：
         # web/微信/推送三端都持有 factory，经这三个属性共享——单一事实源
@@ -646,7 +649,9 @@ def _make_llm_chat(models_config: dict):
 
     async def chat(messages: list[dict]) -> str:
         ai = await hub.get("default").chat(messages=messages)
-        return _chunk_text(ai)
+        return LLMReply(
+            _chunk_text(ai), usage=extract_usage(ai),
+            model=hub.get_model_version("default") or "default")
 
     return chat
 

@@ -43,13 +43,15 @@ class FactService:
     """Owns fact validation, versioned writes, injection and consolidation."""
 
     def __init__(self, db, max_tokens: int = 3000, conflict_threshold: int = 3,
-                 interval_hours: int = 24, llm_chat=None, redactor=None):
+                 interval_hours: int = 24, llm_chat=None, redactor=None,
+                 observer=None):
         self._db = db
         self._max_tokens = max(1, int(max_tokens))
         self._conflict_threshold = max(1, int(conflict_threshold))
         self._interval_hours = max(1, int(interval_hours))
         self._llm_chat = llm_chat
         self.redactor = redactor or Redactor()
+        self._observer = observer
 
     @staticmethod
     def _scopes(agent_id: str) -> list[str]:
@@ -210,15 +212,47 @@ class FactService:
         except Exception as e:  # noqa: BLE001
             logger.warning("fact consolidation deadletter failed: %s", e)
 
-    def _record_event(self, user_id: str, scope: str, detail: dict) -> None:
+    async def _record_event(self, user_id: str, scope: str, detail: dict,
+                            *, tokens: int = 0, latency_ms: int = 0) -> None:
+        payload = {"scope": scope, **detail}
+        if self._observer is not None:
+            try:
+                ctx = Context(session_id="", user_id=user_id or "owner",
+                              agent_id=str(scope or "0"), persist=True,
+                              observer=self._observer)
+                await self._observer.record_event(
+                    ctx, "fact_consolidate", tokens=tokens,
+                    latency_ms=latency_ms, detail=payload)
+            except Exception as e:  # noqa: BLE001
+                logger.warning("fact consolidate event failed: %s", e)
+            return
         try:
             self._db.record_agent_context_event(
-                "", "fact_consolidate", detail={"scope": scope, **detail},
-                user_id=user_id)
+                "", "fact_consolidate", tokens=tokens,
+                latency_ms=latency_ms, detail=payload,
+                user_id=user_id, agent_id=str(scope or "0"))
         except Exception as e:  # noqa: BLE001
             logger.warning("fact consolidate event failed: %s", e)
 
+    async def _record_usage(self, user_id: str, reply, started: float) -> None:
+        if self._observer is None:
+            return
+        usage = getattr(reply, "usage", None)
+        if not usage:
+            return
+        try:
+            ctx = Context(session_id="", user_id=user_id or "owner",
+                          persist=True, observer=self._observer)
+            await self._observer.record_usage(
+                ctx, purpose="consolidate",
+                model=str(getattr(reply, "model", "") or "default"),
+                usage=usage,
+                latency_ms=int((time.monotonic() - started) * 1000))
+        except Exception as e:  # noqa: BLE001
+            logger.warning("fact consolidate usage failed: %s", e)
+
     async def consolidate(self, user_id: str, scope: str) -> dict:
+        started = time.monotonic()
         facts = await asyncio.to_thread(
             self._db.list_active_facts, user_id, [scope])
         active = [f for f in (facts or []) if f.get("status") == "active"]
@@ -227,7 +261,9 @@ class FactService:
                     "deadlettered": False}
         if self._llm_chat is None:
             self._record_deadletter(scope, "no llm_chat configured", 1)
-            self._record_event(user_id, scope, {"applied": 0, "deadlettered": True})
+            await self._record_event(
+                user_id, scope, {"applied": 0, "deadlettered": True},
+                latency_ms=int((time.monotonic() - started) * 1000))
             return {"applied": 0, "conflicts": 0, "fact_ids": [],
                     "deadlettered": True}
         payload = [
@@ -243,21 +279,28 @@ class FactService:
         data = None
         attempts = 0
         reason = ""
+        prompt_tokens = estimate_tokens(json.dumps(messages, ensure_ascii=False))
+        output_tokens = 0
         for attempt in range(2):
             attempts = attempt + 1
+            call_started = time.monotonic()
             try:
                 out = await self._llm_chat(messages)
             except Exception as e:  # noqa: BLE001
                 reason = f"llm error: {e}"
                 continue
+            await self._record_usage(user_id, out, call_started)
+            output_tokens += estimate_tokens(str(out))
             data = _parse_json(out)
             if data is not None:
                 break
             reason = "invalid json"
         if data is None:
             self._record_deadletter(scope, reason or "invalid json", attempts)
-            self._record_event(user_id, scope,
-                               {"applied": 0, "deadlettered": True})
+            await self._record_event(
+                user_id, scope, {"applied": 0, "deadlettered": True},
+                tokens=prompt_tokens + output_tokens,
+                latency_ms=int((time.monotonic() - started) * 1000))
             return {"applied": 0, "conflicts": 0, "fact_ids": [],
                     "deadlettered": True}
         ops_raw = data
@@ -265,8 +308,10 @@ class FactService:
             ops_raw = data.get("operations", data.get("memories", []))
         if not isinstance(ops_raw, list):
             self._record_deadletter(scope, "invalid schema: operations", attempts)
-            self._record_event(user_id, scope,
-                               {"applied": 0, "deadlettered": True})
+            await self._record_event(
+                user_id, scope, {"applied": 0, "deadlettered": True},
+                tokens=prompt_tokens + output_tokens,
+                latency_ms=int((time.monotonic() - started) * 1000))
             return {"applied": 0, "conflicts": 0, "fact_ids": [],
                     "deadlettered": True}
         by_id = {str(f["fact_id"]): f for f in active}
@@ -299,8 +344,10 @@ class FactService:
                     continue
                 valid.append({"op": "supersede", "fact_id": fid, **base})
         if not valid:
-            self._record_event(user_id, scope,
-                               {"applied": 0, "deadlettered": False})
+            await self._record_event(
+                user_id, scope, {"applied": 0, "deadlettered": False},
+                tokens=prompt_tokens + output_tokens,
+                latency_ms=int((time.monotonic() - started) * 1000))
             return {"applied": 0, "conflicts": 0, "fact_ids": [],
                     "deadlettered": False}
         try:
@@ -308,13 +355,17 @@ class FactService:
                 self._db.apply_fact_operations, user_id, valid)
         except Exception as e:  # noqa: BLE001
             self._record_deadletter(scope, f"apply failed: {e}", attempts)
-            self._record_event(user_id, scope,
-                               {"applied": 0, "deadlettered": True})
+            await self._record_event(
+                user_id, scope, {"applied": 0, "deadlettered": True},
+                tokens=prompt_tokens + output_tokens,
+                latency_ms=int((time.monotonic() - started) * 1000))
             return {"applied": 0, "conflicts": 0, "fact_ids": [],
                     "deadlettered": True}
         applied = int(res.get("applied", len(valid)))
-        self._record_event(user_id, scope,
-                           {"applied": applied, "deadlettered": False})
+        await self._record_event(
+            user_id, scope, {"applied": applied, "deadlettered": False},
+            tokens=prompt_tokens + output_tokens,
+            latency_ms=int((time.monotonic() - started) * 1000))
         return {"applied": applied,
                 "conflicts": int(res.get("conflicts", 0)),
                 "fact_ids": list(res.get("fact_ids") or []),

@@ -792,3 +792,83 @@ async def test_replay_deadletters_consolidate():
     assert await extractor.replay_deadletters() == 1
     assert facts.calls == [("owner", "__user__")]
     assert db.replayed == [9]
+
+
+class _RecordingObserver:
+    def __init__(self):
+        self.events = []
+        self.usage = []
+
+    async def record_event(self, ctx, event, **kwargs):
+        self.events.append((ctx, event, kwargs))
+
+    async def record_usage(self, ctx, **kwargs):
+        self.usage.append((ctx, kwargs))
+
+
+@pytest.mark.asyncio
+async def test_extraction_observer_records_event_and_usage():
+    from agent.observability import LLMReply
+
+    sessions, messages = one_session(sid=66)
+    db = FakeDB(sessions=sessions, messages=messages)
+    obs = _RecordingObserver()
+    reply = LLMReply(
+        json.dumps({
+            "memories": [{"op": "add", "scope": "__user__",
+                          "content": "事实", "source_message_ids": [1]}],
+            "session_summary": {"scope": "__user__", "content": "小结"},
+        }),
+        usage={"prompt_tokens": 11, "completion_tokens": 5,
+               "cached_tokens": 2},
+        model="extract-model",
+    )
+    n = await extract_new_memories(db, {}, llm_chat=make_llm(reply),
+                                   observer=obs)
+    assert n == 2
+    assert obs.usage
+    ctx, kwargs = obs.usage[0]
+    assert kwargs["purpose"] == "extract"
+    assert kwargs["model"] == "extract-model"
+    assert kwargs["usage"]["prompt_tokens"] == 11
+    assert ctx.session_id == "66"
+
+    events = [e for e in obs.events if e[1] == "extraction"]
+    assert len(events) == 1
+    kw = events[0][2]
+    detail = kw["detail"]
+    assert detail["session_id"] == 66 and detail["cursor"] == 4
+    assert detail["message_count"] == 4
+    assert detail["facts_applied"] == 1
+    assert detail["chunks_inserted"] >= 1
+    assert detail["error"] is None
+    assert kw["latency_ms"] >= 0
+
+
+@pytest.mark.asyncio
+async def test_extraction_observer_records_error_event():
+    sessions, messages = one_session(sid=67)
+    db = FakeDB(sessions=sessions, messages=messages)
+    obs = _RecordingObserver()
+
+    async def boom(messages_):
+        raise RuntimeError("llm down")
+
+    n = await extract_new_memories(db, {}, llm_chat=boom, observer=obs)
+    assert n == 0
+    events = [e for e in obs.events if e[1] == "extraction"]
+    assert events and "llm down" in events[0][2]["detail"]["error"]
+    assert events[0][2]["detail"]["facts_applied"] == 0
+    assert events[0][2]["detail"]["chunks_inserted"] == 0
+
+
+@pytest.mark.asyncio
+async def test_memory_extractor_passes_observer_to_extraction():
+    sessions, messages = one_session(sid=68)
+    db = FakeDB(sessions=sessions, messages=messages)
+    obs = _RecordingObserver()
+    extractor = MemoryExtractor(
+        db, {}, llm_chat=make_llm(json.dumps({"memories": []})),
+        observer=obs)
+    await extractor.poke("open", 68)
+    assert [e[1] for e in obs.events if e[1] == "extraction"]

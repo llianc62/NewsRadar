@@ -6,11 +6,13 @@ import asyncio
 import json
 import logging
 import math
+import time
 import uuid
 from datetime import datetime, timezone
 
 import jieba
 
+from .data import Context
 from .observability import estimate_tokens
 from .redaction import Redactor
 
@@ -53,7 +55,8 @@ class RetrievalService:
                  dialog_history=None,
                  rrf_k: int = 60,
                  top_k: int = 5,
-                 backfill_batch_size: int = 32):
+                 backfill_batch_size: int = 32,
+                 observer=None):
          self._db = db
          self._redactor = redactor or Redactor()
          self._embedding = embedding
@@ -65,6 +68,7 @@ class RetrievalService:
          self.rrf_k = max(1, int(rrf_k))
          self.top_k = max(1, int(top_k))
          self.backfill_batch_size = max(1, int(backfill_batch_size))
+         self._observer = observer
 
     # ── text helpers ────────────────────────────────────────────────
 
@@ -627,7 +631,21 @@ class RetrievalService:
         return {"hits": hits, "text": "\n".join(lines),
                 "sessions": sessions}
 
+    async def _record_backfill_event(self, detail: dict,
+                                     latency_ms: int) -> None:
+        if self._observer is None:
+            return
+        try:
+            ctx = Context(session_id="", user_id="owner", agent_id="0",
+                          persist=True, observer=self._observer)
+            await self._observer.record_event(
+                ctx, "embedding_backfill", tokens=0,
+                latency_ms=latency_ms, detail=detail)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("embedding backfill event failed: %s", e)
+
     async def backfill_embeddings(self, limit: int | None = None) -> dict:
+        started = time.monotonic()
         skipped = {"processed": 0, "updated": 0, "failed": 0, "skipped": True}
         if self._embedding is None:
             return skipped
@@ -643,6 +661,10 @@ class RetrievalService:
             rows = await asyncio.to_thread(fetch_fn, fetch_n)
         except Exception as e:  # noqa: BLE001 - non-fatal backfill
             logger.warning("retrieval embedding backfill fetch failed: %s", e)
+            await self._record_backfill_event(
+                {"processed": 0, "updated": 0, "failed": 0,
+                 "error": str(e)},
+                int((time.monotonic() - started) * 1000))
             return {"processed": 0, "updated": 0, "failed": 0,
                     "skipped": False}
         rows = [
@@ -702,6 +724,9 @@ class RetrievalService:
                 applied = len(valid_rows)
             updated += applied
             failed += len(valid_rows) - applied
+        await self._record_backfill_event(
+            {"processed": processed, "updated": updated, "failed": failed},
+            int((time.monotonic() - started) * 1000))
         return {"processed": processed, "updated": updated,
                 "failed": failed, "skipped": False}
 

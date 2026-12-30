@@ -16,6 +16,17 @@ from .data import Context, _render_turn, split_turns, turn_text
 logger = logging.getLogger(__name__)
 
 
+class LLMReply(str):
+    """String reply carrying provider usage/model when the client exposes it."""
+
+    def __new__(cls, text: str, *, usage: dict | None = None,
+                model: str = ""):
+        obj = super().__new__(cls, text or "")
+        obj.usage = dict(usage or {})
+        obj.model = str(model or "")
+        return obj
+
+
 def estimate_tokens(text: str | None) -> int:
     """Deterministic estimate: CJK chars = 1 token, other chars = ceil(len/4)."""
     if not text:

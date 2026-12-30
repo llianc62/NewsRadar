@@ -7,6 +7,7 @@ import inspect
 import json
 import logging
 import re
+import time
 from abc import ABC, abstractmethod
 from datetime import datetime
 from typing import Any
@@ -16,6 +17,7 @@ import psycopg2.extras
 from .data import Context, Message, _chunk_text
 from .facts import FactService, USER_SCOPE
 from .model_hub import ModelHub
+from .observability import LLMReply, extract_usage
 from .redaction import Redactor
 from .retrieval import RetrievalService
 
@@ -364,7 +366,9 @@ _EXTRACT_SYSTEM_PROMPT = """你是记忆提炼助手。阅读带消息 ID 的对
 def _make_llm_chat(hub: ModelHub):
     async def chat(messages: list[dict]) -> str:
         ai = await hub.get("default").bind(temperature=0).ainvoke(messages)
-        return _chunk_text(ai)
+        return LLMReply(
+            _chunk_text(ai), usage=extract_usage(ai),
+            model=hub.get_model_version("default") or "default")
     return chat
 
 
@@ -521,20 +525,71 @@ def _parse_summary(data: dict, role_ids_by_name: dict[str, str],
 
 
 async def _ask_llm(llm_chat, messages: list[dict],
-                   max_attempts: int) -> tuple[str, str, int]:
+                   max_attempts: int) -> tuple[str, str, int, list[dict]]:
     last = ""
     attempts = 0
+    usage_records: list[dict] = []
     for i in range(max_attempts):
         attempts += 1
+        started = time.monotonic()
         try:
-            return (await llm_chat(messages) or "").strip(), "", attempts
+            reply = await llm_chat(messages)
+            usage = getattr(reply, "usage", None)
+            if usage:
+                usage_records.append({
+                    "usage": dict(usage),
+                    "model": str(getattr(reply, "model", "") or "default"),
+                    "latency_ms": int((time.monotonic() - started) * 1000),
+                })
+            text = reply if isinstance(reply, str) else str(reply or "")
+            return (text or "").strip(), "", attempts, usage_records
         except Exception as e:  # noqa: BLE001
             last = str(e)
             if i < max_attempts - 1:
                 delay = _LLM_RETRY_DELAYS[min(i, len(_LLM_RETRY_DELAYS) - 1)]
                 if delay:
                     await asyncio.sleep(delay)
-    return "", last or "llm error", attempts
+    return "", last or "llm error", attempts, usage_records
+
+
+async def _record_extract_usage(observer, session_id, user_id,
+                                records: list[dict]) -> None:
+    if observer is None or not records:
+        return
+    ctx = Context(session_id=str(session_id), user_id=user_id or "owner",
+                  persist=True, observer=observer)
+    for rec in records:
+        try:
+            await observer.record_usage(
+                ctx, purpose="extract",
+                model=rec.get("model") or "default",
+                usage=rec.get("usage") or {},
+                latency_ms=int(rec.get("latency_ms") or 0))
+        except Exception as e:  # noqa: BLE001
+            extract_logger.warning("extract usage observation failed: %s", e)
+
+
+async def _record_extraction_event(observer, *, session_id, user_id,
+                                   cursor, message_count, facts_applied,
+                                   chunks_inserted, latency_ms,
+                                   error=None) -> None:
+    if observer is None:
+        return
+    try:
+        ctx = Context(session_id=str(session_id), user_id=user_id or "owner",
+                      persist=True, observer=observer)
+        await observer.record_event(
+            ctx, "extraction", tokens=0, latency_ms=int(latency_ms),
+            detail={
+                "session_id": session_id,
+                "cursor": cursor,
+                "message_count": int(message_count),
+                "facts_applied": int(facts_applied),
+                "chunks_inserted": int(chunks_inserted),
+                "error": error,
+            })
+    except Exception as e:  # noqa: BLE001
+        extract_logger.warning("extraction event observation failed: %s", e)
 
 
 def _record_deadletter(db, kind: str, session_id: int | None, scope: str,
@@ -569,6 +624,7 @@ async def extract_new_memories(
     db, models_config: dict, llm_chat=None, embedding=None, *,
     fact_service: FactService | None = None,
     retrieval_service: RetrievalService | None = None,
+    observer=None,
 ) -> int:
     """按 session 游标提炼对话记录为 canonical facts + 检索索引。"""
     sessions = await asyncio.to_thread(db.get_sessions_with_pending_dialog_messages)
@@ -596,6 +652,7 @@ async def extract_new_memories(
             if not raw_rows:
                 continue
             for batch in _split_batches(raw_rows, role_names):
+                batch_started = time.monotonic()
                 batch_ids = [int(r["id"]) for r in batch]
                 batch_max_id = batch_ids[-1]
                 user_id = str(batch[0].get("user_id") or "owner")
@@ -608,7 +665,8 @@ async def extract_new_memories(
                     {"role": "system", "content": _EXTRACT_SYSTEM_PROMPT},
                     {"role": "user", "content": user_msg},
                 ]
-                out, err, attempts = await _ask_llm(llm_chat, messages, 3)
+                out, err, attempts, usage_records = await _ask_llm(
+                    llm_chat, messages, 3)
                 if err:
                     extract_logger.warning(
                         "memory extract llm failed for session %s: %s",
@@ -619,11 +677,18 @@ async def extract_new_memories(
                     await asyncio.to_thread(
                         db.commit_extraction_progress,
                         session_id, batch_max_id, None)
+                    await _record_extraction_event(
+                        observer, session_id=session_id, user_id=user_id,
+                        cursor=batch_max_id, message_count=len(batch),
+                        facts_applied=0, chunks_inserted=0,
+                        latency_ms=(time.monotonic() - batch_started) * 1000,
+                        error=err)
                     break
                 data = _parse_json(out)
                 if not _schema_ok(data):
-                    out2, err2, attempts2 = await _ask_llm(
+                    out2, err2, attempts2, usage_records2 = await _ask_llm(
                         llm_chat, messages, 1)
+                    usage_records.extend(usage_records2)
                     data2 = _parse_json(out2) if not err2 else None
                     attempts += attempts2
                     if err2 or not _schema_ok(data2):
@@ -636,8 +701,18 @@ async def extract_new_memories(
                         await asyncio.to_thread(
                             db.commit_extraction_progress,
                             session_id, batch_max_id, None)
+                        await _record_extract_usage(
+                            observer, session_id, user_id, usage_records)
+                        await _record_extraction_event(
+                            observer, session_id=session_id, user_id=user_id,
+                            cursor=batch_max_id, message_count=len(batch),
+                            facts_applied=0, chunks_inserted=0,
+                            latency_ms=(time.monotonic() - batch_started) * 1000,
+                            error=reason)
                         break
                     data = data2
+                await _record_extract_usage(
+                    observer, session_id, user_id, usage_records)
 
                 raw_ops = _parse_memory_ops(data, role_ids_by_name, role_ids)
                 summary = _parse_summary(data, role_ids_by_name, role_ids)
@@ -708,14 +783,33 @@ async def extract_new_memories(
                     _record_deadletter(
                         db, "extract", session_id, "", reason, 1,
                         batch_ids[0], batch_max_id)
+                    await _record_extraction_event(
+                        observer, session_id=session_id, user_id=user_id,
+                        cursor=batch_max_id, message_count=len(batch),
+                        facts_applied=0, chunks_inserted=0,
+                        latency_ms=(time.monotonic() - batch_started) * 1000,
+                        error=reason)
                     break
                 applied = 0
+                chunks_inserted = len(chunks)
                 if isinstance(commit_res, dict):
                     applied = int(commit_res.get("applied", 0))
+                    chunks_inserted = int(
+                        commit_res.get("chunks_inserted", chunks_inserted))
+                await _record_extraction_event(
+                    observer, session_id=session_id, user_id=user_id,
+                    cursor=batch_max_id, message_count=len(batch),
+                    facts_applied=applied, chunks_inserted=chunks_inserted,
+                    latency_ms=(time.monotonic() - batch_started) * 1000)
                 total += applied + summary_count
         except Exception as e:  # noqa: BLE001
             extract_logger.warning(
                 "memory extract failed for session %s: %s", session_id, e)
+            await _record_extraction_event(
+                observer, session_id=session_id, user_id="owner",
+                cursor=entry.get("max_id"), message_count=0,
+                facts_applied=0, chunks_inserted=0,
+                latency_ms=0, error=str(e))
             continue
     return total
 
@@ -878,13 +972,15 @@ class MemoryExtractor:
     def __init__(self, db, models_config: dict, embedding=None, llm_chat=None,
                  *, fact_service: FactService | None = None,
                  retrieval_service: RetrievalService | None = None,
-                 interval_minutes: int = 5, user_id: str = "owner"):
+                 interval_minutes: int = 5, user_id: str = "owner",
+                 observer=None):
         self._db = db
         self._models_config = models_config
         self._embedding = embedding
         self._llm_chat = llm_chat
         self._fact_service = fact_service
         self._retrieval_service = retrieval_service
+        self._observer = observer
         self._user_id = user_id or "owner"
         self._interval_minutes = max(1, int(interval_minutes))
         self._lock = asyncio.Lock()
@@ -957,7 +1053,8 @@ class MemoryExtractor:
                             self._db, self._models_config,
                             llm_chat=self._llm_chat, embedding=self._embedding,
                             fact_service=self._fact_service,
-                            retrieval_service=self._retrieval_service)
+                            retrieval_service=self._retrieval_service,
+                            observer=self._observer)
                         await asyncio.to_thread(
                             self._db.mark_deadletter_replayed, row["id"])
                         replayed += 1
@@ -1035,7 +1132,8 @@ class MemoryExtractor:
                         self._db, self._models_config,
                         llm_chat=self._llm_chat, embedding=self._embedding,
                         fact_service=self._fact_service,
-                        retrieval_service=self._retrieval_service)
+                        retrieval_service=self._retrieval_service,
+                        observer=self._observer)
                     after_pending = await asyncio.to_thread(
                         self._db.get_sessions_with_pending_dialog_messages)
                     after = {

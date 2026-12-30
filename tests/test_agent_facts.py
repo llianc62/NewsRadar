@@ -279,3 +279,44 @@ async def test_needs_consolidation_uses_conflict_threshold_and_interval_config()
     db_empty = FakeDB([])
     svc_empty = FactService(db_empty)
     assert await svc_empty.needs_consolidation("owner", "__user__") is False
+
+
+class _FactsObserver:
+    def __init__(self):
+        self.events = []
+        self.usage = []
+
+    async def record_event(self, ctx, event, **kwargs):
+        self.events.append((ctx, event, kwargs))
+
+    async def record_usage(self, ctx, **kwargs):
+        self.usage.append((ctx, kwargs))
+
+
+@pytest.mark.asyncio
+async def test_consolidation_observer_records_usage_and_event_latency_tokens():
+    from agent.observability import LLMReply
+
+    db = FakeDB([_fact("f1", "__user__", "喜欢 A")])
+    obs = _FactsObserver()
+
+    async def llm(messages):
+        return LLMReply(
+            json.dumps({"operations": []}),
+            usage={"prompt_tokens": 7, "completion_tokens": 2,
+                   "cached_tokens": 0},
+            model="cons-model",
+        )
+
+    svc = FactService(db, llm_chat=llm, observer=obs)
+    await svc.consolidate("owner", "__user__")
+    assert obs.usage
+    ctx, kwargs = obs.usage[0]
+    assert kwargs["purpose"] == "consolidate"
+    assert kwargs["model"] == "cons-model"
+    assert kwargs["usage"]["prompt_tokens"] == 7
+    events = [e for e in obs.events if e[1] == "fact_consolidate"]
+    assert events
+    kw = events[0][2]
+    assert kw["latency_ms"] >= 0 and kw["tokens"] > 0
+    assert kw["detail"]["scope"] == "__user__"
