@@ -405,11 +405,17 @@ agent:
       model: deepseek-flash
       base_url: "https://api.deepseek.com"
       api_key: ""
+      context_window_tokens: 1000000  # W_model 物理窗口（仅硬上限）
+      max_output_tokens: 8000         # R_out
+      safety_tokens: 8000             # R_safe
     deep:
       protocol: anthropic
       model: deepseek-v4-pro
       base_url: "https://api.deepseek.com/anthropic"
       api_key: ""
+      context_window_tokens: 1000000  # W_model 物理窗口（仅硬上限）
+      max_output_tokens: 8000         # R_out
+      safety_tokens: 8000             # R_safe
     # 提炼档（analyzer.backend=agent 时必填；env: MODELS_DISTILL_*）。
     # 离线切换零代码改动：BASE_URL 指向 Ollama、MODEL 换 qwen3:4b 即切。
     distill:

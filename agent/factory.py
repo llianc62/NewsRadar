@@ -265,9 +265,17 @@ class AgentFactory:
         self._runner_tasks: list[asyncio.Task] = []
         # P2 layered context: budget, active view, async compactor.
         self._observer = UsageObserver(db)
-        self.budget = BudgetConfig.from_config(
-            {"context": self._context_config,
-             "agent": {"models": self._models_config}})
+        budget_input = {
+            "context": self._context_config,
+            "agent": {"models": self._models_config},
+        }
+        self._budgets: dict[str, BudgetConfig] = {
+            alias: BudgetConfig.from_config(budget_input, alias)
+            for alias in self._models_config
+        }
+        if "default" not in self._budgets:
+            self._budgets["default"] = BudgetConfig.from_config(budget_input)
+        self.budget = self._budgets["default"]
         self.token_counter = TokenCounter()
         self.active_context = ActiveContext(
             db, self.budget, self.token_counter)
@@ -451,6 +459,10 @@ class AgentFactory:
         """工厂持有的全局工具注册表（``tools=None`` 的 agent 共享此引用）。"""
         return self._registry
 
+    def budget_for(self, model_name: str) -> BudgetConfig:
+        """Return the working-context budget for a model alias."""
+        return self._budgets.get(model_name) or self.budget
+
     def build(self, defn: AgentDefinition) -> DefaultAgent:
         """从角色定义构建可运行的 :class:`DefaultAgent`。
 
@@ -495,6 +507,7 @@ class AgentFactory:
             active_context=self.active_context,
             compactor=self.compactor,
             working_budget=self.budget,
+            budgets=self._budgets,
         )
         if defn.tasks:
             from .tasks import AgentTaskRunner

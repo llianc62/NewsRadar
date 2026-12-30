@@ -133,3 +133,40 @@ def test_config_loader_exposes_context_defaults_and_model_window(load_config):
     assert cfg["agent"]["models"]["default"]["context_window_tokens"] == 1000000
     b = BudgetConfig.from_config(cfg)
     assert b.working_budget_tokens == 128000
+
+
+def test_config_yaml_quick_and_deep_have_model_windows_and_reserves():
+    from config import load_config
+
+    models = load_config("config/config.yaml")["agent"]["models"]
+    for alias in ("default", "quick", "deep"):
+        assert models[alias]["context_window_tokens"] == 1_000_000
+        assert models[alias]["max_output_tokens"] == 8000
+        assert models[alias]["safety_tokens"] == 8000
+
+
+def test_factory_budget_for_model_alias_overrides():
+    from unittest.mock import MagicMock
+    from agent.factory import AgentFactory
+    from agent.tools import Registry
+
+    models = {
+        "default": {"protocol": "openai", "model": "m", "api_key": "k",
+                    "context_window_tokens": 1_000_000},
+        "quick": {"protocol": "openai", "model": "q", "api_key": "k",
+                  "context_window_tokens": 512_000},
+        "deep": {"protocol": "openai", "model": "d", "api_key": "k",
+                 "context_window_tokens": 2_000_000,
+                 "budget": {"working_budget_preset": "192k"}},
+    }
+    factory = AgentFactory(
+        models, MagicMock(), Registry(),
+        context_config={"working_budget_preset": "128k"})
+    assert factory.budget_for("default").model_window_tokens == 1_000_000
+    assert factory.budget_for("quick").model_window_tokens == 512_000
+    deep = factory.budget_for("deep")
+    assert deep.model_window_tokens == 2_000_000
+    assert deep.working_budget_tokens == 192_000
+    # unknown alias falls back to default
+    assert factory.budget_for("bogus") is factory.budget_for("default")
+    assert factory.budget_for("default") is factory.budget

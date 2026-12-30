@@ -638,3 +638,150 @@ def test_manual_compact_route_404_and_403():
     client2, _ = _compact_client(row, actor="intruder", factory=Factory())
     assert client2.post("/api/agent/sessions/2/compact").status_code == 403
     assert comp.calls == []
+
+
+# ── P4 per-model budget refresh + pre-call window guard ─────────
+
+
+class _WindowActive:
+    def __init__(self):
+        self.compacted = False
+        self.builds = 0
+
+    async def build_messages(self, ctx):
+        self.builds += 1
+        if self.compacted:
+            return [{"role": "user", "content": "ok"}]
+        return [{"role": "user", "content": "字" * 400}]
+
+
+class _WindowCompactor:
+    def __init__(self, active, compact=True):
+        self.active = active
+        self.compact = compact
+        self.awaited = []
+        self.runs = []
+
+    async def await_pending(self, session_id, timeout=30.0):
+        self.awaited.append(str(session_id))
+        return True
+
+    async def run_compaction(self, session_id, *, user_id="owner",
+                             trigger="auto", current_ctx=None):
+        self.runs.append((str(session_id), user_id, trigger))
+        if self.compact:
+            self.active.compacted = True
+        return {"triggered": True, "error": None}
+
+
+class _CountingClient:
+    def __init__(self):
+        self.chat_calls = 0
+        self.stream_calls = 0
+
+    async def chat(self, messages, tools=None, **kwargs):
+        self.chat_calls += 1
+        return AIMessage(content="answer")
+
+    async def chat_stream(self, messages, tools=None, **kwargs):
+        self.stream_calls += 1
+        yield AIMessageChunk(content="hi")
+
+
+class _CountingBrain:
+    def __init__(self):
+        self.client = _CountingClient()
+
+    def get(self, name):
+        return self.client
+
+    def get_model_version(self, name):
+        return "stub-model"
+
+
+def _tiny_window_budget():
+    base = _budget()
+    return dataclasses.replace(
+        base, working_budget_tokens=100, trigger_tokens=50,
+        target_tokens=40, top_n_max_tokens=20, block_target_tokens=10,
+        block_min_tokens=5, model_window_tokens=200,
+        reserve_output_tokens=50, reserve_safety_tokens=50)
+
+
+@pytest.mark.asyncio
+async def test_ensure_window_awaits_then_compacts_synchronously_and_rebuilds():
+    active = _WindowActive()
+    comp = _WindowCompactor(active, compact=True)
+    wb = _tiny_window_budget()
+    ctx = Context(user_input="q", session_id="94", persist=True,
+                  active_context=active, compactor=comp, working_budget=wb)
+    ex = ReActExecutor(brain=StubBrain(), memory=NullMemory())
+    out = await ex._ensure_window(
+        ctx, [{"role": "user", "content": "字" * 400}])
+    assert out == [{"role": "user", "content": "ok"}]
+    assert comp.awaited == ["94"]
+    assert comp.runs == [("94", "owner", "fallback")]
+
+
+@pytest.mark.asyncio
+async def test_call_llm_refuses_over_window_without_request():
+    active = _WindowActive()
+    comp = _WindowCompactor(active, compact=False)
+    wb = _tiny_window_budget()
+    ctx = Context(user_input="q", session_id="94", persist=True,
+                  active_context=active, compactor=comp, working_budget=wb)
+    brain = _CountingBrain()
+    ex = ReActExecutor(brain=brain, memory=NullMemory())
+    with pytest.raises(Exception) as exc:
+        await ex._call_llm(
+            brain.client, [{"role": "user", "content": "字" * 400}], None, ctx)
+    from agent.executor import ContextWindowError
+    assert isinstance(exc.value, ContextWindowError)
+    assert "窗口" in str(exc.value) or "window" in str(exc.value)
+    assert brain.client.chat_calls == 0
+    assert comp.awaited == ["94"] and len(comp.runs) == 1
+
+
+@pytest.mark.asyncio
+async def test_loop_stream_window_guard_prevents_stream_call():
+    active = _WindowActive()
+    comp = _WindowCompactor(active, compact=False)
+    wb = _tiny_window_budget()
+    ctx = Context(user_input="q", session_id="94", persist=True,
+                  active_context=active, compactor=comp, working_budget=wb)
+    brain = _CountingBrain()
+    ex = ReActExecutor(brain=brain, memory=NullMemory())
+    tokens = []
+    async for token in ex.run_stream(ctx):
+        tokens.append(token)
+    assert brain.client.stream_calls == 0
+    assert any("窗口" in t or "window" in t for t in tokens)
+
+
+@pytest.mark.asyncio
+async def test_agent_refreshes_working_budget_on_model_switch():
+    from unittest.mock import MagicMock
+    from agent.factory import AgentFactory
+
+    models = {
+        "default": {"protocol": "openai", "model": "m", "api_key": "k",
+                    "context_window_tokens": 1_000_000},
+        "quick": {"protocol": "openai", "model": "q", "api_key": "k",
+                  "context_window_tokens": 600_000},
+        "deep": {"protocol": "openai", "model": "d", "api_key": "k",
+                 "context_window_tokens": 2_000_000,
+                 "budget": {"working_budget_preset": "192k"}},
+    }
+    db = MagicMock()
+    db.get_agent_knowledge.return_value = None
+    factory = AgentFactory(models, db, Registry(),
+                           context_config={"working_budget_preset": "128k"})
+    agent = factory.build(
+        __import__("agent.data", fromlist=["AgentDefinition"]).AgentDefinition(
+            id="a1", name="A", system_prompt="s"))
+    ctx = await agent._get_or_create_ctx("q", "1", "quick")
+    assert ctx.working_budget is factory.budget_for("quick")
+    ctx2 = await agent._get_or_create_ctx("q2", "1", "deep")
+    assert ctx2 is ctx
+    assert ctx2.working_budget is factory.budget_for("deep")
+    assert ctx2.max_context_tokens == 192_000

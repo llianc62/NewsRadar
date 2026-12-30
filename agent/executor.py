@@ -45,6 +45,10 @@ MAX_LEN = 24576
 TOOL_RESULT_CAPS: dict[str, int] = {"get_incremental_news": 120_000}
 
 
+class ContextWindowError(RuntimeError):
+    """Raised before an LLM call when the prompt still exceeds the window."""
+
+
 def _tool_calls_to_api(tool_calls: list[dict]) -> list[dict]:
     """将存储格式 ``[{name, args, id}]`` 转为 API 格式 ``[{function: {name, arguments}}]``。
 
@@ -467,7 +471,81 @@ class ReActExecutor(Executor):
                 await self._execute_tool_calls(tool_calls, ctx)
         ctx.step_count = self.max_steps
 
+    @staticmethod
+    def _estimate_prompt_tokens(messages, tool_schemas=None) -> int:
+        from .observability import estimate_tokens
+        total = 0
+        for m in messages or []:
+            if isinstance(m, dict):
+                total += estimate_tokens(m.get("content") or "")
+                total += estimate_tokens(m.get("reasoning_content") or "")
+                tool_calls = m.get("tool_calls")
+            else:
+                total += estimate_tokens(getattr(m, "content", "") or "")
+                total += estimate_tokens(
+                    getattr(m, "reasoning_content", "") or "")
+                tool_calls = getattr(m, "tool_calls", None)
+            if tool_calls:
+                try:
+                    total += estimate_tokens(
+                        json.dumps(tool_calls, ensure_ascii=False))
+                except (TypeError, ValueError):
+                    total += estimate_tokens(str(tool_calls))
+        if tool_schemas:
+            total += estimate_tokens(
+                json.dumps(tool_schemas, ensure_ascii=False))
+        return total
+
+    @staticmethod
+    def _over_window(tokens: int, budget) -> bool:
+        if tokens > int(budget.working_budget_tokens):
+            return True
+        reserves = (int(getattr(budget, "reserve_output_tokens", 0))
+                    + int(getattr(budget, "reserve_safety_tokens", 0)))
+        window = int(getattr(budget, "model_window_tokens", 0))
+        return window > 0 and tokens + reserves > window
+
+    async def _ensure_window(self, ctx: Context, messages: list[dict],
+                             tool_schemas=None) -> list[dict]:
+        """Compact and rebuild before an LLM call; never send over the window."""
+        budget = getattr(ctx, "working_budget", None)
+        if budget is None:
+            return messages
+        tokens = self._estimate_prompt_tokens(messages, tool_schemas)
+        if not self._over_window(tokens, budget):
+            return messages
+        compactor = getattr(ctx, "compactor", None)
+        active = getattr(ctx, "active_context", None)
+        sid = str(getattr(ctx, "session_id", "") or "")
+        if (getattr(ctx, "persist", True) and sid
+                and compactor is not None and active is not None):
+            try:
+                await compactor.await_pending(sid)
+            except Exception as e:  # noqa: BLE001 - guard still re-checks
+                logger.warning("window guard await_pending failed: %s", e)
+            messages = await self._build_llm_messages(ctx)
+            tokens = self._estimate_prompt_tokens(messages, tool_schemas)
+            if self._over_window(tokens, budget):
+                try:
+                    await compactor.run_compaction(
+                        sid,
+                        user_id=str(getattr(ctx, "user_id", "") or "owner"),
+                        trigger="fallback", current_ctx=ctx)
+                except Exception as e:  # noqa: BLE001
+                    logger.warning("window guard compaction failed: %s", e)
+                messages = await self._build_llm_messages(ctx)
+                tokens = self._estimate_prompt_tokens(messages, tool_schemas)
+        if self._over_window(tokens, budget):
+            reserves = (int(getattr(budget, "reserve_output_tokens", 0))
+                        + int(getattr(budget, "reserve_safety_tokens", 0)))
+            raise ContextWindowError(
+                f"上下文窗口超限: 估算 {tokens} tokens + 预留 {reserves} "
+                f"> 工作预算 {budget.working_budget_tokens} / "
+                f"模型窗口 {budget.model_window_tokens}")
+        return messages
+
     async def _call_llm(self, client, messages, tool_schemas, ctx):
+        messages = await self._ensure_window(ctx, messages, tool_schemas)
         last = None
         for attempt in range(self._llm_max_retries + 1):
             try:
@@ -719,6 +797,8 @@ class ReActExecutor(Executor):
                 except Exception as e: logger.warning("before_chat hook: %s", e)
 
             llm_messages = await self._build_llm_messages(ctx)
+            llm_messages = await self._ensure_window(
+                ctx, llm_messages, tool_schemas)
 
             agg = None
             chunks: list[str] = []

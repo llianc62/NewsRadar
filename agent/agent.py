@@ -75,6 +75,7 @@ class DefaultAgent:
         active_context=None,
         compactor=None,
         working_budget=None,
+        budgets=None,
     ):
         if running_mode not in ("strict", "normal", "loose"):
             raise ValueError(f"Invalid running_mode: {running_mode}")
@@ -90,6 +91,7 @@ class DefaultAgent:
         self._active_context = active_context
         self._compactor = compactor
         self._working_budget = working_budget
+        self._budgets = dict(budgets or {})
         self.brain = ModelHub(config=config)
         self.memory = memory or NullMemory()
         self._knowledge = knowledge
@@ -107,6 +109,13 @@ class DefaultAgent:
         )
         self._ctx: "Context | None" = None
 
+    def _budget_for(self, model_name: str):
+        if self._budgets:
+            return (self._budgets.get(model_name)
+                    or self._budgets.get("default")
+                    or self._working_budget)
+        return self._working_budget
+
     @property
     def running_mode(self) -> str:
         return self._running_mode
@@ -123,7 +132,7 @@ class DefaultAgent:
         """构建本次调用的 Context（仅基本字段，知识/记忆由 executor 注入）。"""
         agent_id = str(getattr(self.memory, "agent_id", "") or "0")
         user_id = str(getattr(self.memory, "user_id", "") or "owner")
-        budget = self._working_budget
+        budget = self._budget_for(model_name or "default")
         max_context = (budget.working_budget_tokens if budget is not None
                        else self._max_context_tokens)
         compress_threshold = (
@@ -168,6 +177,13 @@ class DefaultAgent:
             ctx = self._ctx
             ctx.user_input = user_input
             ctx.model_name = model_name or "default"
+            budget = self._budget_for(ctx.model_name)
+            ctx.working_budget = budget
+            if budget is not None:
+                ctx.max_context_tokens = budget.working_budget_tokens
+                if budget.working_budget_tokens:
+                    ctx.compress_threshold = (
+                        budget.trigger_tokens / budget.working_budget_tokens)
             ctx.running_mode = self._running_mode
             ctx.persist = True
             ctx.agent_id = str(getattr(self.memory, "agent_id", "") or "0")
