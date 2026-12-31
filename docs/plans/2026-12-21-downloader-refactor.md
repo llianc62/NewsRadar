@@ -24,7 +24,7 @@
 - 图片 pipeline：`Crawler.update_images(article_urls=None, force=False, image_storage=None)`；保存路径 `news/{D}/images/xxx`；single-flight key `(storage, target_dir, url)`；stop 中断批次完全不 apply、不标 completed/retried；`apply_image_updates` 单事务 `SELECT FOR UPDATE`、单趟锚定路径（禁盲 replace `images/`）、legacy 裸路径候选日期存在性校验（找不到保留且不更新 `updated_at`）、old_url 长度降序、同事务刷新 `news_distilled.content_hash`（`sha256(content[:4000])` hex）；`mark_failure_retried(task_id, error)` 必须把 error 写入 `context`。
 - Storage 唯一键保持现状不做迁移：hotlist `url`、rss `(source_id,guid)`、manual `(source_id,url)`；无 URL RSS inline 条目保留并透传 `guid`/`content`；`_WAF_DOMAINS` 4 个裸域名（xueqiu.com/huxiu.com/juejin.cn/36kr.com；hostname 去 `www.` 后匹配），WAF 路由判断收敛在 `Downloader.resolve_channel(url, kind="html") -> "waf_browser" | "http"` 单点（集合参数注入；`kind="image"` 永远 `http`），图片只走 HTTP；lane 并发 1、`waf_request_interval=3s` + 抖动、独立 AsyncWebCrawler；启动失败返回 `"browser lane start failed: <err>"`，只有 stop 返回 `"stopped"`；保留 `_force_stop_crawl4ai_driver` 兜底。
 - 生命周期：`Crawler.__init__` 不建线程池/浏览器、模块顶层不 import crawl4ai；`stop()/close()` 幂等、线程安全、不抛异常、stop 后不重建资源；`cli/grab.py --images` 保留并立即执行单篇更新（DB 输出走单篇 `update_images(article_urls=[url], force=True, image_storage=LocalStorage)`；MARKDOWN/HTML 写入前单篇同步下载并保留相对 `images/xxx`，不写 `image_download` 失败任务）。
-- 不动 Parser 逻辑、analyzer 算法、Storage schema、web 路由、前端、WAF 自动降级（item 75/74 后续）；测试不得新增 skip/xfail；`docs/crawler.md`、`docs/storage.md`、`CLAUDE.md` 在 Task 10 同步；`config/README.md` 的配置键说明归 Task 1（Task 10 只核对不重复改）。
+- 不动 Parser 逻辑、analyzer 算法、Storage schema、web 路由、前端、WAF 自动降级（item 75/74 后续）；测试不得新增 skip/xfail；`docs/crawler.md`、`docs/storage.md`、`AGENTS.md` 在 Task 10 同步；`config/README.md` 的配置键说明归 Task 1（Task 10 只核对不重复改）。
 
 ## Review Focus
 
@@ -742,7 +742,7 @@ git commit -m "refactor: wire ImageUpdate job, adapt grab-one images, remove leg
 ### Task 10: 文档同步与全量验证
 
 **Files:**
-- Modify: `docs/crawler.md`、`docs/storage.md:73`、`CLAUDE.md:146-194`（`config/README.md` 四键/48 说明已在 Task 1 完成，本任务只核对）
+- Modify: `docs/crawler.md`、`docs/storage.md:73`、`AGENTS.md:146-194`（`config/README.md` 四键/48 说明已在 Task 1 完成，本任务只核对）
 - Test: 全量单元/定向测试（不新增 skip/xfail）
 
 **Interfaces:**
@@ -751,7 +751,7 @@ git commit -m "refactor: wire ImageUpdate job, adapt grab-one images, remove leg
 
 - [ ] **Step 1: Update docs**
 
-按 spec §3.8 同步三份文档；将 `docs/storage.md` 中 ImageProcessor 描述替换为图片 pipeline/`apply_image_updates` 说明；`CLAUDE.md` 更新 crawler/模块/AI 入口描述；核对 `config/README.md` 已有 4 新键与 `max_connections=48`（缺则补正）。
+按 spec §3.8 同步三份文档；将 `docs/storage.md` 中 ImageProcessor 描述替换为图片 pipeline/`apply_image_updates` 说明；`AGENTS.md` 更新 crawler/模块/AI 入口描述；核对 `config/README.md` 已有 4 新键与 `max_connections=48`（缺则补正）。
 
 - [ ] **Step 2: Run targeted + full suite**
 
@@ -767,6 +767,6 @@ Expected: PASS（`pyproject.toml` 默认排除 integration）。
 - [ ] **Step 4: Commit**
 
 ```bash
-git add docs/crawler.md docs/storage.md CLAUDE.md config/README.md
+git add docs/crawler.md docs/storage.md AGENTS.md config/README.md
 git commit -m "docs: sync crawler architecture and configuration docs"
 ```

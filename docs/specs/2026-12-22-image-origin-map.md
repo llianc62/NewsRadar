@@ -324,7 +324,7 @@ ON CONFLICT (original_url_hash) DO NOTHING;
 - `docs/crawler.md`：更新图片更新 pipeline 描述（队列消费、对账自愈、不再改写正文/不再刷新 `content_hash`、返回口径、种子命令）。
 - `docs/storage.md`：新增 `image_origins` 表 DDL/字段语义/索引（pending 部分索引、storage_key 索引）、`normalize_image_url` + sha256 主键约定、登记与对账的读写方式。
 - `docs/web.md`：详情页渲染段（现 `web.md:25`、`:88-91`）补“渲染时按 `image_origins` 把远程图 URL 替换为 `/media/{storage_key}`、未命中保留远程 URL、查表失败降级”的说明。
-- `CLAUDE.md`：同步图片管线/相关入口（web 详情页渲染行、`update_images`、`storage` 方法）的说明，删掉/改写“图片下载替换正文并刷新 hash”的旧描述。
+- `AGENTS.md`：同步图片管线/相关入口（web 详情页渲染行、`update_images`、`storage` 方法）的说明，删掉/改写“图片下载替换正文并刷新 hash”的旧描述。
 - `docs/specs/2026-12-21-downloader-refactor.md`：不改历史文档，但其“图片回写刷新 `news_distilled.content_hash`”的描述已被本设计取代，在 `docs/crawler.md` 里标注现状口径即可。
 - 实施计划的任务里必须列上 §7 指出的存量测试改造（`test_image_update.py`、`test_storage_image_updates.py`、`test_crawler_images.py`、`test_failure_retry.py`、`test_cli_grab.py`、`test_main_daemon.py`、`test_postgres_lifecycle.py`）。
 
@@ -359,4 +359,4 @@ ON CONFLICT (original_url_hash) DO NOTHING;
 13. **`download_images=false`**：文章写入仍产生 `image_origins` 行且 `storage_key IS NULL`；不跑 job、不下载；详情页远程直连；改回 true 后下一轮队列被消费。
 14. **Referer**：首次登记文章 URL 非空 → 下载请求带该 `Referer`；`referer` 为空 → 请求不带 Referer 头。
 15. **非 S3 存储**：`LocalStorage` 下跑 job → 对账跳过并记日志，不报错。
-16. **文档同步**：§8 的 `docs/crawler.md`、`docs/storage.md`、`docs/web.md`、`CLAUDE.md` 更新在验收时核对已落库。
+16. **文档同步**：§8 的 `docs/crawler.md`、`docs/storage.md`、`docs/web.md`、`AGENTS.md` 更新在验收时核对已落库。

@@ -1,6 +1,6 @@
 # get_incremental_news 材料抬头改「今日汇总」（短设计，含实施）
 
-- 日期：2026-12-10 · 状态：CTO 已过（msg_5c78fbb5330e）、主人已批准（e578，含 CLAUDE.md 描述顺手改）
+- 日期：2026-12-10 · 状态：CTO 已过（msg_5c78fbb5330e）、主人已批准（e578，含 AGENTS.md 描述顺手改）
 - 范围：一行代码 + 四处测试期望串 + 一处文档描述。设计与实施合一，CTO 一评、主人批准后直接派 worker。
 
 ## 背景
@@ -27,7 +27,7 @@ header = f"【定时报告】原料 · {start} – {end} · 共 {len(items)} 条
 
 2. `tests/test_mcp_news_server.py` 四处期望串同步（611、643、659 为完整串；680 为 `startswith`，改前缀「【今日汇总】原料」）。
 
-3. `CLAUDE.md:283` 工具描述同步（CTO 提议、主人 2026-12-10 批准）：「`get_incremental_news` 为定时报告拉料工具」改为「`get_incremental_news` 为定时报告/今日汇总拉料工具」。
+3. `AGENTS.md:283` 工具描述同步（CTO 提议、主人 2026-12-10 批准）：「`get_incremental_news` 为定时报告拉料工具」改为「`get_incremental_news` 为定时报告/今日汇总拉料工具」。
 
 ## 不改动（边界）
 

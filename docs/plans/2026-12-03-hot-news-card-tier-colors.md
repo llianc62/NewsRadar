@@ -53,10 +53,10 @@
 
 1. `grep -n "card-source.t" web/static/css/app.css` → 输出且仅输出 t2/t3/t4 三条规则，颜色分别为 blue/green/purple；
 2. `uv run pytest tests/test_web_routes.py -q` → 全绿（确认未破坏 Web 路由）；
-3. 渲染验证：按仓库 CLAUDE.md/README 启动 web 服务，用浏览器打开 hot-news 页面截图，确认卡片来源名 chip 四色正确（T1 橙 / T2 蓝 / T3 绿 / T4 紫，抽查至少各 1 张卡片）；再打开设置页「新闻源管理」确认 T4 badge 为紫色。若工作区内无法启动浏览器，改用 `curl` 拉取两个 CSS 的静态路由确认新规则已生效，并在报告里注明未做截图验证。
+3. 渲染验证：按仓库 AGENTS.md/README 启动 web 服务，用浏览器打开 hot-news 页面截图，确认卡片来源名 chip 四色正确（T1 橙 / T2 蓝 / T3 绿 / T4 紫，抽查至少各 1 张卡片）；再打开设置页「新闻源管理」确认 T4 badge 为紫色。若工作区内无法启动浏览器，改用 `curl` 拉取两个 CSS 的静态路由确认新规则已生效，并在报告里注明未做截图验证。
 
 ## 任务 4：提交与报告
 
-- 提交到当前分支，commit message：`style: color-code card source chip by tier (T1 orange/T2 blue/T3 green/T4 purple), sync settings T4 badge`，结尾加 Co-Authored-By: Claude Code <noreply@anthropic.com>；
+- 提交到当前分支，commit message：`style: color-code card source chip by tier (T1 orange/T2 blue/T3 green/T4 purple), sync settings T4 badge`；
 - **不要合并到 master**——合并由协调者负责；
 - 报告：改动 diff（两文件共 4 处）、验证结果（截图或 curl 输出）、分支名与 commit SHA。

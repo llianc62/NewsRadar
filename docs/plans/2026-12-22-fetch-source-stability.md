@@ -1142,7 +1142,7 @@ git commit -m "feat(cli): add fetch-stats failure aggregation command"
 **Files:**
 - Modify: `main.py`（`NewsRadarDaemon.__init__`、`_crawl_job`、`_sync_job`、`_image_update_job`、`run` 中 Web crawler 与 `batch_crawler`）
 - Modify: `tests/test_main_daemon.py`
-- Modify: `docs/crawler.md`、`docs/storage.md`、`CLAUDE.md`
+- Modify: `docs/crawler.md`、`docs/storage.md`、`AGENTS.md`
 - Test: `tests/test_main_daemon.py`
 
 **Interfaces:**
@@ -1195,7 +1195,7 @@ Expected: FAIL
 - `main.py`：import `HostChannelPolicy`；`__init__` 设 `self._host_channel_policy = HostChannelPolicy()`；`_crawl_job`/`_sync_job`/`_image_update_job` 构造 `Crawler(..., host_policy=self._host_channel_policy)`；`run()` 中 Web `crawler` 与 `batch_crawler` 也以同一关键字传入 `host_policy=self._host_channel_policy`。
 - 同步 `docs/crawler.md`：移除静态域名唯一路由/旧 `resolve_channel` 值描述，写 `DownloadRequest.type`、`HostChannelPolicy` 种子精确匹配、粘性学习、`clear_browser_first`、HTTP→browser 升级（`waf_challenge` 学 host / `parse_empty` 只升 URL）、WAF 2xx 严格判据、`waf_request_interval` 仍 3s、错误分类、SSL 新 session 重试、`proxy_bypass_hosts` 与 `trust_env=False` 副作用、`fetch-stats` 只统计 content/image 任务行。
 - 同步 `docs/storage.md`：记录 `failed_tasks.context.error_kind` 取值、`mark_failure_retried(..., error_kind=...)` 行为、不新增 `feed_fetch` 行、`fetch-stats` 只读聚合口径。
-- 同步 `CLAUDE.md` 对应条目（下载器路由、WAF lane、错误处理/失败任务说明）；`config/README.md` 写 `proxy_bypass_hosts` 默认值与副作用；确保文档不含过时的 5s/自适应/feed_fetch/`waf_browser` 文案。
+- 同步 `AGENTS.md` 对应条目（下载器路由、WAF lane、错误处理/失败任务说明）；`config/README.md` 写 `proxy_bypass_hosts` 默认值与副作用；确保文档不含过时的 5s/自适应/feed_fetch/`waf_browser` 文案。
 
 - [ ] **Step 4: 全量测试回归**
 
@@ -1208,7 +1208,7 @@ Expected: PASS（若遇到需要真实 PostgreSQL/docker 的既有集成测试�
 - [ ] **Step 5: Commit**
 
 ```bash
-git add main.py tests/test_main_daemon.py docs/crawler.md docs/storage.md CLAUDE.md config/README.md
+git add main.py tests/test_main_daemon.py docs/crawler.md docs/storage.md AGENTS.md config/README.md
 git commit -m "feat(daemon): share host channel policy and sync source stability docs"
 ```
 

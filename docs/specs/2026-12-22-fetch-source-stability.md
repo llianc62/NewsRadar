@@ -307,7 +307,7 @@ flowchart LR
 - `config.py`、`config/config.yaml`、`config/README.md`：新增 `proxy_bypass_hosts`（加载规范化）；`waf_request_interval` 默认保持 3。
 - `main.py`：daemon 创建并传递共享 `HostChannelPolicy` 给 `_crawl_job`、`_sync_job`、`_image_update_job`、长驻 Web 的 `crawler`（`main.py:205-206`）和 `batch_crawler`；`cli/grab.py` 通过 `Crawler` 默认新建 policy（进程内）。`Downloader` 同时收到 `waf_domains` 与 `host_policy` 时 `host_policy` 优先。
 - `cli/`：新增 `fetch-stats` 命令与注册；`cli/grab.py` 单 URL 抓取走同一 `Crawler` 升级 helper（行为变化见 §6.1）。
-- 文档同步：`docs/crawler.md`（路由/升级/`error_kind`/SSL/代理/限速观测说明）、`docs/storage.md`（`failed_tasks.context.error_kind`、统计查询）、`CLAUDE.md` 对应段落；`config/README.md` 写 `trust_env=False` 副作用；设计/实施文档入库。
+- 文档同步：`docs/crawler.md`（路由/升级/`error_kind`/SSL/代理/限速观测说明）、`docs/storage.md`（`failed_tasks.context.error_kind`、统计查询）、`AGENTS.md` 对应段落；`config/README.md` 写 `trust_env=False` 副作用；设计/实施文档入库。
 - 测试：`tests/test_downloader_waf.py`、`tests/test_crawler_crawl4ai.py`、`tests/test_failure_retry.py`、`tests/test_rewrite_flow.py`/`test_image_update.py`、`tests/test_crawler_content_pipeline.py`、`tests/test_crawler_stop.py` 等涉及 `resolve_channel`/失败记录/抓取/`mark_failure_retried` 断言/FakePg 的用例按新契约更新；新增 policy/升级/分类/SSL/代理/统计测试。RSS/NewsNow/SourceRunner 相关测试不动。
 
 ## 8. 边界与错误处理清单

@@ -38,7 +38,7 @@
 - `--apply` 对每篇 `new_content != content`、文章 `url` 非空且改写后 `content_hash`（`sha256(content[:4000])`）会变的文章，一律携带 `(url, old_hash, new_hash)` 执行 `UPDATE news_distilled SET content_hash = %s WHERE url = %s AND content_hash = %s`；**不做读时 `stored_hash` 预检**，由 SQL `content_hash = old_hash` 条件原子守卫：原本新鲜的行刷新为新 hash，原本 stale 的行不命中、保持 stale；避免读后并发 backfill 生成的旧 hash 行漏刷新。
 - `--apply` 的每条文章更新带 `content = 旧正文` 的乐观并发保护：若抓取/同步在读取与更新之间改写了该文章，跳过该文章（不覆盖新正文、不更新对应 hash）并计入冲突数，重跑可处理剩余旧路径。
 - 分批提交，可重复执行（已带日期路径不再被改写，仍会被 `content LIKE '%images/%'` 扫到）；一次运行输出扫描文章数、计划/实际改写文章数与引用数、未解析数、提炼 hash 更新尝试/实际更新数、冲突数。
-- 同步更新 `docs/crawler.md`、`docs/storage.md`、`CLAUDE.md`，说明新增的一次性迁移命令。
+- 同步更新 `docs/crawler.md`、`docs/storage.md`、`AGENTS.md`，说明新增的一次性迁移命令。
 
 ### 非目标
 

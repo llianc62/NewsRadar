@@ -15,7 +15,7 @@
 1. `config/config.yaml:329`：`analyzer.backend` 由 `agent` 改为 `jieba`，注释同步为“默认 jieba（CI）；本地经 env `ANALYZER_BACKEND=agent` 覆盖”。
 2. `config.py` 的 `_load_analyzer_config` 用 `_get_env_str("ANALYZER_BACKEND")` 覆盖 yaml 的 `analyzer.backend`（与现有 `MODELS_*` 等 env 覆盖模式一致：环境变量 > `.env` > yaml）。
 3. 本地 `/Users/llianc62/ws/NewsRadar/.env`（已被 `.gitignore:37` 忽略，不入库）追加 `ANALYZER_BACKEND=agent`；`.worktreeinclude` 已包含 `.env`，新 worktree 也会带上。
-4. `env.example` 增加 `ANALYZER_BACKEND` 注释；`CLAUDE.md` 环境变量表增加一行说明。
+4. `env.example` 增加 `ANALYZER_BACKEND` 注释；`AGENTS.md` 环境变量表增加一行说明。
 5. `tests/test_config.py` 新增用例：yaml 默认 `jieba` 时设 `ANALYZER_BACKEND=agent` 得到 `agent`；env 未设时回落 yaml 值。
 
 ## 备选与取舍
@@ -41,6 +41,6 @@
 
 ## 风险与遗留
 
-- 本地 `.env` 是 gitignored 且不在库中：换机器或新 clone 若没配 `ANALYZER_BACKEND=agent`，本地会静默退回 `jieba`（不会报错），需在 README/CLAUDE.md 的 env 说明里写清。
+- 本地 `.env` 是 gitignored 且不在库中：换机器或新 clone 若没配 `ANALYZER_BACKEND=agent`，本地会静默退回 `jieba`（不会报错），需在 README/AGENTS.md 的 env 说明里写清。
 - CI 产出的 SQLite 不含 LLM 提炼字段（此前已断两周）。本修复只恢复抓取链路；提炼字段仍由本地 `agent` 链路负责（主人已知悉）。
 - 验证：`pytest tests/test_config.py` 与相关 analyzer 测试通过；手动触发一次 `News Crawl` 确认成功。

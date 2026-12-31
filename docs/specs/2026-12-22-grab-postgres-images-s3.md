@@ -19,7 +19,7 @@
 3. `-o postgresql --images` 但 S3 未配置（或缺任一项）：在抓取/落库之前明确报错并非零退出，不落本地图片、不写/改 DB。
 4. `-o markdown/html --images` 行为不变（本地 output + 相对路径）。
 5. 非目标：不改 `Crawler.update_images` 签名与默认行为；不改 `cli/grab.py` 其他输出模式（sqlite 保持现状）；不新增 `--s3` / `--image-storage` 开关（S3 由 `storage.resource` / `RESOURCE_S3_*` 配置决定）；不改 web `/media/`。
-6. 本设计**取代** item 73 v8 设计 `docs/specs/2026-12-21-downloader-refactor.md` §3.6.5 中“DB 输出 `update_images(article_urls=[url], force=True, image_storage=LocalStorage)`”的 PostgreSQL grab 图片存储描述（旧 spec 留作历史，不改）；已核对 `CLAUDE.md`、`docs/crawler.md`、`docs/storage.md` 没有复述该旧行为，无需同步。
+6. 本设计**取代** item 73 v8 设计 `docs/specs/2026-12-21-downloader-refactor.md` §3.6.5 中“DB 输出 `update_images(article_urls=[url], force=True, image_storage=LocalStorage)`”的 PostgreSQL grab 图片存储描述（旧 spec 留作历史，不改）；已核对 `AGENTS.md`、`docs/crawler.md`、`docs/storage.md` 没有复述该旧行为，无需同步。
 
 ## 改动点
 

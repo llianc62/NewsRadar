@@ -946,12 +946,12 @@ git commit -m "feat: 推送原料 distilled_only 过滤与停摆回退 title-onl
 
 ---
 
-### Task 8: CLI 注入 analyzer + 文档同步（旧稿/CLAUDE.md）
+### Task 8: CLI 注入 analyzer + 文档同步（旧稿/AGENTS.md）
 
 **Files:**
 - Modify: `cli/distill.py`
 - Modify: `docs/agent/news-distillation.md`（状态行 + 变更标注）
-- Modify: `CLAUDE.md`（§180/§191/§203/§529 相关行）
+- Modify: `AGENTS.md`（§180/§191/§203/§529 相关行）
 
 **Interfaces:**
 - Consumes: Task 5 `build_batch_analyzer(config, db)`；Task 4 `Crawler.backfill_distilled(pg, analyzer, ...)`。
@@ -984,9 +984,9 @@ result = crawler.backfill_distilled(
 
 1. `docs/agent/news-distillation.md` 第 3 行状态行后追加一段：
    `> **2026-12-16 变更（本地批量提炼迁移）**：提炼执行者改为本地 Ollama 定时批量（docs/specs/2026-12-16-local-batch-distill.md）；本稿 §2/§7/§8 相关承诺的处置见该 spec §0 对照表（#1 开关语义、#2 写入时点、#6 两段式覆盖、#8 三表维度、#10 降级三层/开关注释、#13 本地模型、#14 滚动窗口与熔断、#20 refetch 延迟、#23 配置缺失语义）；其余承诺继承不变。`
-2. `CLAUDE.md:191`（新闻提炼派生层段）与 `CLAUDE.md:203`（analyzer config 段）：按事实更新为——写入方新增 `news/distill_batch.py` 的 `DistillBatchJob`（daemon `distill_batch` 开关 + `batch_distill.enabled`，每 2h 批量、本地 Ollama、spike 定档 qwen3:8b）；`analyzer.backend` 只管爬取链路（jieba）；`_retry_distill_failures`/`backfill_distilled` 由批量任务驱动（回滚态 backend=agent 仍走 crawler 门控段）；推送 `get_incremental_news(…, distilled_only=true)`；**无 distill_claims/distill_state/lease_seconds/since**，候选与停摆判定统一按 `crawler.failure_retention_days`（默认 7 天）滚动窗口收口（每轮尾部 backfill 同口径安全网；更早历史 CLI 手动回填）。`CLAUDE.md:529` 行补「本地批量：`.env` 指向 `http://localhost:11434/v1` + `batch_distill.enabled: true`，部署删 `ANALYZER_BACKEND=agent`」；部署清单加首跑观察 `success>0`（`aborted` 查模型 pull/Ollama 可达）。
-3. **可执行部署步骤清单**（写进 CLAUDE.md 的 env/运行段，CTO 重要 11）：① `ollama pull qwen3:8b`；② `.env` 删 `ANALYZER_BACKEND=agent` 行，设 `MODELS_DISTILL_BASE_URL=http://localhost:11434/v1`、`MODELS_DISTILL_MODEL=qwen3:8b`、`MODELS_DISTILL_API_KEY=ollama`；③ `config/config.yaml` `batch_distill.enabled: true`；④ 重启 daemon（注册 `DistillBatch`，每 120 分钟）；回滚 = `batch_distill.enabled: false` + 恢复 `.env` 的 `ANALYZER_BACKEND=agent` 行。
-4. **`CLAUDE.md:89-91` CLI 注释修正**（CTO 重要 11）：把「requires analyzer.backend: agent + MODELS_DISTILL_*」改为「requires 本地 Ollama 的 `MODELS_DISTILL_*`（base_url 指向 localhost）与 `batch_distill` 配置段；不再依赖 analyzer.backend」。
+2. `AGENTS.md:191`（新闻提炼派生层段）与 `AGENTS.md:203`（analyzer config 段）：按事实更新为——写入方新增 `news/distill_batch.py` 的 `DistillBatchJob`（daemon `distill_batch` 开关 + `batch_distill.enabled`，每 2h 批量、本地 Ollama、spike 定档 qwen3:8b）；`analyzer.backend` 只管爬取链路（jieba）；`_retry_distill_failures`/`backfill_distilled` 由批量任务驱动（回滚态 backend=agent 仍走 crawler 门控段）；推送 `get_incremental_news(…, distilled_only=true)`；**无 distill_claims/distill_state/lease_seconds/since**，候选与停摆判定统一按 `crawler.failure_retention_days`（默认 7 天）滚动窗口收口（每轮尾部 backfill 同口径安全网；更早历史 CLI 手动回填）。`AGENTS.md:529` 行补「本地批量：`.env` 指向 `http://localhost:11434/v1` + `batch_distill.enabled: true`，部署删 `ANALYZER_BACKEND=agent`」；部署清单加首跑观察 `success>0`（`aborted` 查模型 pull/Ollama 可达）。
+3. **可执行部署步骤清单**（写进 AGENTS.md 的 env/运行段，CTO 重要 11）：① `ollama pull qwen3:8b`；② `.env` 删 `ANALYZER_BACKEND=agent` 行，设 `MODELS_DISTILL_BASE_URL=http://localhost:11434/v1`、`MODELS_DISTILL_MODEL=qwen3:8b`、`MODELS_DISTILL_API_KEY=ollama`；③ `config/config.yaml` `batch_distill.enabled: true`；④ 重启 daemon（注册 `DistillBatch`，每 120 分钟）；回滚 = `batch_distill.enabled: false` + 恢复 `.env` 的 `ANALYZER_BACKEND=agent` 行。
+4. **`AGENTS.md:89-91` CLI 注释修正**（CTO 重要 11）：把「requires analyzer.backend: agent + MODELS_DISTILL_*」改为「requires 本地 Ollama 的 `MODELS_DISTILL_*`（base_url 指向 localhost）与 `batch_distill` 配置段；不再依赖 analyzer.backend」。
 
 - [ ] **Step 4: 验证**
 
@@ -996,8 +996,8 @@ Expected: PASS。
 - [ ] **Step 5: Commit**
 
 ```bash
-git add cli/distill.py tests/test_cli_distill.py docs/agent/news-distillation.md CLAUDE.md
-git commit -m "feat: CLI 注入批量 analyzer + 旧稿/CLAUDE.md 文档同步"
+git add cli/distill.py tests/test_cli_distill.py docs/agent/news-distillation.md AGENTS.md
+git commit -m "feat: CLI 注入批量 analyzer + 旧稿/AGENTS.md 文档同步"
 ```
 
 ---

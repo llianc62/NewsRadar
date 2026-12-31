@@ -8,7 +8,7 @@
 - 挂 JOIN 的时机：仅 `search is not None`；无搜索请求的 SQL 与现状逐字节等价（除了 `FROM news_articles` → `FROM news_articles a` 别名与列前缀）。
 - 覆盖字段只有 `d.summary`、`d.key_facts::text`；不加 `entities`。
 - 副表行只认新鲜 hash（复用 `_DISTILLED_FRESH_LEFT`），不自己新写 JOIN 常量。
-- 提交信息与 PR 描述按仓库惯例；PR 描述末尾带 Claude Code 署名行。
+- 提交信息与 PR 描述按仓库惯例。
 
 ## 任务 1：先写失败的 SQL 断言单测
 
@@ -74,7 +74,7 @@ _SEARCH_TEXT_DISTILLED = (
 
 ## 任务 5：提交与 PR
 
-- 按仓库惯例开 feature 分支提交；PR 描述末尾带 Claude Code 署名行。
+- 按仓库惯例开 feature 分支提交。
 - **PR 由你负责到可合并为止**：盯 checks 与 review，失败或被要求修改就修，然后报告。
 - 报告里写清：改了什么、三条验证命令的实际输出结论、未验证项（如有）。
 

@@ -50,7 +50,7 @@ NewsRadar 当前抓取管线 `fetch_all → enrich_content → analyze → persi
 9. **输出语义**：正文 markdown、标题覆盖、author/published_at/summary/category/tags 赋值规则不变；图片更新前正文保留原始远程图片 URL，更新后替换为带日期的存储相对路径 `news/{D}/images/xxx`（web `_resolve_image_paths` 先直解 `news/YYYY-MM-DD/images/...` → `/media/...`，再兼容旧 `images/xxx` 按 `updated_at` 日期解析）；没有图片内容时失败条目仍按现状持久化元数据行（content 为空）；POSTGRESQL 模式下 `_persist_distilled` / `_persist_embeddings` 保留（随文章 persist 后执行）；图片更新在 `apply_image_updates` 同事务刷新 `news_distilled.content_hash` 防提炼行失配；`fetch()` 失败抛异常语义保留。
 10. **批次隔离**：一次 `fetch_all`/`enrich_content`/`fetch` 调用是一个主内容批次；一次 `update_images()` 调用是一个图片更新批次；状态只属该批次，调用结束释放；同一 Crawler 可被并发调用，批次互不串扰，不在常驻 Crawler 上累积缓存。
 11. **CI 安全**：CI 模式（`cli/crawl.py:46` `fetch_all(OutputStyle.SQLITE)`，默认 `with_content=False`）只取列表不下载；`Crawler` 构造、`fetch_all` 默认路径以及 `download_images=false` 时不 import crawl4ai、不创建 Downloader/浏览器线程（SourceRunner 线程池批内创建并 join）；保留 `_analyze_items` 与 SQLite 一次批 persist 的 CI 行为；已有正文过滤的 PG 存在性查询在无 PG 时一次探测失败即整批跳过（不逐条重试）；`fetch_all` 签名默认值不变。
-12. **文档同步（§3.8）**：`docs/crawler.md`、`docs/storage.md`、`CLAUDE.md`、`config/README.md` 同步新结构/命名/配置，修正 WAF 域名 3→4。
+12. **文档同步（§3.8）**：`docs/crawler.md`、`docs/storage.md`、`AGENTS.md`、`config/README.md` 同步新结构/命名/配置，修正 WAF 域名 3→4。
 
 ### 非目标
 
@@ -409,7 +409,7 @@ stateDiagram-v2
 ### 3.8 文档同步
 
 - `docs/crawler.md`：改写为 Fetcher 并行抓源 + 批次合并 + 主内容 pipeline（即时落库）+ 图片更新 pipeline（lazy/可关）+ WorkerPool/按域名 lane；修正 WAF 域名 3→4（含 36kr）；删除两段式/ImageProcessor/旧重试描述。
-- `docs/storage.md:73` 等 ImageProcessor/guid 描述；`CLAUDE.md:151-193`、`:176` 等旧实现描述同步；模块清单加 `news/downloader.py`、SourceRunner/ImageUpdate job；WAF 域名单补 36kr。
+- `docs/storage.md:73` 等 ImageProcessor/guid 描述；`AGENTS.md:151-193`、`:176` 等旧实现描述同步；模块清单加 `news/downloader.py`、SourceRunner/ImageUpdate job；WAF 域名单补 36kr。
 - `config/README.md`：补 4 个新键 + `postgresql.max_connections` 新默认值（48）说明。
 - 本设计文档与后续实施文档引用保持有效。
 
@@ -456,7 +456,7 @@ stateDiagram-v2
 - 配置/CI/调度：`config.py:85-101` `_load_crawler_config` 白名单；`config/config.yaml` `crawler` 段（`max_workers: 20`、`waf_request_interval: 3`）；`cli/crawl.py:46` `fetch_all(OutputStyle.SQLITE)`（默认 `with_content=False`，`news/crawler.py` 签名 `373-377`）；`pyproject.toml:38` `addopts = "-m 'not integration'"`；`main.py:74-96` daemon 每轮新建 Crawler、`main.py:207-209` 其他 job 注册/运行参考；`main.py:179` web 共享 Crawler；`web/news.py:135-146` `_run_fetch_url`、`:152-181` `_run_refetch`、`:140/:162` with_image 调用；`cli/grab.py:14/:27/:40-42`；`docs/storage.md:73`。
 - URL 清洗：`utils.py:78` `normalize_url`（`:88-93` 无 query 原样返回含 fragment）、`:114` `MAX_IMMEDIATE_RETRIES`、`:117` `http_get_with_retry`；调用方 `web/news.py:545`、`scripts/migrate_normalize_urls.py`；测试 `tests/test_url_normalize_pipeline.py`。
 - 解析：`news/parser/parser.py:37` `HtmlParser`、`:54` `parse`；`news/parser/registry.py:9` `Registry`、`:70` `parse`；站点注册 `news/parser/sites/__init__.py`。
-- 相关文档/测试：`docs/crawler.md`、`docs/parser.md`、`docs/storage.md`、`CLAUDE.md:146-194`、`docs/specs/2026-12-20-daemon-crawler-resource-leak.md`；现有测试 `tests/test_crawler_images.py`、`tests/test_crawler_crawl4ai.py`、`tests/test_crawler_stop.py`、`tests/test_crawler_dedup.py`、`tests/test_refetch.py`、`tests/test_web_routes.py`、`tests/test_failure_retry.py`（`:628-662`）、`tests/test_cloud_sync.py`、`tests/test_url_normalize_pipeline.py`。
+- 相关文档/测试：`docs/crawler.md`、`docs/parser.md`、`docs/storage.md`、`AGENTS.md:146-194`、`docs/specs/2026-12-20-daemon-crawler-resource-leak.md`；现有测试 `tests/test_crawler_images.py`、`tests/test_crawler_crawl4ai.py`、`tests/test_crawler_stop.py`、`tests/test_crawler_dedup.py`、`tests/test_refetch.py`、`tests/test_web_routes.py`、`tests/test_failure_retry.py`（`:628-662`）、`tests/test_cloud_sync.py`、`tests/test_url_normalize_pipeline.py`。
 - 前置/并行独立问题：item 66、72、74、75。
 
 ## 6. 边界与错误处理

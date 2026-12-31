@@ -8,19 +8,12 @@ dist/
 
 .docker/
 
-.claude/
-.superpowers/
 .codegraph/
-.agents/
 .design/
 .planning/
 .playwright-mcp/
 
-skills-lock.json
-.mcp.json
-
 .design/
-docs/superpowers
 
 output/
 data/

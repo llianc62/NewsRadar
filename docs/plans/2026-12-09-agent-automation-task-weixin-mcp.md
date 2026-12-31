@@ -496,7 +496,7 @@ git commit -m "refactor(main): 双 MCP server 装配，报告 agent 接线退场
 
 **Files:**
 - Create: `agent/weixin_report.md`（内容用下面 Step 3 的已批准文案，一字不改）
-- Modify: `agent/factory.py`、`agent/tools/tools.py`、`CLAUDE.md`、`docs/` 下涉及旧机制的段落
+- Modify: `agent/factory.py`、`agent/tools/tools.py`、`AGENTS.md`、`docs/` 下涉及旧机制的段落
 - Test: 全量回归
 
 **Interfaces:**
@@ -545,7 +545,7 @@ model: distill
 
 - [ ] **Step 4: 文档同步**
 
-更新 `CLAUDE.md` 与 `docs/` 里描述"报告 agent / weixin.notifier / 推送装配路径"的段落为新机制（spec 文件、weixin_server、三档开关）；grep 确认旧描述零残留。
+更新 `AGENTS.md` 与 `docs/` 里描述"报告 agent / weixin.notifier / 推送装配路径"的段落为新机制（spec 文件、weixin_server、三档开关）；grep 确认旧描述零残留。
 
 - [ ] **Step 5: 全量回归 + 启动冒烟**
 
@@ -555,7 +555,7 @@ Expected: 全绿，无 skip 新增。若项目有本地启动冒烟方式（READ
 - [ ] **Step 6: Commit**
 
 ```bash
-git add agent/weixin_report.md agent/factory.py agent/tools/tools.py CLAUDE.md docs/ tests/
+git add agent/weixin_report.md agent/factory.py agent/tools/tools.py AGENTS.md docs/ tests/
 git rm agent/ReportAgent.md
 git commit -m "refactor: 报告 agent 全量退场，spec 文案落盘，文档同步"
 ```

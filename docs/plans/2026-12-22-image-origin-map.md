@@ -27,7 +27,7 @@
 - `update_images` 返回四键：`scanned`=本轮选中的候选行数，`downloaded`=下载保存成功数，`failed`=下载或保存失败数，`applied`=成功写入/更新 `storage_key` 的行数（≤downloaded）；对账数量只记日志。
 - 详情页：查映射异常只记 warning 原样渲染（不 500）；正文无远程图片 URL 不发查询；现有 `_resolve_image_paths` 逻辑不改，执行顺序是先映射替换再 `_resolve_image_paths`。
 - 首次种子 CLI 只登记 `updated_at >= NOW() - make_interval(days => %s)` 且 `content <> ''` 的文章，幂等 `ON CONFLICT DO NOTHING`，不挂每轮 job。
-- 不改前端模板/CSS/JS、不改 SQLite、不改 `cli/grab.py` 调用参数、不改 `config/config.yaml` 周期配置；`docs/crawler.md`、`docs/storage.md`、`docs/web.md`、`CLAUDE.md` 在 Task 8 同步。
+- 不改前端模板/CSS/JS、不改 SQLite、不改 `cli/grab.py` 调用参数、不改 `config/config.yaml` 周期配置；`docs/crawler.md`、`docs/storage.md`、`docs/web.md`、`AGENTS.md` 在 Task 8 同步。
 
 ## Review Focus
 
@@ -632,7 +632,7 @@ git commit -m "feat(cli): add backfill-image-origins seed command"
 ### Task 8: 文档同步与全量回归
 
 **Files:**
-- Modify: `docs/crawler.md`、`docs/storage.md`、`docs/web.md`、`CLAUDE.md`
+- Modify: `docs/crawler.md`、`docs/storage.md`、`docs/web.md`、`AGENTS.md`
 - Test: 全量 `uv run pytest -q`；核对 `docs/specs/2026-12-22-image-origin-map.md` §8/§9
 
 **Interfaces:**
@@ -641,11 +641,11 @@ git commit -m "feat(cli): add backfill-image-origins seed command"
 
 - [ ] **Step 1: 更新四份文档**
 
-`docs/crawler.md`：图片更新 pipeline 改为队列消费（`image_origins` 登记/待下载/对账自愈/限定调用/返回四键/种子命令），删除“扫正文改写 + 刷新 `content_hash`”描述。`docs/storage.md`：`image_origins` DDL/字段/索引、URL 归一与 sha256 主键、读写方法。`docs/web.md`：详情页渲染查表替换与降级说明。`CLAUDE.md`：同步图片管线、`update_images`、web 详情页渲染行与 `storage` 方法描述，删除旧行为描述。
+`docs/crawler.md`：图片更新 pipeline 改为队列消费（`image_origins` 登记/待下载/对账自愈/限定调用/返回四键/种子命令），删除“扫正文改写 + 刷新 `content_hash`”描述。`docs/storage.md`：`image_origins` DDL/字段/索引、URL 归一与 sha256 主键、读写方法。`docs/web.md`：详情页渲染查表替换与降级说明。`AGENTS.md`：同步图片管线、`update_images`、web 详情页渲染行与 `storage` 方法描述，删除旧行为描述。
 
 - [ ] **Step 2: 检查无旧行为残留断言/描述**
 
-Run: `grep -rn "apply_image_updates\|find_articles_by_image_urls\|scanned.*downloaded.*failed.*applied" news/crawler.py docs/crawler.md docs/web.md CLAUDE.md | head -40`
+Run: `grep -rn "apply_image_updates\|find_articles_by_image_urls\|scanned.*downloaded.*failed.*applied" news/crawler.py docs/crawler.md docs/web.md AGENTS.md | head -40`
 Expected: 代码中旧函数仅定义/暂停调用注释；文档里不再把“扫描正文改写”写成现状。
 
 - [ ] **Step 3: 跑全量测试**
@@ -661,6 +661,6 @@ Run: `uv run pytest -q -m integration`（若无本地 PG/S3 或该 marker 无相
 - [ ] **Step 5: Commit**
 
 ```bash
-git add docs/crawler.md docs/storage.md docs/web.md CLAUDE.md
+git add docs/crawler.md docs/storage.md docs/web.md AGENTS.md
 git commit -m "docs: sync image origin mapping pipeline docs"
 ```

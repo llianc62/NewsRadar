@@ -36,7 +36,7 @@
     - apply：`[LegacyImagePaths] 已迁移：扫描 {scanned} 篇（LIKE 超集），改写 {changed_articles} 篇，共 {rewritten_refs} 处，未解析 {unresolved_refs} 处，实际更新提炼 hash {hash_updates} 行`
     - apply 且 `conflicts > 0` 再打印：`[LegacyImagePaths] 并发冲突 {conflicts} 篇，未覆盖新正文；可重跑补齐`（退出码仍 0）。
 - 不连接真实 PostgreSQL/S3 做写入性操作（worker worktree 无 `.env`）；只跑单元测试。真实 dry-run/apply 与备份硬前置（spec §7：`pg_dump` 两表并验证 `pg_restore` 可恢复，先 `--limit 500` 再全量）由协调者合并后执行。
-- 文档同步：`docs/crawler.md`、`docs/storage.md`、`CLAUDE.md` 写明 `migrate-legacy-image-paths` 命令与规则（含默认 dry-run、`--batch-size`/`--limit`、备份硬前置）。
+- 文档同步：`docs/crawler.md`、`docs/storage.md`、`AGENTS.md` 写明 `migrate-legacy-image-paths` 命令与规则（含默认 dry-run、`--batch-size`/`--limit`、备份硬前置）。
 
 ## Review Focus
 
@@ -614,7 +614,7 @@ git commit -m "feat(cli): add migrate-legacy-image-paths command"
 **Files:**
 - Modify: `docs/crawler.md`（图片 pipeline 命令段，约 `:85-86`）
 - Modify: `docs/storage.md`（约 `:66`、`:77`）
-- Modify: `CLAUDE.md`（CLI 清单约 `:34`、命令示例约 `:95-100`、图片 pipeline 说明约 `:188-189`/`:234`）
+- Modify: `AGENTS.md`（CLI 清单约 `:34`、命令示例约 `:95-100`、图片 pipeline 说明约 `:188-189`/`:234`）
 - Test: 全量 `uv run pytest -q`
 
 **Interfaces:**
@@ -623,9 +623,9 @@ git commit -m "feat(cli): add migrate-legacy-image-paths command"
 
 - [ ] **Step 1: Update docs**
 
-在 `docs/crawler.md` 图片 pipeline 命令段新增一条：`python -m cli migrate-legacy-image-paths [--apply] [--batch-size N] [--limit N]` 一次性把正文旧裸 `images/<file>` 改写为 S3 实际存在的 `news/YYYY-MM-DD/images/<file>`；不传 `--apply` 仅演练；`--limit` 可小批量验证；日期优先级 `updated_at`、`created_at`、`created_at - 1 天`、`created_at + 1 天`；S3 不存在的保持原样并报未解析数（动态口径，具体见 CLI 输出）；只改 `content`、不改 `updated_at`；对改写前后 `content_hash` 变化的文章按 `WHERE content_hash = old_hash` 原子守卫刷新 `news_distilled.content_hash`（不做读时预检）；旧正文乐观锁冲突跳过并报告；可重跑幂等；执行前必须完成 `news_articles`/`news_distilled` 备份并验证可恢复（`pg_dump -Fc`、`pg_restore` 到临时库核对）。同时在 `docs/crawler.md:82` 与 `CLAUDE.md:185` 的“不改写 content/updated_at/content_hash”处加半句“（一次性 `migrate-legacy-image-paths` 迁移 CLI 是存量旧正文的例外）”。
+在 `docs/crawler.md` 图片 pipeline 命令段新增一条：`python -m cli migrate-legacy-image-paths [--apply] [--batch-size N] [--limit N]` 一次性把正文旧裸 `images/<file>` 改写为 S3 实际存在的 `news/YYYY-MM-DD/images/<file>`；不传 `--apply` 仅演练；`--limit` 可小批量验证；日期优先级 `updated_at`、`created_at`、`created_at - 1 天`、`created_at + 1 天`；S3 不存在的保持原样并报未解析数（动态口径，具体见 CLI 输出）；只改 `content`、不改 `updated_at`；对改写前后 `content_hash` 变化的文章按 `WHERE content_hash = old_hash` 原子守卫刷新 `news_distilled.content_hash`（不做读时预检）；旧正文乐观锁冲突跳过并报告；可重跑幂等；执行前必须完成 `news_articles`/`news_distilled` 备份并验证可恢复（`pg_dump -Fc`、`pg_restore` 到临时库核对）。同时在 `docs/crawler.md:82` 与 `AGENTS.md:185` 的“不改写 content/updated_at/content_hash”处加半句“（一次性 `migrate-legacy-image-paths` 迁移 CLI 是存量旧正文的例外）”。
 
-在 `docs/storage.md` 相关条目补充该 CLI 命令及“默认 dry-run、`--apply` 写库、按 `content` 旧值乐观锁、`content_hash = old_hash` 原子守卫、未解析保留、备份硬前置”的说明；在 `CLAUDE.md` 的 `image_origins.py` 命令注释、命令示例和图片 pipeline/旧路径说明中补上 `migrate-legacy-image-paths` 的入口与规则（与上面一致，不夸大；未解析数用动态口径，不写死 5）。
+在 `docs/storage.md` 相关条目补充该 CLI 命令及“默认 dry-run、`--apply` 写库、按 `content` 旧值乐观锁、`content_hash = old_hash` 原子守卫、未解析保留、备份硬前置”的说明；在 `AGENTS.md` 的 `image_origins.py` 命令注释、命令示例和图片 pipeline/旧路径说明中补上 `migrate-legacy-image-paths` 的入口与规则（与上面一致，不夸大；未解析数用动态口径，不写死 5）。
 
 - [ ] **Step 2: Full test suite**
 
@@ -635,7 +635,7 @@ Expected: all pass（无 skip/xfail；记录输出摘要给报告）
 - [ ] **Step 3: Commit**
 
 ```bash
-git add docs/crawler.md docs/storage.md CLAUDE.md
+git add docs/crawler.md docs/storage.md AGENTS.md
 git commit -m "docs: document legacy image path migration"
 ```
 

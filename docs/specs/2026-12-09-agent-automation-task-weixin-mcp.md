@@ -26,7 +26,7 @@ item 42 落地的现状：`report_assistant_definition`（agent/factory.py:129�
 2. 首例 spec `agent/weixin_report.md` 驱动微信增量新闻定时推送，任务轮跑在 default agent 的主会话；指令不落库、以临时上下文（`persist=False`）进模型，报告轮对主会话零写入。
 3. `weixin_notify`（新工具名，主人 2026-12-09 定，取代原 push_weixin_text 命名）落地为 MCP tool，承载于新开的 `agent/mcp/weixin_server.py` 子进程（主人已定选 B）；同一实现提供程序调用入口（daemon/web 代码 import 直调）。
 4. 材料完整到达模型：`get_incremental_news` 结果上限提升到约 120k（per-tool 结果上限，executor 预算公式仍收口）。
-5. 退场清单：`report_assistant_definition`、`report_task_from_config`、`REPORT_TASK_INSTRUCTION`、`REPORT_ASSISTANT_ID`、`_load_report_prompt`、`_full_prompt` 里的 `REPORT_ASSISTANT_ID` 特判（agent/factory.py:378-379）、`agent/ReportAgent.md`（报告格式文案并入 spec，文案需主人过目）、`agent/tools/tools.py` 的 `make_push_tool`、factory 的 `set_weixin_channel` 与 `_resolve_tools` 里 `push_weixin_text` 的特判分支（agent/factory.py:396-403）、`main.py` 的 `_setup_report_agent`、config 的 `_load_weixin_notifier_config`/`_validate_weixin_notifier`；同批更新 CLAUDE.md 与 docs/ 里描述旧机制（报告 agent、weixin.notifier、推送装配路径）的段落。
+5. 退场清单：`report_assistant_definition`、`report_task_from_config`、`REPORT_TASK_INSTRUCTION`、`REPORT_ASSISTANT_ID`、`_load_report_prompt`、`_full_prompt` 里的 `REPORT_ASSISTANT_ID` 特判（agent/factory.py:378-379）、`agent/ReportAgent.md`（报告格式文案并入 spec，文案需主人过目）、`agent/tools/tools.py` 的 `make_push_tool`、factory 的 `set_weixin_channel` 与 `_resolve_tools` 里 `push_weixin_text` 的特判分支（agent/factory.py:396-403）、`main.py` 的 `_setup_report_agent`、config 的 `_load_weixin_notifier_config`/`_validate_weixin_notifier`；同批更新 AGENTS.md 与 docs/ 里描述旧机制（报告 agent、weixin.notifier、推送装配路径）的段落。
 
 **非目标（本期不做）**
 

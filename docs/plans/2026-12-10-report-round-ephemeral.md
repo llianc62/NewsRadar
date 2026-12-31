@@ -211,7 +211,7 @@ git commit -m "chore(agent): 删除 REPORT_PREFIX 死代码与 archive_title 排
 
 **Files:**
 - Modify: `docs/specs/2026-12-09-agent-automation-task-weixin-mcp.md`
-- Modify: `CLAUDE.md`（定时推送 bullet，约 :426）
+- Modify: `AGENTS.md`（定时推送 bullet，约 :426）
 
 **Interfaces:**
 - Consumes: 前四个任务的全部产出。
@@ -221,9 +221,9 @@ git commit -m "chore(agent): 删除 REPORT_PREFIX 死代码与 archive_title 排
 Run: `uv run pytest -q`
 Expected: 全绿，零 skip；数字与报告里的总用例数一致（约 1415+，新增用例计入）。
 
-- [ ] **Step 2: 同步 12-09 spec 三处条目与 CLAUDE.md 定时推送 bullet**
+- [ ] **Step 2: 同步 12-09 spec 三处条目与 AGENTS.md 定时推送 bullet**
 
-CLAUDE.md 定时推送 bullet 两处假话同步：`以【定时报告】前缀预存指令行` 改为 `指令不预存、以临时上下文进模型（persist=False，报告轮零落库）`；句尾 `报告轮随正常对话进记忆提炼（item 49 撤销了报告轮过滤）` 改为 `报告轮零行落库、无可提炼（不进记忆）`。
+AGENTS.md 定时推送 bullet 两处假话同步：`以【定时报告】前缀预存指令行` 改为 `指令不预存、以临时上下文进模型（persist=False，报告轮零落库）`；句尾 `报告轮随正常对话进记忆提炼（item 49 撤销了报告轮过滤）` 改为 `报告轮零行落库、无可提炼（不进记忆）`。
 
 按本改造更新：第 1 节"任务轮在主会话执行、web 聊天室都可见"改为"任务轮在主会话执行（default agent 实例 + default_lock），**会话与聊天室零可见、零落库，唯一输出微信推送**（2026-12-10 主人定）"；第 3 节"指令先以 REPORT_PREFIX 前缀的 user 消息落库"条目改为"指令不落库、以临时上下文进模型"；第 8 节边界 10"失败轮孤儿行属预期"改为"失败轮零行，痕迹仅在 daemon 日志"。
 

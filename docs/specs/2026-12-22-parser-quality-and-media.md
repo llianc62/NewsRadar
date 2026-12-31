@@ -181,7 +181,7 @@ markdown  = _sanitize_markdown_media(formatted)      # ② 再净化
 - `_record_content_fetch_failure`（`crawler.py:1298-1318`）增加可选参数携带首次 `quality_flags` 进 context；重试路径 `mark_failure_retried(task_id, error, error_kind)` 不改签名，flags 随 `error` 字符串保留（仅首次 context 有 `quality_flags`，重试不补）；
 - `hard_fail` 时内容**不落库**（与 `parse_empty` 同样持久化元数据空正文行 + 记 `failed_tasks(content_fetch, error_kind="parse_low_quality")`）；
 - `_should_escalate`（`crawler.py:377-382`）新增 `parse_low_quality`：HTTP 时先升级一次 browser（不学 host），browser 仍低质量才记失败 —— 与 `parse_empty` 同语义，复用 item 75 五步协议，不改锁序；
-- `error_kind` 枚举增加 `parse_low_quality`，`fetch-stats` / 文档（`docs/crawler.md`、`docs/storage.md`、CLAUDE.md）同步；
+- `error_kind` 枚举增加 `parse_low_quality`，`fetch-stats` / 文档（`docs/crawler.md`、`docs/storage.md`、AGENTS.md）同步；
 - RSS inline（`rss.py:532`）只取 `markdown`，忽略新增 `quality` 键，行为不变。
 
 ### 5.4 元数据空值覆盖修复（我的建议，CTO 终审修正）

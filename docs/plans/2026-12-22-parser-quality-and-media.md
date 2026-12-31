@@ -768,7 +768,7 @@ git commit -m "feat(cli): read-only parser-audit command with registry/storage s
 **Files:**
 - Create: `tests/parser_sites/fixtures/jiemian.html`、`yicai.html`、`people.html`、`chinacdc.html`（或 `nea.html`）、`csrc.html`、`gelonghui.html`、`huanqiu.html`、`ifanr.html`
 - Create: `tests/parser_sites/test_coverage_fixtures.py`
-- Modify: `docs/parser.md`、`docs/crawler.md`、`docs/storage.md`、`CLAUDE.md`
+- Modify: `docs/parser.md`、`docs/crawler.md`、`docs/storage.md`、`AGENTS.md`
 
 **Interfaces:**
 - Consumes: Task 4 的 parse 行为；spec §5.6 的 fixture 清单与退化规则。
@@ -807,7 +807,7 @@ Expected: PASS
 - `docs/parser.md`：流水线图更新（汇合点懒加载、video/iframe 语义、fallback 回流、quality 字段、`quality.py` 模块）。
 - `docs/crawler.md`：`parse_low_quality` 升级语义与三元组契约。
 - `docs/storage.md`：`error_kind` 枚举加 `parse_low_quality`、context `quality_flags` 说明。
-- `CLAUDE.md`：`error_kind` 取值列表同步（一处枚举行）。
+- `AGENTS.md`：`error_kind` 取值列表同步（一处枚举行）。
 
 - [ ] **Step 5: 全量回归**
 
@@ -817,7 +817,7 @@ Expected: PASS（integration 按现状 deselected 并在 PR 报告注明数量�
 - [ ] **Step 6: Commit 并开 PR**
 
 ```bash
-git add tests/parser_sites/fixtures tests/parser_sites/test_coverage_fixtures.py cli/parser_audit.py docs/parser.md docs/crawler.md docs/storage.md CLAUDE.md
+git add tests/parser_sites/fixtures tests/parser_sites/test_coverage_fixtures.py cli/parser_audit.py docs/parser.md docs/crawler.md docs/storage.md AGENTS.md
 git commit -m "test(parser): coverage fixtures, audit map and docs for item 74 quality gate"
 ```
 

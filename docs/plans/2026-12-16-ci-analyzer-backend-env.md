@@ -157,11 +157,11 @@ git commit -m "fix(config): analyzer.backend 默认 jieba，支持 ANALYZER_BACK
 
 ---
 
-### Task 2: 文档同步（`env.example` + `CLAUDE.md`）
+### Task 2: 文档同步（`env.example` + `AGENTS.md`）
 
 **Files:**
 - Modify: `env.example:15` 附近
-- Modify: `CLAUDE.md:203`、`CLAUDE.md:528` 附近环境变量表
+- Modify: `AGENTS.md:203`、`AGENTS.md:528` 附近环境变量表
 
 **Interfaces:**
 - Consumes: 无
@@ -176,11 +176,11 @@ git commit -m "fix(config): analyzer.backend 默认 jieba，支持 ANALYZER_BACK
 # export ANALYZER_BACKEND="agent"
 ```
 
-- [ ] **Step 2: 更新 `CLAUDE.md`**
+- [ ] **Step 2: 更新 `AGENTS.md`**
 
-`CLAUDE.md:203` 的 `analyzer.backend: jieba | agent` 说明补充“yaml 默认 `jieba`（CI 无 env）；本地 `.env` 设 `ANALYZER_BACKEND=agent` 启用 LLM 提炼”。
+`AGENTS.md:203` 的 `analyzer.backend: jieba | agent` 说明补充“yaml 默认 `jieba`（CI 无 env）；本地 `.env` 设 `ANALYZER_BACKEND=agent` 启用 LLM 提炼”。
 
-`CLAUDE.md:528` 环境变量表 `MODELS_DISTILL_*` 行之前增加一行：
+`AGENTS.md:528` 环境变量表 `MODELS_DISTILL_*` 行之前增加一行：
 
 ```markdown
 | `ANALYZER_BACKEND` | 覆盖 `analyzer.backend`（`jieba` \| `agent`）；yaml 默认 `jieba`，本地 `.env` 设 `agent` 启用 LLM 提炼；不配则静默走 jieba |
@@ -188,13 +188,13 @@ git commit -m "fix(config): analyzer.backend 默认 jieba，支持 ANALYZER_BACK
 
 - [ ] **Step 3: 验证文档改动**
 
-Run: `grep -n "ANALYZER_BACKEND" env.example CLAUDE.md config/config.yaml config.py tests/test_config.py`
+Run: `grep -n "ANALYZER_BACKEND" env.example AGENTS.md config/config.yaml config.py tests/test_config.py`
 Expected: 上述文件均出现 `ANALYZER_BACKEND`
 
 - [ ] **Step 4: Commit**
 
 ```bash
-git add env.example CLAUDE.md
+git add env.example AGENTS.md
 git commit -m "docs(config): 补充 ANALYZER_BACKEND 环境变量说明"
 ```
 

@@ -20,7 +20,7 @@
 - CLI 流程：加载 `config/config.yaml`；`S3Storage(cfg.get("storage", {}).get("resource", {}))` 构造失败（`ValueError` 或缺配置）→ 打印错误并 `typer.Exit(code=1)`（不构造/不连接 PG）；`PostgreSQL(cfg.get("postgresql", {}))` → `pg.connect()` → `pg.init_schema()` → `run_reconcile_image_origins(pg, storage, days)`；异常打印错误并 `typer.Exit(code=1)`；`finally: pg.close()`；成功打印 `检查 N 行，缺失 M 行，回置待下载 K 行`。
 - `run_reconcile_image_origins(pg: Any, storage: Any, days: int) -> dict`：`list_all_keys` 不存在 → 抛 `RuntimeError("storage 不支持列举对象: <类名>")`；`list_all_keys("news/")` 返回 `None` 或抛异常 → 抛 `RuntimeError("S3 对象列举失败")`；均不得调用 `clear_missing_image_origins`。成功返回 `{"checked": len(mapped), "missing": len(missing), "cleared": cleared}`，其中 `existing = {k for k in keys if "/images/" in k}`，`mapped = pg.list_mapped_image_origins(days) or []`，`missing = [h for h, k in mapped if k not in existing]`，`missing` 非空才调 `pg.clear_missing_image_origins(missing)`（否则 `cleared = 0`）。
 - CLI 不立即下载、不碰 `news_articles`；回置行由下一轮 60 分钟 job 重下。
-- 同步文档：`docs/crawler.md`、`docs/storage.md`、`CLAUDE.md`（如提及对账），并在 `docs/specs/2026-12-22-image-origin-map.md` 顶部加一行修订说明指向 `docs/specs/2026-12-23-image-origin-reconcile-cli.md`。
+- 同步文档：`docs/crawler.md`、`docs/storage.md`、`AGENTS.md`（如提及对账），并在 `docs/specs/2026-12-22-image-origin-map.md` 顶部加一行修订说明指向 `docs/specs/2026-12-23-image-origin-reconcile-cli.md`。
 
 ## Review Focus
 
@@ -172,7 +172,7 @@ git commit -m "refactor(image-origins): move S3 reconcile from scheduled job to 
 ### Task 2: 文档同步与全量回归
 
 **Files:**
-- Modify: `docs/crawler.md`、`docs/storage.md`、`CLAUDE.md`（如提及定时对账）、`docs/specs/2026-12-22-image-origin-map.md`（顶部修订说明）
+- Modify: `docs/crawler.md`、`docs/storage.md`、`AGENTS.md`（如提及定时对账）、`docs/specs/2026-12-22-image-origin-map.md`（顶部修订说明）
 - Test: 全量 `uv run pytest -q`
 
 **Interfaces:**
@@ -181,7 +181,7 @@ git commit -m "refactor(image-origins): move S3 reconcile from scheduled job to 
 
 - [ ] **Step 1: 更新文档**
 
-`docs/crawler.md`：删除每轮 60 分钟 S3 对账/自愈描述；写明定时只消费待下载队列；新增 `python -m cli reconcile-image-origins [--days N]` 手动检查说明（默认 7 天、按 `image_origins.updated_at`、缺失回置待下载由下轮 job 重下）。`docs/storage.md`：`list_mapped_image_origins(days=None)` 可选过滤说明。`CLAUDE.md`：如有“每轮对账”描述同步。`docs/specs/2026-12-22-image-origin-map.md` 顶部加：`> 2026-12-23 修订：定时 S3 全量对账自愈已移除，改为 CLI 手动检查；以 docs/specs/2026-12-23-image-origin-reconcile-cli.md 为准。`
+`docs/crawler.md`：删除每轮 60 分钟 S3 对账/自愈描述；写明定时只消费待下载队列；新增 `python -m cli reconcile-image-origins [--days N]` 手动检查说明（默认 7 天、按 `image_origins.updated_at`、缺失回置待下载由下轮 job 重下）。`docs/storage.md`：`list_mapped_image_origins(days=None)` 可选过滤说明。`AGENTS.md`：如有“每轮对账”描述同步。`docs/specs/2026-12-22-image-origin-map.md` 顶部加：`> 2026-12-23 修订：定时 S3 全量对账自愈已移除，改为 CLI 手动检查；以 docs/specs/2026-12-23-image-origin-reconcile-cli.md 为准。`
 
 - [ ] **Step 2: 全量测试**
 
@@ -191,6 +191,6 @@ Expected: all pass（无新增 skip/xfail；输出摘要写进完成报告）
 - [ ] **Step 3: Commit**
 
 ```bash
-git add docs/crawler.md docs/storage.md CLAUDE.md docs/specs/2026-12-22-image-origin-map.md
+git add docs/crawler.md docs/storage.md AGENTS.md docs/specs/2026-12-22-image-origin-map.md
 git commit -m "docs: document image-origins CLI reconcile and remove periodic reconcile"
 ```

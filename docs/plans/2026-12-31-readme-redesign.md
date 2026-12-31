@@ -15,7 +15,7 @@
 ## Global Constraints
 
 - 中文为主，面向中文用户；不做英文版。
-- 不改任何代码文件（`*.py`、`*.html`、`*.css`、`*.js`）、不改 `docs/` 下已有文档、不改 `CLAUDE.md`、不删 `output/shots/`。
+- 不改任何代码文件（`*.py`、`*.html`、`*.css`、`*.js`）、不改 `docs/` 下已有文档、不改 `AGENTS.md`、不删 `output/shots/`。
 - 旧 README（`git show HEAD:README.md`）的每条事实必须在新 README 或新 docs 文件里保留，措辞可精简但数值/命令/环境变量名/路径不得改。
 - README 目标 130~150 行，硬上限 160 行。
 - 新文件路径固定：`docs/configuration.md`、`docs/cli.md`、`docs/structure.md`、`docs/weixin.md`；截图只有 2 张：`docs/images/readme/hot-news.png`、`agent.png`（每张 < 500 KB）；不做 dashboard 截图。

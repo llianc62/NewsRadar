@@ -352,7 +352,7 @@ MODELS_DISTILL_BASE_URL=https://api.deepseek.com     # 离线档换 http://local
 # embedding 复用现有 KNOWLEDGE_EMBEDDING_*（Ollama nomic-embed-text 768 维）
 ```
 
-离线切换零代码改动：`MODELS_DISTILL_*` 指向 Ollama 即切。原 CLAUDE.md 预留的 `AI_API_*` 变量族不再启用（实施时同步更新 CLAUDE.md 该行）。
+离线切换零代码改动：`MODELS_DISTILL_*` 指向 Ollama 即切。原 AGENTS.md 预留的 `AI_API_*` 变量族不再启用（实施时同步更新 AGENTS.md 该行）。
 
 ---
 

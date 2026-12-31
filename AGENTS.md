@@ -1,6 +1,6 @@
-# CLAUDE.md
+# AGENTS.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+本文件为在此仓库工作的 AI Agent 提供开发指引。
 
 ## Documentation
 
@@ -12,11 +12,11 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - [web.md](docs/web.md) — FastAPI 前端 + 通知系统
 - [daemon.md](docs/daemon.md) — 后台调度 + 启动序列
 - [agent/architecture-v1.md](docs/agent/architecture-v1.md) — AI Agent 子系统设计（Phase 1-3 完成）
-- [agent/configuration.md](docs/agent/configuration.md) — 配置参考
+- [configuration.md](docs/configuration.md) — 配置参考
 - [agent/phase0-chat.md](docs/agent/phase0-chat.md) — 聊天 Agent 设计
 - [agent/news-distillation.md](docs/agent/news-distillation.md) — 新闻提炼与语义检索（已实施）
 
-历史开发记录在 `docs/superpowers/`（plans + specs），不主动加载。
+历史开发记录在 `docs/plans/`、`docs/specs/`，不主动加载。
 
 ## CLI 模块结构
 
