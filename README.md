@@ -19,7 +19,7 @@ NewsRadar 有两种运行模式，可单独使用，也可组合使用：云端�
 
 抓取新闻保存到本地 PostgreSQL（全文搜索、长期保留，避免新闻过期后找不回），并接入 AI Agent：新闻数据分析、AI 聊天室、金融名人角色知识库、微信推送。
 
-## 运行模式比对
+## 运行模式
 
 | | 云端运行（GitHub Actions） | 本地 Daemon |
 |---|---|---|
@@ -70,7 +70,7 @@ ReAct 推理循环 + 多角色定义，支持工具调用、流式回复与 WebS
 python -m cli weixin login   # 显示绑定二维码；若微信要求 PIN，会在终端提示输入
 ```
 
-在 `config/config.yaml` 中将 `weixin.enabled` 设为 `true`，再启动 `python main.py`。微信里发 `/agent 巴菲特` 可切换对应角色聊天；同时每个工作日 9:00 / 12:00 / 20:00 自动生成时段汇总报告推送，也可主动询问相关感兴趣咨询。完整说明见 [docs/weixin.md](docs/weixin.md)。
+在个人微信中发 `/agent {agent name}` 如 `/agent 巴菲特` 可切换对应角色聊天；同时每个工作日 9:00 / 12:00 / 20:00 自动生成时段汇总报告推送，也可主动询问相关感兴趣咨询。完整说明见 [docs/weixin.md](docs/weixin.md)。
 
 ## 数据管线
 
