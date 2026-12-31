@@ -6,6 +6,7 @@ import sys
 import threading
 import time
 import types
+from types import SimpleNamespace
 
 import pytest
 
@@ -282,6 +283,54 @@ def test_waf_challenge_recycles_browser(monkeypatch):
         assert r.ok and "real article" in r.html
         assert FakeCrawler.starts == 2  # initial browser + recycled browser
         assert FakeCrawler.closes >= 1
+    finally:
+        d.close()
+
+
+def test_waf_lane_rotates_browser_context_per_page(monkeypatch):
+    """WAF 会话复用会触发挑战：每页换新上下文后连续请求均成功。"""
+    starts = []
+
+    class ContextAwareCrawler:
+        def __init__(self, config=None):
+            self.config = config
+            self.ctx_pages = 0
+
+        async def start(self):
+            starts.append(1)
+
+        async def arun(self, **kw):
+            limit = getattr(self.config, "max_pages_before_recycle", 0) or 0
+            if limit and self.ctx_pages >= limit:
+                self.ctx_pages = 0
+            self.ctx_pages += 1
+            if self.ctx_pages > 1:
+                return FakeResult(
+                    html='<meta name="aliyun_waf_aa">'
+                         '<title>滑动验证</title>'
+                         '<p>Access Verification slide to complete</p>')
+            return FakeResult(html="<html><body>正文</body></html>")
+
+        async def close(self):
+            pass
+
+    mod = types.ModuleType("crawl4ai")
+    mod.AsyncWebCrawler = ContextAwareCrawler
+    mod.BrowserConfig = lambda **k: SimpleNamespace(**k)
+    mod.CrawlerRunConfig = lambda **k: None
+    monkeypatch.setitem(sys.modules, "crawl4ai", mod)
+
+    d = Downloader(
+        {"crawler": {"waf_request_interval": 0, "max_retry": 1}},
+        max_workers=1, waf_domains={"huxiu.com"})
+    try:
+        for i in (1, 2):
+            r = d.submit(DownloadRequest(
+                url=f"https://www.huxiu.com/article/{i}.html",
+                kind="html")).result(timeout=3)
+            assert r.ok, r.error
+            assert "正文" in r.html
+        assert len(starts) == 1  # 同一浏览器进程内轮换上下文，无需回收
     finally:
         d.close()
 

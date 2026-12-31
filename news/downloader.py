@@ -215,6 +215,9 @@ def _browser_kwargs() -> Dict[str, Any]:
     return dict(
         browser_type="undetected",
         headless=True,
+        # 阿里云 WAF 按浏览器会话(profile/cookie)拉黑：每页轮换上下文，
+        # 避免后续文章复用同一会话命中滑块挑战。
+        max_pages_before_recycle=1,
         extra_args=[
             "--disable-blink-features=AutomationControlled",
             "--no-sandbox",

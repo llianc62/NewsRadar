@@ -70,7 +70,7 @@
   - **SSL EOF 新连接重试**：`error_kind=="ssl_eof"` 时下一次尝试换用一次性新建 Session（保留 headers/hook/proxy 配置，用后关闭）并加 0–1s 抖动退避；证书类 `ssl_error` 不换 Session。
   - **代理直连**：`crawler.proxy_bypass_hosts`（默认 `["csrc.gov.cn"]`，加载时规范化）命中 host 及其子域时使用 `requests.Session(trust_env=False)` 直连（同时忽略环境代理/`NO_PROXY`/`REQUESTS_CA_BUNDLE`/`CURL_CA_BUNDLE`/`.netrc`）；其余走普通 Session；`close()` 关闭两者。
 - **WAF 浏览器通道**：
-  - 每个规范化 host 一条独立 **lane**：独立队列、专用 worker 线程、独立事件循环线程 + `AsyncWebCrawler`（`browser_type="undetected"` + `headless` + 反自动化 args）、独立最小间隔（`waf_request_interval` 默认仍 3 秒 + 0–1s 抖动，本轮不调）、独立重试（`max_retry` 默认仍 3 次）、同域名并发 1，不同域名并行。
+  - 每个规范化 host 一条独立 **lane**：独立队列、专用 worker 线程、独立事件循环线程 + `AsyncWebCrawler`（`browser_type="undetected"` + `headless` + 反自动化 args + `max_pages_before_recycle=1` 每页新浏览器上下文，避免复用会话被阿里云 WAF 挑战）、独立最小间隔（`waf_request_interval` 默认仍 3 秒 + 0–1s 抖动，本轮不调）、独立重试（`max_retry` 默认仍 3 次）、同域名并发 1，不同域名并行。
   - lane 状态 `starting | ready | failed` + `start_error`：启动异常在 lane 线程内捕获并置 `failed`；随后任务立即返回 `"browser lane start failed: <err>"`、`error_kind="browser_start_failed"`（不干等 120s、不误报 `"stopped"`）；只有全局 stop 返回 `"stopped"`。
   - 挑战检测统一走 `looks_like_waf_challenge`（严格判据）；挑战/空 html 返回 `error="WAF challenge detected"`、`error_kind="waf_challenge"`；`arun` 异常或 `result.success=False` 返回 `browser_error`。挑战或导航失败 → 关闭旧浏览器（全新 profile）并重建再试（末次不回收）。阿里云 WAF 按浏览器会话(profile/cookie)拉黑。
   - close 卡住超时 → `_force_stop_crawl4ai_driver` 兜底 `playwright.stop()`，防泄漏 `run-driver` node 进程。
