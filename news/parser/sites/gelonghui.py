@@ -12,7 +12,7 @@
 3. **嵌套 ``<b><i>`` 标签** — markdownify 对 ``<b><i>text</i></b>``
    的 ``***`` 处理有缺陷，相邻 ``<i>`` 标签加重问题。
 
-预处理阶段合并相邻标签、清理空节点、合并标题，
+预处理阶段合并相邻标签、清理空节点、合并标题、截断文末声明/推广噪声，
 之后走通用 readability 管线即可获得格式正确的 Markdown。
 
 TODO: 当前 `_extract` 中的 markdown 后处理（合并拆分标题行、修复 `***` 误加空格）
@@ -21,6 +21,7 @@ TODO: 当前 `_extract` 中的 markdown 后处理（合并拆分标题行、修�
 
 from __future__ import annotations
 
+import html as _html
 import re
 
 from news.parser.parser import HtmlParser
@@ -31,6 +32,27 @@ _EMPTY_STRONG_BR = (
     r'<strong[^>]*>\s*<span[^>]*>\s*<font[^>]*>\s*<br\s*/?>\s*'
     r'</font>\s*</span>\s*</strong>'
 )
+
+_ARTICLE_RE = re.compile(
+    r'(<article\b[^>]*\bclass=["\'][^"\']*\barticle-with-html\b[^"\']*["\'][^>]*>)'
+    r'(.*?)(</article>)',
+    re.DOTALL | re.IGNORECASE,
+)
+_P_RE = re.compile(r'<p\b[^>]*>.*?</p>', re.DOTALL | re.IGNORECASE)
+_DECLARE_RE = re.compile(
+    r'<div\b[^>]*\bclass=["\'][^"\']*\bdeclare\b[^"\']*["\'][^>]*>.*?</div>',
+    re.DOTALL | re.IGNORECASE,
+)
+
+
+def _is_trailing_noise_paragraph(text: str) -> bool:
+    """格隆汇文末站点声明/推广段落的稳定起始标记。"""
+    text = " ".join(text.split())
+    if text.startswith(("欢迎扫码关注", "免责声明：", "格隆汇声明：")):
+        return True
+    return text.startswith("注：") and any(
+        kw in text for kw in ("不构成任何投资建议", "市场有风险", "投资需谨慎")
+    )
 
 
 class GelonghuiParser(HtmlParser):
@@ -73,4 +95,26 @@ class GelonghuiParser(HtmlParser):
             _merge_heading, html, flags=re.DOTALL,
         )
 
+        # 6. 截断文末站点声明/推广噪声（免责声明、扫码关注、格隆汇声明）
+        html = self._strip_trailing_noise(html)
+
+        return html
+
+    @staticmethod
+    def _strip_trailing_noise(html: str) -> str:
+        """移除 ``.declare`` 区块，并从正文首个噪声段落起截断尾部。"""
+        html = _DECLARE_RE.sub('', html)
+        match = _ARTICLE_RE.search(html)
+        if not match:
+            return html
+
+        inner = match.group(2)
+        for p_match in _P_RE.finditer(inner):
+            text = _html.unescape(re.sub(r'<[^>]+>', '', p_match.group(0)))
+            if _is_trailing_noise_paragraph(text):
+                return (
+                    html[:match.start(2)]
+                    + inner[:p_match.start()]
+                    + html[match.end(2):]
+                )
         return html
