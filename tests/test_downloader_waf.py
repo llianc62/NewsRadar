@@ -6,6 +6,7 @@ import sys
 import threading
 import time
 import types
+from types import SimpleNamespace
 
 import pytest
 
@@ -284,6 +285,36 @@ def test_waf_challenge_recycles_browser(monkeypatch):
         assert FakeCrawler.closes >= 1
     finally:
         d.close()
+
+
+def test_waf_lane_recycles_browser_process_per_page(monkeypatch):
+    """crawl4ai 的 max_pages_before_recycle=1 表示每页回收并重启浏览器进程。"""
+    captured = []
+
+    class CapturingCrawler(FakeCrawler):
+        def __init__(self, config=None, **kw):
+            captured.append(config)
+
+        async def start(self):
+            pass
+
+    mod = types.ModuleType("crawl4ai")
+    mod.AsyncWebCrawler = CapturingCrawler
+    mod.BrowserConfig = lambda **k: SimpleNamespace(**k)
+    mod.CrawlerRunConfig = lambda **k: None
+    monkeypatch.setitem(sys.modules, "crawl4ai", mod)
+
+    d = Downloader(
+        {"crawler": {"waf_request_interval": 0, "max_retry": 1}},
+        max_workers=1, waf_domains={"huxiu.com"})
+    try:
+        r = d.submit(DownloadRequest(
+            url="https://www.huxiu.com/article/1.html",
+            kind="html")).result(timeout=3)
+        assert r.ok, r.error
+    finally:
+        d.close()
+    assert captured and captured[0].max_pages_before_recycle == 1
 
 
 def test_waf_challenge_exhausted_returns_waf_kind(monkeypatch):
