@@ -9,23 +9,64 @@
 
 > 多源新闻聚合与智能通知系统：自动抓取 30+ 新闻源，完成正文提取、热度评分、情感分析与关键词提取，通过邮件、微信和 Web 面板呈现，内置 AI 对话 Agent 做新闻问答与事件分析。
 
-两种运行模式：**本地常驻**（`main.py`，PostgreSQL + FastAPI Web 面板，适合长期部署）与**云端 CI**（GitHub Actions，SQLite + S3，每小时抓取 + 每日 4 次邮件通知，零服务器成本）。
+NewsRadar 有两种运行模式，可单独使用，也可组合：云端负责 7×24 小时抓取与邮件推送，本地 daemon 把数据沉淀到自己的数据库并接入 AI Agent。
 
-## 界面预览
+## 两种运行模式
 
-截图取自本地实例：热点新闻（`/hot-news`）与 AI 对话（`/agent`）。
+### 云端运行（GitHub Actions）
 
-**热点新闻（`/hot-news`）**
+**零服务器成本、7×24 小时无人值守**。两个 GitHub Actions 定时任务在云端运行：每小时抓取一次热点新闻，持续监控、不漏掉正在发生的事情；命中关键词的新闻按你关心的话题筛选后，定时发送到邮箱。
+
+- 抓取：`crawler.yml` 每小时 :17 运行，写入 SQLite 按日分库并上传 S3
+- 推送：`notifier.yml` 每日 7 次（北京时间 6/8/12/14/16/20/22 点 :33）读取快照，关键词匹配后发送 HTML 报告邮件
+- 适合：不想维护服务器，只想持续监控热点并接收定向邮件推送
+
+### 本地 Daemon（`main.py`）
+
+**新闻留在本地 + 接入 AI Agent**。`python main.py` 启动常驻进程，抓取新闻保存到本地 PostgreSQL（全文搜索、长期保留，避免新闻过期后找不回），并提供 Web 面板与 AI 聊天室。
+
+- 抓取与存储：每 60 分钟抓取 + 每 60 分钟从 S3 同步云端快照，正文、图片、热度/情感/关键词全量落库
+- AI Agent：新闻数据分析、AI 聊天室、金融名人角色知识库、专业角度的新闻解读
+- 微信：个人微信私聊问答 + 工作日 9:00 / 12:00 / 20:00 定时推送汇总报告
+- 适合：长期部署，沉淀自己的新闻库并做深度分析
+
+## 功能亮点
+
+### 云端：邮件推送
+
+![新闻推送邮件](docs/images/readme/email-report.png)
+
+关键词匹配 → HTML 报告（特别关注组置顶）→ SMTP 发送，SMTP 服务器自动探测；`python -m cli notify --dry-run` 可本地渲染报告预览、不发送。
+
+### 云端：关键词定向推送
+
+在 `config/frequency_words.txt` 配置你关心的热点话题，只有命中的新闻才会推送：
+
+- `[GLOBAL_FILTER]` — 全局过滤：排除不想看的词，每行一个，支持 `/正则/`
+- `[SPECIAL_GROUPS]` — 特别关注：命中的组在邮件报告置顶、微信报告开篇出现
+- 词组定义区 — 按话题分组关注词：支持普通词、`/正则/` 与 `/.../ => 组名` 映射（如 DeepSeek、芯片、能源、光伏）
+
+### 本地：热点新闻
 
 ![热点新闻](docs/images/readme/hot-news.png)
 
-**AI 对话（`/agent`）**
+Web 面板（FastAPI + Jinja2 SSR）：市场概览、热点榜单卡片流、热度排序、当日增量、情感分布、多维筛选与全文搜索；正文与图片自动下载并保存在本地。
+
+### 本地：AI 对话
 
 ![AI 对话](docs/images/readme/agent.png)
 
-## 核心特性
+ReAct 推理循环 + 多角色定义，支持工具调用、流式回复与 WebSocket 审批；带短期/长期记忆。MCP Server 暴露新闻查询工具（`search_news` / `get_hot_topics` / `get_news_detail` / `analyze_sentiment` / `get_source_stats`），支持 stdio / SSE 两种传输。
 
-### 新闻抓取与分析
+### 本地：金融名人角色知识库
+
+内置 9 个角色：巴菲特、格雷厄姆、塔勒布、伍德、黑天鹅视角、事实核查员、行业研究员、宏观分析师、舆情分析师。角色定义是 markdown，用 `python -m cli agent` 管理；专业知识来自 pgvector 知识库（本地 Ollama `nomic-embed-text` 768 维或任意 OpenAI 兼容 `/v1/embeddings` 服务），可导入研报/书籍切片做语义检索。详见 [docs/agent/architecture-v1.md](docs/agent/architecture-v1.md)。
+
+### 本地：微信推送
+
+微信个人号私聊（ClawBot/iLink）接 NewsRadar Agent：发 `/agent 巴菲特` 可临时切换角色；工作日 9:00 / 12:00 / 20:00 自动生成时段汇总报告推送。接入见 [docs/weixin.md](docs/weixin.md)。
+
+## 数据管线
 
 1. **多源抓取** — NewsNow 热点 API + RSS/Atom/JSON Feed，覆盖 30+ 新闻源（华尔街见闻、财联社、新华社、澎湃新闻、36氪等）
 2. **正文提取** — 三级降级流水线：站点定制解析器 → readability → 裸 HTML 剥离，24 个站点解析器 / 29 条 source_id 注册
@@ -34,16 +75,6 @@
 5. **情感分析** — jieba 分词 + 四组词典规则引擎，0-100 情感评分
 6. **关键词提取** — TF-IDF（自定义 IDF 语料）优先，TextRank 兜底
 7. **双存储与云端同步** — PostgreSQL（本地）与 SQLite + S3（云端）共享抓取逻辑；daemon 启动时从 S3 拉取 CI 快照，补下载正文后合并到 PG
-8. **邮件通知** — 关键词匹配 → HTML 报告 → SMTP 发送，SMTP 自动探测
-9. **Web 面板** — FastAPI + Jinja2 SSR：市场概览、分页卡片流、多维度筛选、全文搜索
-
-### AI Agent
-
-1. **对话与推理** — ReAct 推理循环 + 多角色定义，支持工具调用、流式回复、WebSocket 审批
-2. **记忆系统** — 短期对话记忆（PostgreSQL）+ 长期记忆提炼与检索
-3. **知识库检索** — pgvector 语义检索，文档切片入库，embedding 走本地 Ollama（`nomic-embed-text`，768 维）或任意 OpenAI 兼容 `/v1/embeddings` 服务，作为角色专业知识的来源
-4. **MCP Server** — 暴露新闻查询工具（`search_news` / `get_hot_topics` / `get_news_detail` / `analyze_sentiment` / `get_source_stats`），支持 stdio / SSE 两种传输
-5. **微信私聊入口** — 可选直连微信 ClawBot/iLink，消息由 NewsRadar Agent 处理（首版文字私聊）
 
 ## 架构
 
@@ -59,7 +90,7 @@ AI Agent 子系统通过 **Brain**（ModelHub 多模型池）驱动 **Executor**
 - Docker（本地 PostgreSQL 16 + pgvector，对象存储由 Silo 提供）
 - Ollama（知识库 embedding，`knowledge.enabled: true` 时必需）
 
-### 安装与启动
+### 方式一：本地 Daemon
 
 ```bash
 # 1. Python 依赖
@@ -83,16 +114,15 @@ ollama pull nomic-embed-text      # 768 维，需与 KNOWLEDGE_EMBEDDING_DIM 一
 python main.py
 ```
 
-打开 <http://localhost:8000> 进入 Web 面板。微信个人号接入（`python -m cli weixin login` 扫码登录后启用 `weixin.enabled`）见 [docs/weixin.md](docs/weixin.md)；全部配置项见 [docs/configuration.md](docs/configuration.md)。
+打开 <http://localhost:8000> 进入 Web 面板。微信个人号接入（`python -m cli weixin login` 扫码登录后启用 `weixin.enabled`）见 [docs/weixin.md](docs/weixin.md)；全部配置项见 [docs/configuration.md](docs/configuration.md)。配置 `CLOUD_S3_*` 后，daemon 会定时把云端抓取的快照同步到 PostgreSQL。
 
-### 云端 CI 模式
+### 方式二：云端运行（GitHub Actions）
 
-GitHub Actions 定时执行，零服务器成本；SQLite 快照与图片上传到 S3，本地 daemon 启动时自动同步到 PostgreSQL：
+1. fork 本仓库，在 Actions 页启用 `News Crawl`（`crawler.yml`）与 `News Notify`（`notifier.yml`）
+2. 在 Settings → Secrets and variables → Actions 配置 `CLOUD_S3_*`（SQLite 快照与图片存储）与 `EMAIL_FROM_ADDR` / `EMAIL_TO_ADDR` / `EMAIL_PASSWORD`
+3. 按需修改 `config/frequency_words.txt` 的关键词分组，提交到默认分支即可生效
 
-```bash
-python -m cli crawl    # 抓取新闻（SQLite 模式，用于 CI）
-python -m cli notify   # 发送通知邮件
-```
+抓取与推送分别按 `crawler.yml` / `notifier.yml` 的 cron 定时执行，也可在 Actions 页手动触发一次验证。
 
 ## 开发
 
