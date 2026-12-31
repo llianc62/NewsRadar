@@ -34,8 +34,20 @@ class ToolCallRecord:
     error: str = ""
 
 
+@dataclass
+class ToolContext:
+    """Per-call runtime context injected into context-aware tools."""
+    user_id: str
+    session_id: str
+    agent_id: str
+    ctx: Any
+    remaining_budget: int = 0
+
+
 class BaseTool(ABC):
     """所有工具的基类。"""
+
+    ephemeral_allowed: bool = True
 
     @property
     @abstractmethod
@@ -58,6 +70,19 @@ class BaseTool(ABC):
     async def execute(self, **kwargs: Any) -> str:
         """执行工具调用，返回文本结果。"""
         ...
+
+
+class ContextAwareTool(BaseTool):
+    """Tool that receives a :class:`ToolContext` from the executor."""
+
+    @abstractmethod
+    async def execute_with_context(self, tool_ctx: ToolContext,
+                                   **kwargs: Any) -> str:
+        """Execute with runtime context (user/session/agent/budget)."""
+        ...
+
+    async def execute(self, **kwargs: Any) -> str:
+        return "[Error] 该工具需要运行时上下文，不能直接调用"
 
 
 class FunctionTool(BaseTool):

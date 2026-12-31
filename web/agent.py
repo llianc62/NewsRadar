@@ -122,22 +122,28 @@ class ChatSession:
         return self.agents[key]
 
     async def history_messages(self) -> list[dict]:
-        """有序对话记录 -- 就近读取:current_agent 优先,None/异常/空兜底 DB。"""
+        """有序对话记录 -- DB 冷记忆投影(user/assistant)权威,不读内存窗口。
+
+        P2 memory.load 不再把全量历史载入 ctx.messages;重连/角色切换后
+        只有 DB 投影能保证历史不截断。DB 不可用/异常时才退回内存视图。
+        """
+        if self.db is not None:
+            try:
+                rows = await asyncio.to_thread(
+                    self.db.get_agent_messages, self.session_id, None)
+                return [
+                    {"role": r["role"], "content": r["content"]}
+                    for r in (rows or [])
+                    if r.get("role") in ("user", "assistant")
+                ]
+            except Exception:
+                pass  # DB 异常 -> 兜底 current_agent
         if self.current_agent is not None:
             try:
-                msgs = self.current_agent.get_conversation()
-                if msgs:
-                    return msgs
+                return self.current_agent.get_conversation()
             except Exception:
-                pass  # agent 读取异常 -> 兜底 DB
-        if self.db is None:
-            return []
-        try:
-            rows = await asyncio.to_thread(
-                self.db.get_agent_messages, self.session_id, None)
-            return [{"role": r["role"], "content": r["content"]} for r in rows]
-        except Exception:
-            return []
+                return []
+        return []
 
     def notify_closed(self, app_state) -> None:
         """WS 断开：等本轮落库后触发记忆提炼（fire-and-forget，非关闭会话）。"""
@@ -236,20 +242,16 @@ async def _drive(
     model_name: str,
     *,
     default_lock: asyncio.Lock | None = None,
-    save_user: bool = False,
     running_mode: str = "normal",
 ) -> None:
     """泵 agent.chat_stream -- buffer 累积 + 广播给订阅者。
 
-    主会话时在任务内取 ``default_lock``（不阻塞 WS 收包）并把 user 落库
-    挪进锁内（防 activate 类写操作与落库劈叉）。其余语义同前:
-    先累积后广播;assistant 落库由 agent 内部 _finalize。
+    主会话时在任务内取 ``default_lock``（不阻塞 WS 收包）；
+    user/assistant/tool 落库由 agent 内部 ColdStore 路径负责。
     """
     try:
         if default_lock is not None:
             async with default_lock:
-                if save_user:
-                    await asyncio.to_thread(_save_user_message, sess, message)
                 agent.running_mode = running_mode
                 await _pump_stream(sess, ct, agent, message, session_id,
                                    model_name)
@@ -339,23 +341,6 @@ def _build_chat_agent(app_state) -> DefaultAgent:
     return app_state.agent_factory.build(default_assistant_definition())
 
 
-def _save_user_message(sess: ChatSession, message: str) -> None:
-    """接口层落库 user（同步，调用方决定时机：主会话在锁内）。失败降级。"""
-    if sess.db is None:
-        return
-    try:
-        key = sess.current_key or "chat"
-        # 默认助手已转正为固定 ID 的角色;存量 "0" 行仅历史遗留
-        agent_id = (
-            key[len("agent:"):] if key.startswith("agent:")
-            else DEFAULT_ASSISTANT_ID
-        )
-        sess.db.save_agent_message(sess.session_id, "user", message,
-                                   agent_id=agent_id)
-    except Exception as e:
-        print(f"[Agent] user 消息落库失败(降级): {e}")
-
-
 async def _start_chat(
     sess: ChatSession,
     message: str,
@@ -400,17 +385,13 @@ async def _start_chat(
 
     agent = sess.current_agent
 
-    if not is_main:
-        # 非主会话：接口层落库 user（接收即存）
-        await asyncio.to_thread(_save_user_message, sess, message)
-
     ct = ChatTask(session_id=sess.session_id)
     agent.executor._approval_callback = ct.request_approval
 
     ct.task = asyncio.create_task(_drive(
         sess, ct, agent, message, sess.session_id, model_name,
         default_lock=_default_lock(app_state) if is_main else None,
-        save_user=is_main, running_mode=running_mode,
+        running_mode=running_mode,
     ))
     sess.chat_task = ct
     return ct
@@ -534,10 +515,14 @@ async def create_session(request: Request, response: Response):
 async def delete_session(request: Request, session_id: int):
     """删除会话；删的是主会话则兜底重建（锁内，防与在跑轮竞态）。"""
     db = request.app.state.db
-    deleted = db.delete_agent_session(session_id)
+    factory = getattr(request.app.state, "agent_factory", None)
+    cold_store = getattr(factory, "cold_store", None) if factory else None
+    if cold_store is not None:
+        deleted = await cold_store.delete_session(session_id)
+    else:
+        deleted = db.delete_agent_session(session_id)
     if not deleted:
         return JSONResponse({"ok": False, "error": "会话不存在"}, status_code=404)
-    factory = getattr(request.app.state, "agent_factory", None)
     if (factory is not None and getattr(factory, "default_agent", None)
             and session_id == factory.default_session_id):
         # 主会话兜底（destroy + ensure/rebuild）持跨端锁：
@@ -557,6 +542,71 @@ async def get_messages(request: Request, session_id: int, limit: int = 50):
     db = request.app.state.db
     messages = db.get_agent_messages(session_id, limit=limit)
     return {"messages": messages}
+
+
+# ── REST: 手动压缩（P2 layered context） ──────────────────────────
+
+@router.post("/api/agent/sessions/{session_id}/compact")
+async def compact_session(request: Request, session_id: int):
+    """手动触发会话压缩（同一把 session 锁，不涉及报告 ephemeral 轮）。"""
+    db = request.app.state.db
+    row = db.get_session_acl_row(session_id)
+    if row is None:
+        return JSONResponse({"ok": False, "error": "会话不存在"},
+                            status_code=404)
+    actor = getattr(request.state, "actor", "owner") or "owner"
+    cfg = getattr(request.app.state, "agent_config", {}) or {}
+    require_owner = bool(
+        (cfg.get("session_handover") or {}).get("require_owner", True))
+    owner = str(row.get("owner_agent_id") or "0")
+    if require_owner and actor not in ("owner", owner):
+        return JSONResponse({"ok": False, "error": "not allowed"},
+                            status_code=403)
+    factory = getattr(request.app.state, "agent_factory", None)
+    compactor = getattr(factory, "compactor", None) if factory else None
+    if compactor is None:
+        return JSONResponse({"ok": False, "error": "compactor unavailable"},
+                            status_code=503)
+    user_id = str(row.get("user_id") or "owner")
+    result = await compactor.manual_compact(session_id, user_id=user_id)
+    return {
+        "triggered": bool(result.get("triggered", True)),
+        "summarized": int(result.get("summarized", 0)),
+        "merged": int(result.get("merged", 0)),
+        "evicted": int(result.get("evicted", 0)),
+        "error": result.get("error"),
+    }
+
+
+# ── REST: 会话移交（owner_agent_id 转移） ──
+
+@router.post("/api/agent/sessions/{session_id}/handover")
+async def handover_session(request: Request, session_id: int,
+                           body: dict | None = None):
+    from agent.handover import SessionHandoverService
+
+    db = request.app.state.db
+    row = db.get_session_acl_row(session_id)
+    if row is None:
+        return JSONResponse({"ok": False, "error": "会话不存在"},
+                            status_code=404)
+    target = str((body or {}).get("target_agent_id") or "").strip()
+    if not target:
+        return JSONResponse({"ok": False, "error": "target_agent_id required"},
+                            status_code=400)
+    actor = getattr(request.state, "actor", "owner") or "owner"
+    cfg = getattr(request.app.state, "agent_config", {}) or {}
+    require_owner = bool(
+        (cfg.get("session_handover") or {}).get("require_owner", True))
+    service = SessionHandoverService(db, require_owner=require_owner)
+    try:
+        res = await service.handover(session_id, target, actor=actor)
+    except PermissionError as e:
+        return JSONResponse({"ok": False, "error": str(e)}, status_code=403)
+    except ValueError as e:
+        return JSONResponse({"ok": False, "error": str(e)}, status_code=400)
+    return {"session_id": session_id,
+            "owner_agent_id": res["owner_agent_id"]}
 
 
 # ── Helper: AgentDefinition → JSON-safe dict ──────────────────────

@@ -153,6 +153,7 @@ class FakeAgent:
         self.reply = reply
         self.activated: list[str] = []
         self.frozen = 0
+        self.chat_calls: list[tuple] = []
 
     async def activate(self, session_id: str):
         self.activated.append(session_id)
@@ -161,6 +162,7 @@ class FakeAgent:
         self.frozen += 1
 
     async def chat_stream(self, text: str, *, session_id: str, model_name: str):
+        self.chat_calls.append((text, session_id, model_name))
         yield self.reply
 
 
@@ -277,8 +279,10 @@ def test_message_routes_to_newsradar_agent_and_sends_reply(tmp_path: Path):
         assert channel.client.sent == [
             {"recipient": OWNER, "text": "reply:默认助手", "context_token": "ctx"}
         ]
-        # user 消息归属默认助手固定 ID(不再是遗留占位 "0")
-        assert db.saved == [(17, "user", "最近有什么热点", DEFAULT_ASSISTANT_ID)]
+        # 接口层不再直接落库 user；user 行由 executor/ColdStore 按 turn 写入
+        assert db.saved == []
+        assert factory.agents[DEFAULT_ASSISTANT_ID].chat_calls == [
+            ("最近有什么热点", "17", "quick")]
         assert channel.account["agent_sessions"][OWNER] == 17
         # 每轮回复后 fire-and-forget 提炼,微信会话才能沉淀长期记忆
         assert extractor.poked == [("weixin", 17)]
@@ -307,13 +311,14 @@ def test_agent_command_switches_role_and_routes_messages(tmp_path: Path):
         assert channel.client.sent[-1] == {
             "recipient": OWNER, "text": "已切换到 巴菲特。", "context_token": "ctx"
         }
-        # 旧 agent freeze;命令本身不进 LLM(无新增 save/回复)
+        # 旧 agent freeze;命令本身不进 LLM(无新增回复)
         assert factory.agents[DEFAULT_ASSISTANT_ID].frozen == 1
-        assert len(db.saved) == 1
+        assert len(factory.agents[DEFAULT_ASSISTANT_ID].chat_calls) == 1
 
-        # 2) 后续消息走新角色,user 落库 agent_id = 角色 id
+        # 2) 后续消息走新角色(该角色实例收到本轮)
         await channel._handle_message(_msg("你怎么看宏观"))
-        assert db.saved[-1] == (17, "user", "你怎么看宏观", buffett.id)
+        assert factory.agents[buffett.id].chat_calls == [
+            ("你怎么看宏观", "17", "quick")]
         assert channel.client.sent[-1]["text"] == "reply:巴菲特"
 
         # 3) 切回默认助手:freeze 角色 agent,回复走缓存默认 agent
@@ -321,7 +326,9 @@ def test_agent_command_switches_role_and_routes_messages(tmp_path: Path):
         assert channel.client.sent[-1]["text"] == "已切换到默认助手。"
         assert factory.agents[buffett.id].frozen == 1
         await channel._handle_message(_msg("谢谢"))
-        assert db.saved[-1] == (17, "user", "谢谢", DEFAULT_ASSISTANT_ID)
+        assert factory.agents[DEFAULT_ASSISTANT_ID].chat_calls[-1] == (
+            "谢谢", "17", "quick")
+        assert db.saved == []
         assert channel.client.sent[-1]["text"] == "reply:默认助手"
         # 切回缓存的默认 agent 会 activate 重载(缺角色期间的轮次)
         assert factory.agents[DEFAULT_ASSISTANT_ID].activated == ["17", "17"]
@@ -357,14 +364,16 @@ def test_configured_agent_id_sets_channel_default(tmp_path: Path):
             tmp_path, db, factory, config_extra={"agent_id": buffett.id})
         await channel._handle_message(_msg("你好"))
         # 配置的通道默认角色直接生效,无需 /agent 命令
-        assert db.saved[-1] == (17, "user", "你好", buffett.id)
+        assert factory.agents[buffett.id].chat_calls == [("你好", "17", "quick")]
         assert channel.client.sent[-1]["text"] == "reply:巴菲特"
         # 配置角色被删 + 缓存冷启动(如重启):回退默认助手,
         # 且 _current 落定空串,后续轮次不再重复查库重复告警
         db.definitions = []
         channel._agents.pop(f"{OWNER}|{buffett.id}")
         await channel._handle_message(_msg("还在吗"))
-        assert db.saved[-1][3] == DEFAULT_ASSISTANT_ID
+        assert factory.agents[DEFAULT_ASSISTANT_ID].chat_calls[-1] == (
+            "还在吗", "17", "quick")
+        assert db.saved == []
         assert channel._current[OWNER] == ""
         assert channel.client.sent[-1]["text"] == "reply:默认助手"
 
@@ -448,8 +457,8 @@ async def test_default_turn_uses_main_session(tmp_path: Path):
     _wire_default_agent(factory)
     channel = _make_default_channel(tmp_path, db, factory)
     await channel._handle_message(_msg("今天有什么热点"))
-    # user 落主会话 + 常驻默认助手执行（session = 主会话 id）
-    assert db.saved == [(7, "user", "今天有什么热点", DEFAULT_ASSISTANT_ID)]
+    # 常驻默认助手执行（session = 主会话 id）；接口层不直接写 user 行
+    assert db.saved == []
     assert factory.default_agent.chat_calls == [("今天有什么热点", "7", "quick")]
     assert channel.client.sent[0]["recipient"] == OWNER
 
@@ -463,9 +472,11 @@ async def test_default_turn_waits_for_main_lock(tmp_path: Path):
         t = asyncio.create_task(
             channel._handle_message(_msg("排队消息")))
         await asyncio.sleep(0.05)
-        assert db.saved == [], "锁被占时微信轮必须排队"
+        assert factory.default_agent.chat_calls == [], "锁被占时微信轮必须排队"
+        assert db.saved == []
     await t
-    assert db.saved == [(7, "user", "排队消息", DEFAULT_ASSISTANT_ID)]
+    assert factory.default_agent.chat_calls == [("排队消息", "7", "quick")]
+    assert db.saved == []
 
 
 @pytest.mark.asyncio
@@ -477,10 +488,11 @@ async def test_role_turn_same_session(tmp_path: Path):
     db.definitions = [_buffett()]
     await channel._handle_message(_msg("/agent 巴菲特"))
     await channel._handle_message(_msg("你好"))
-    assert db.saved[-1] == (7, "user", "你好", _buffett().id)
     role = factory.agents.get(_buffett().id)
     assert role is not None
+    assert role.chat_calls == [("你好", "7", "quick")]
     assert role.activated == ["7"]
+    assert db.saved == []
 
 
 @pytest.mark.asyncio
@@ -543,7 +555,7 @@ async def test_switch_to_deleted_role_routes_back_clean(tmp_path: Path):
 
     await channel._handle_message(_msg("你好"))
     assert db.defn_lookups == 1, "下一轮不得重复查失效角色"
-    assert db.saved[-1] == (7, "user", "你好", DEFAULT_ASSISTANT_ID)
+    assert factory.default_agent.chat_calls[-1] == ("你好", "7", "quick")
     assert channel.client.sent[-1]["text"] == "主回复"
 
 

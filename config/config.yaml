@@ -364,7 +364,19 @@ web:
   host: "0.0.0.0"
   port: 8000
 
+# P2 分层上下文预算（顶层主配置 = 工作上下文预算 W；校验失败会拒绝启动）
+context:
+  working_budget_preset: "128k"   # 96k | 128k | 192k | 256k | 384k
+  # working_budget_tokens: 128000 # 高级自定义 W（覆盖预设，仍走统一校验）
+  fixed_overhead_tokens: 8000     # F 固定开销缺省预算
+  trigger_ratio: 0.5              # T = floor(trigger_ratio * W)
+  top_n_turns: 2                  # Top N 全保真轮数：1 | 2 | 3（禁止 0）
+  summary_merge_min_blocks: 2
+  summary_merge_max_depth: 2
+  max_blocks_per_compaction: 2
+
 agent:
+  # 以下旧压缩配置仅保留加载/启动兼容，P2 新上下文路径不再读取。
   window_size: 20            # raw 轮数上限(自适应收缩起点)
   max_context_tokens: 128000 # LLM 上下文物理上限
   compress_threshold: 0.7    # 高水位: 触发压缩/停手
@@ -373,6 +385,8 @@ agent:
   memory_enabled: true
   compression_strategy: window
   default_model: quick
+  user_id: "owner"           # 冷记忆逻辑隔离用户（P0 默认单用户 owner）
+  cold_outbox_dir: "data/agent_cold_outbox"  # 冷记忆写失败本地脱敏 outbox
   # 模型配置 - key 为别名(default/quick/deep)，value 为 {protocol, model, base_url, api_key}。
   # env 覆盖：MODELS_<NAME>_MODEL / _BASE_URL / _API_KEY。必填，缺失时 load_config 报错。
   models:
@@ -381,6 +395,11 @@ agent:
       model: deepseek-flash
       base_url: "https://api.deepseek.com"
       api_key: ""
+      context_window_tokens: 1000000  # W_model 物理窗口（仅硬上限）
+      max_output_tokens: 8000         # R_out
+      safety_tokens: 8000             # R_safe
+      # budget:                       # per-model 覆盖顶层 context.* 任意键
+      #   top_n_turns: 3
     quick:
       protocol: openai
       model: deepseek-flash
@@ -398,6 +417,54 @@ agent:
       model: deepseek-flash
       base_url: "https://api.deepseek.com"
       api_key: ""
+
+# 冷记忆大 payload 外置阈值（按 token 估算）与分层 TTL（天；0=永久）。
+blob:
+  threshold_tokens: 8000
+retention:
+  message_days: 365
+  tool_reasoning_days: 90
+redaction:
+  enabled: true
+  patterns: []
+
+# P1 canonical facts / history retrieval / handover / extraction.
+facts:
+  max_tokens: 3000
+  consolidate_conflict_threshold: 3
+  consolidate_interval_hours: 24
+retrieval:
+  allow_main_session_read: false
+  trigger: tool            # tool | prefetch_hint（预留）
+  chunk_max_tokens: 800
+  snippet_max_tokens: 120
+  read_max_tokens: 8000
+  top_k: 5
+  rrf_k: 60
+  backfill_batch_size: 32
+  # Opt-in semantic retrieval (default off -> keyword-only). The embedding
+  # client is independent from the knowledge-base client.
+  embedding:
+    enabled: false
+    provider: openai_compatible   # openai_compatible | ollama
+    model: ""
+    base_url: ""
+    api_key: ""
+    # dim: leave unset to track KNOWLEDGE_EMBEDDING_DIM (must match the
+    # retrieval_chunks.embedding column; mismatch disables semantic search).
+    # Local Ollama example:
+    # provider: ollama
+    # model: nomic-embed-text
+    # base_url: http://127.0.0.1:11434/v1
+    # api_key: ollama
+    # dim: 768
+  # Legacy flat keys kept load-compatible:
+  embedding_enabled: false
+  embedding_model: ""
+session_handover:
+  require_owner: true
+extraction:
+  interval_minutes: 5
 
 # MCP 新闻服务 — 独立 HTTP 服务，提供 search_news/get_hot_topics 等工具。
 # Agent 通过工厂共享的一条 SSE 长连接调用，服务端 async 处理并发。

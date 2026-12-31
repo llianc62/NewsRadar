@@ -64,6 +64,29 @@ def _tool_calls_to_api(tool_calls: list[dict]) -> list[dict]:
     ]
 
 
+async def _record_chat_call(ctx: Context, ai: Any, tool_schemas, started: float,
+                            model_version: str) -> None:
+    """Record one chat call's usage; observation failures never affect the run."""
+    if getattr(ctx, "observer", None) is None:
+        return
+    try:
+        from .observability import context_breakdown, extract_usage
+        active = getattr(ctx, "active_context", None)
+        breakdown = context_breakdown(ctx, tool_schemas)
+        if (active is not None
+                and not isinstance(getattr(ctx, "_context_sections", None), dict)
+                and hasattr(active, "breakdown")):
+            breakdown = await active.breakdown(ctx, tool_schemas)
+        await ctx.observer.record_usage(
+            ctx, purpose="chat", model=model_version,
+            usage=extract_usage(ai),
+            latency_ms=int((time.monotonic() - started) * 1000),
+            context_breakdown=breakdown,
+        )
+    except Exception as e:
+        logger.warning("agent observation failed: %s", e)
+
+
 def _ai_usage_to_dict(ai: Any) -> dict:
     """将 ``AIMessage.usage_metadata`` 转为兼容的 usage dict。"""
     um = getattr(ai, "usage_metadata", None)
@@ -181,7 +204,8 @@ class Executor(ABC):
         ...
 
     async def _exec_tool_with_policy(
-        self, tools, name: str, args: dict, running_mode: str = "normal"
+        self, tools, name: str, args: dict, running_mode: str = "normal",
+        tool_context=None,
     ) -> str:
         """执行工具调用，带策略拦截。"""
         from .tools import Registry
@@ -201,7 +225,8 @@ class Executor(ABC):
             if self._approval_callback:
                 decision = await self._approval_callback(tool.get_def(), args)
                 if decision.get("approved"):
-                    return await tools.execute(name, args)
+                    return await tools.execute(
+                        name, args, tool_context=tool_context)
                 return (
                     f"[Policy] 工具调用被拒绝: "
                     f"{decision.get('reason', '需要人工审批')}"
@@ -211,7 +236,7 @@ class Executor(ABC):
                 f"但未配置审批回调"
             )
 
-        return await tools.execute(name, args)
+        return await tools.execute(name, args, tool_context=tool_context)
 
     @staticmethod
     def _check_policy(tool, running_mode: str = "normal") -> PolicyResult:
@@ -285,26 +310,38 @@ class ReActExecutor(Executor):
                 await self._knowledge.search(ctx)
             except Exception as e:
                 logger.warning("knowledge.search failed, degrade: %s", e)
+        ctx.turn_start_index = len(ctx.messages)
         ctx.messages.append(Message(role="user", content=ctx.user_input))
-        try:
-            await ctx.compress()
-        except Exception as e:
-            logger.warning("ctx.compress failed, degrade: %s", e)
-        # 每轮相关记忆检索(LongTerm 实现,其余 no-op)
-        try:
-            await self._memory.load_turn(ctx)
-        except Exception as e:
-            logger.warning("memory.load_turn failed, degrade: %s", e)
+        if getattr(ctx, "persist", True):
+            begin_turn = getattr(self._memory, "begin_turn", None)
+            if begin_turn is not None:
+                try:
+                    await begin_turn(ctx, ctx.messages[-1])
+                except Exception as e:
+                    logger.warning("memory.begin_turn failed, degrade: %s", e)
+            compactor = getattr(ctx, "compactor", None)
+            active = getattr(ctx, "active_context", None)
+            if compactor is not None and active is not None and ctx.session_id:
+                try:
+                    waited = await compactor.await_pending(str(ctx.session_id))
+                    if waited is False:
+                        await compactor.run_compaction(
+                            str(ctx.session_id),
+                            user_id=str(getattr(ctx, "user_id", "") or "owner"),
+                            trigger="fallback", current_ctx=ctx)
+                except Exception as e:
+                    logger.warning("compaction wait/fallback failed, degrade: %s", e)
 
     # ── LLM 消息拼装 ───────────────────────────────────────────
 
-    def _build_llm_messages(self, ctx: Context) -> list[dict]:
-        """视图派生(不删 ``ctx.messages``):system + memories + 最近窗口。
+    async def _build_llm_messages(self, ctx: Context) -> list[dict]:
+        """视图派生(不删 ``ctx.messages``):委托 ActiveContext 或旧窗口。
 
-        只保留最近 ``ctx.raw_turns`` 轮;已完成轮投影为 user+final assistant
-        纯文本(滤掉 tool/tool_calls/reasoning),当前轮原样保留以维持工具
-        调用配对(API 强制)。``ctx.messages`` 全程只增不删。
+        有 ``ctx.active_context`` 时走分层视图(system/facts/blocks/Top N/
+        当前轮);无则保留旧内存窗口(隔离单测兼容)。
         """
+        if getattr(ctx, "active_context", None) is not None:
+            return await ctx.active_context.build_messages(ctx)
         msgs: list[dict] = []
         if ctx.system_prompt:
             msgs.append({"role": "system", "content": ctx.system_prompt})
@@ -358,7 +395,8 @@ class ReActExecutor(Executor):
             try: await h.before_chat(ctx)
             except Exception as e: logger.warning("before_chat hook: %s", e)
 
-        llm_messages = self._build_llm_messages(ctx)
+        llm_messages = await self._build_llm_messages(ctx)
+        started = time.monotonic()
         ai = await self._call_llm(client, llm_messages, tool_schemas, ctx)
 
         for h in self._hooks:
@@ -372,6 +410,7 @@ class ReActExecutor(Executor):
             ctx.last_input_tokens = usage.get("prompt_tokens", 0)
             ctx.total_input_tokens += usage.get("prompt_tokens", 0)
             ctx.total_output_tokens += usage.get("completion_tokens", 0)
+        await _record_chat_call(ctx, ai, tool_schemas, started, model_version)
         return ai, tool_calls, finish_reason
 
     @staticmethod
@@ -387,7 +426,9 @@ class ReActExecutor(Executor):
         )
 
     async def _loop(self, ctx: Context) -> None:
-        tool_schemas = self._tools.get_schemas() if self._tools else None
+        tool_schemas = (
+            self._tools.get_schemas(persist=ctx.persist)
+            if self._tools else None)
         client = self._brain.get(ctx.model_name or "default")
         model_version = self._brain.get_model_version(ctx.model_name or "default")
         tool_rounds = 0
@@ -440,6 +481,19 @@ class ReActExecutor(Executor):
 
     # ── 工具执行 (Task 8) ──────────────────────────────────────
 
+    @staticmethod
+    def _budget_values(ctx: Context) -> tuple[int, int, int]:
+        """Return (work_tokens, stop_tokens, read_max_tokens)."""
+        wb = getattr(ctx, "working_budget", None)
+        if wb is not None:
+            return (
+                max(1, int(wb.working_budget_tokens)),
+                max(1, int(wb.trigger_tokens)),
+                max(1, int(wb.read_max_tokens)),
+            )
+        legacy = int(ctx.compress_threshold * ctx.max_context_tokens)
+        return max(1, legacy), max(1, legacy), MAX_LEN
+
     async def _execute_tool(
         self, tc: dict, ctx: Context, cap: int | None = None,
     ) -> Message:
@@ -450,12 +504,36 @@ class ReActExecutor(Executor):
                 if new is not None: args = new
             except Exception as e: logger.warning("before_tool hook: %s", e)
 
+        from .tools import Registry
+        from .tools.base import ToolContext
+        if not getattr(ctx, "persist", True) and isinstance(self._tools, Registry):
+            t = self._tools.get_tool(name)
+            if t is not None and not getattr(t, "ephemeral_allowed", True):
+                return Message(
+                    role="tool", tool_call_id=tc.get("id", ""),
+                    content=f"[Policy] 工具 '{name}' 在临时/报告轮不可用",
+                    name=name,
+                )
+        work_tokens, _stop_tokens, read_cap = self._budget_values(ctx)
+        remaining = max(0, work_tokens - int(ctx.last_input_tokens or 0))
+        if name in ("search_history", "read_history"):
+            remaining = min(remaining, read_cap)
+        tool_ctx = ToolContext(
+            user_id=str(getattr(ctx, "user_id", "") or "owner"),
+            session_id=str(getattr(ctx, "session_id", "") or ""),
+            agent_id=str(getattr(ctx, "agent_id", "") or "0"),
+            ctx=ctx,
+            remaining_budget=remaining,
+        )
         tr = ToolResult(name=name, args=args, tool_call_id=tc.get("id", ""))
         start = time.monotonic()
         for attempt in range(self._tool_max_retries + 1):
             try:
-                raw = await self._exec_tool_with_policy(self._tools, name, args, ctx.running_mode)
+                raw = await self._exec_tool_with_policy(
+                    self._tools, name, args, ctx.running_mode,
+                    tool_context=tool_ctx)
                 tr.result = raw
+                tr.raw_result = raw
                 tr.success = True
                 break
             except Exception as e:
@@ -467,16 +545,16 @@ class ReActExecutor(Executor):
                     tr.success = False
         tr.timing_ms = int((time.monotonic() - start) * 1000)
 
-        # 结果上限预算感知:append 后 size 恒 <= threshold。
+        # 结果上限预算感知:append 后 size 恒 <= 工作预算。
         # 调用方(单轮多工具)传入累计感知的 cap;单独调用时退化为本轮全预算。
         if cap is None:
             cap = MAX_LEN
             if ctx.last_input_tokens > 0:
                 # shortcut: 预算按 token 计,cap 作用在字符串上(保守近似),
                 # 接入真实 tokenizer 时可改为按 token 截断。
-                cap = min(MAX_LEN, max(
-                    0, int(ctx.compress_threshold * ctx.max_context_tokens)
-                    - ctx.last_input_tokens))
+                cap = min(MAX_LEN, max(0, work_tokens - ctx.last_input_tokens))
+            if name in ("search_history", "read_history"):
+                cap = min(cap, read_cap)
         tr.result = self._normalize_tool_result(tr.result, cap) if tr.success else tr.result
         content = tr.result if tr.success else f"[Error] {tr.error}"
         tool_msg = Message(
@@ -486,6 +564,20 @@ class ReActExecutor(Executor):
         for h in self._hooks:
             try: await h.after_tool(tool_msg, ctx)
             except Exception as e: logger.warning("after_tool hook: %s", e)
+        if getattr(ctx, "observer", None) is not None:
+            try:
+                from .observability import estimate_tokens
+                await ctx.observer.record_event(
+                    ctx, "tool_result",
+                    tokens=estimate_tokens(content),
+                    detail={
+                        "name": name, "success": tr.success,
+                        "retries": tr.retries, "timing_ms": tr.timing_ms,
+                        "content_chars": len(content),
+                    },
+                )
+            except Exception as e:
+                logger.warning("agent observation failed: %s", e)
         return tool_msg
 
     # ── 三阶段:finalize + run/run_stream (Task 9) ──────────────
@@ -496,6 +588,8 @@ class ReActExecutor(Executor):
         ``memory.save`` 失败仅 log.warning,不影响已完成的返回值
         (spec 6.2 / 9.1 异常矩阵)。
         """
+        if not getattr(ctx, "persist", True):
+            return
         try:
             await self._memory.save(ctx)
         except Exception as e:
@@ -519,7 +613,10 @@ class ReActExecutor(Executor):
                 except Exception: pass
             output = f"[Executor 错误] {e}"
         finally:
-            await self._finalize(ctx)
+            try:
+                await self._finalize(ctx)
+            finally:
+                self._maybe_schedule_compaction(ctx)
         return output
 
     async def run_stream(self, ctx: Context) -> AsyncIterator[str]:
@@ -540,7 +637,21 @@ class ReActExecutor(Executor):
                 except Exception: pass
             yield f"[Executor 错误] {e}"
         finally:
-            await self._finalize(ctx)
+            try:
+                await self._finalize(ctx)
+            finally:
+                self._maybe_schedule_compaction(ctx)
+
+    def _maybe_schedule_compaction(self, ctx: Context) -> None:
+        if not getattr(ctx, "persist", True):
+            return
+        compactor = getattr(ctx, "compactor", None)
+        if compactor is None:
+            return
+        try:
+            compactor.maybe_schedule(ctx)
+        except Exception as e:  # noqa: BLE001 - never break reply
+            logger.warning("compaction schedule failed, degrade: %s", e)
 
     async def _execute_tool_calls(self, tool_calls: list[dict], ctx: Context) -> None:
         """依次执行工具调用并 append 结果;用户中断时补占位再抛。
@@ -550,12 +661,12 @@ class ReActExecutor(Executor):
         OpenAI/DeepSeek 以 400 拒绝,故 CancelledError 时为未回填的
         tool_call 补中断占位消息。
         """
-        budget = int(ctx.compress_threshold * ctx.max_context_tokens)
+        work_tokens, stop_tokens, read_cap = self._budget_values(ctx)
         added = 0  # 本轮已 append 字符数(≈token,保守近似)
         try:
             for tc in tool_calls:
                 if (ctx.last_input_tokens > 0
-                        and ctx.last_input_tokens >= budget):
+                        and ctx.last_input_tokens >= stop_tokens):
                     # 预算已满:不执行,回填停手提示,逼模型基于已有信息作答
                     ctx.messages.append(Message(
                         role="tool", tool_call_id=tc.get("id", ""),
@@ -567,7 +678,9 @@ class ReActExecutor(Executor):
                 if ctx.last_input_tokens > 0:
                     # 同轮多工具共享剩余预算:减去已 append 的字符,防叠加过冲
                     cap = min(base, max(
-                        0, budget - ctx.last_input_tokens - added))
+                        0, work_tokens - ctx.last_input_tokens - added))
+                if tc["name"] in ("search_history", "read_history"):
+                    cap = min(cap, read_cap)
                 msg = await self._execute_tool(tc, ctx, cap=cap)
                 ctx.messages.append(msg)
                 added += len(msg.content or "")
@@ -593,7 +706,9 @@ class ReActExecutor(Executor):
         ``AIMessageChunk`` 聚合（``+`` 合并）后从 ``agg.tool_calls`` 还原工具
         调用——无工具调用的步即最终回答，逐 token 已流出，不再二次生成。
         """
-        tool_schemas = self._tools.get_schemas() if self._tools else None
+        tool_schemas = (
+            self._tools.get_schemas(persist=ctx.persist)
+            if self._tools else None)
         client = self._brain.get(ctx.model_name or "default")
         model_version = self._brain.get_model_version(ctx.model_name or "default")
         tool_rounds = 0
@@ -603,10 +718,11 @@ class ReActExecutor(Executor):
                 try: await h.before_chat(ctx)
                 except Exception as e: logger.warning("before_chat hook: %s", e)
 
-            llm_messages = self._build_llm_messages(ctx)
+            llm_messages = await self._build_llm_messages(ctx)
 
             agg = None
             chunks: list[str] = []
+            started = time.monotonic()
             try:
                 for attempt in range(self._llm_max_retries + 1):
                     try:
@@ -646,6 +762,7 @@ class ReActExecutor(Executor):
                     Message(role="assistant", content=None, model_used=model_version)
                 )
                 return
+            await _record_chat_call(ctx, ai, tool_schemas, started, model_version)
             for h in self._hooks:
                 try: await h.after_chat(ctx, ai)
                 except Exception as e: logger.warning("after_chat hook: %s", e)
@@ -764,12 +881,14 @@ class DirectExecutor(ReActExecutor):
             try: await h.before_chat(ctx)
             except Exception as e: logger.warning("before_chat hook: %s", e)
 
-        llm_messages = self._build_llm_messages(ctx)
+        llm_messages = await self._build_llm_messages(ctx)
+        started = time.monotonic()
         ai = await self._call_llm(client, llm_messages, None, ctx)
         content = _chunk_text(ai)
         for h in self._hooks:
             try: await h.after_chat(ctx, ai)
             except Exception as e: logger.warning("after_chat hook: %s", e)
 
+        await _record_chat_call(ctx, ai, None, started, model_version)
         ctx.messages.append(Message(role="assistant", content=content or None, model_used=model_version))
         ctx.step_count = 1

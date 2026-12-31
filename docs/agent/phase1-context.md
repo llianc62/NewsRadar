@@ -1,5 +1,6 @@
 # Phase 1：上下文工程
 
+> **2026-12-27 变更（上下文重构）**：本文是 Phase 1 历史设计记录。现行上下文实现已改为 Top N 全保真 + 持久化 `context_blocks` + 异步 `Compactor`（旧 `Context.compress()` 仅保留兼容/测试，运行时不再调用）；当前行为以 [context.md](context.md) 与 [2026-12-27-agent-context-memory-redesign.md](../specs/2026-12-27-agent-context-memory-redesign.md) 为准。  
 > **父文档**: [index.md](index.md)  
 > **产出**: 长对话不爆 token  
 > **可验证**: 20 轮对话后观察 token

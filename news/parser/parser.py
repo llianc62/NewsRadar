@@ -104,6 +104,7 @@ class HtmlParser:
 
         if not content_html.strip():
             return None
+        min_content_chars = self._min_content_chars(html)
 
         # 2. _preprocess: 子类清理 HTML
         content_html = self._preprocess(content_html, url)
@@ -130,7 +131,7 @@ class HtmlParser:
                 markdown = self._to_markdown(self._normalize_media_tags(content_html))
         else:
             markdown = self._to_markdown(self._normalize_media_tags(content_html))
-            if not self._markdown_has_content(markdown):
+            if not self._markdown_has_content(markdown, min_content_chars):
                 fb_md, fb_meta = self._fallback(content_html, url)
                 metadata = self._merge_metadata(metadata, fb_meta)
                 markdown = fb_md
@@ -151,7 +152,7 @@ class HtmlParser:
         # 8. 内容门 / 拼装结果：hard_fail 优先于内容门与空串判定
         if quality["hard_fail"]:
             return self._build_result(markdown=markdown, quality=quality, **metadata)
-        if not self._markdown_has_content(markdown):
+        if not self._markdown_has_content(markdown, min_content_chars):
             if count_valid_media(markdown) >= 1:
                 return self._build_result(markdown=markdown, quality=quality, **metadata)
             return None
@@ -330,14 +331,23 @@ class HtmlParser:
         r"!\[[^\]]*\]\([^)\s]+\)|<img[^>]+src=", re.IGNORECASE,
     )
 
-    @classmethod
-    def _markdown_has_content(cls, markdown: str) -> bool:
-        """Markdown 是否有可用内容：文本超 50 字符，或含图片引用。
+    # 纯文本内容下限；子类可按单次提取来源覆写 _min_content_chars
+    _MIN_CONTENT_CHARS = 50
 
+    def _min_content_chars(self, html: str) -> int:
+        """本次解析的纯文本内容下限（子类可按提取来源覆写）。"""
+        return self._MIN_CONTENT_CHARS
+
+    @classmethod
+    def _markdown_has_content(cls, markdown: str, min_chars: int | None = None) -> bool:
+        """Markdown 是否有可用内容：文本达到阈值字符数，或含图片引用。
+
+        默认阈值 _MIN_CONTENT_CHARS；parse() 传入按提取来源计算的 min_chars。
         长图稿的正文就是一两张图 + 两行署名，纯文本阈值会误杀。
         """
+        threshold = cls._MIN_CONTENT_CHARS if min_chars is None else min_chars
         text = (markdown or "").strip()
-        if len(text) > 50:
+        if len(text) >= threshold:
             return True
         return bool(cls._MD_IMAGE_RE.search(text))
 

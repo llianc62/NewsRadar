@@ -301,6 +301,8 @@ class ModelHub:
 
 ### 3.2 Memory — 记忆模块
 
+> **2026-12-27 变更（记忆系统重构）**：本节为 Phase 1/2 早期设计记录（`MemoryModule.on_before_execute/on_after_execute`、内存滑动窗口、旧 `agent_memories` 的提取/注入/相关记忆 top-5）。P0-P3 重构后的现行实现是冷记忆 + canonical facts + 按需检索：见 [memory.md](memory.md)、[context.md](context.md) 与 [重构 spec](../specs/2026-12-27-agent-context-memory-redesign.md)。下文保留作历史架构对照，不代表当前行为。
+
 #### 3.2.1 职责
 
 - 提供记忆存储和检索能力
@@ -411,6 +413,8 @@ class LongTermMemory(MemoryModule):
 
 #### 3.2.3 存储层设计（LongTermMemory 专用）
 
+> **2026-12-27 变更**：现行事实/索引存储为 `agent_facts` + `agent_fact_versions` + `retrieval_chunks`（关键词必选、embedding 可选 `vector(KNOWLEDGE_EMBEDDING_DIM)`），见 [memory.md](memory.md) §3-4；旧 `agent_memories` 仅保留作迁移源/遗留兼容，下文的“不使用 pgvector”存储设计不再是现行实现。
+
 ```python
 class MemoryStorage(ABC):
     """记忆持久化存储基类。"""
@@ -508,6 +512,8 @@ class PgMemoryStorage(MemoryStorage):
 ```
 
 #### 3.2.5 记忆层级对比
+
+> **2026-12-27 变更**：现行 `ShortTermMemory` 与 `LongTermMemory` 均只注入 canonical facts（`FactService.inject_blocks`），不再注入上一会话小结/最近 3 条画像/每轮相关记忆 top-5；历史改为模型按需调用 `search_history` / `read_history`。下表保留旧设计对照。
 
 | 维度 | ShortTermMemory | LongTermMemory |
 |------|----------------|----------------|
@@ -1146,6 +1152,8 @@ agent = DefaultAgent(
 
 ### 3.6 Context — 数据管道
 
+> **2026-12-27 变更（分层上下文）**：本节是 Phase 1 的 Context 草图。现行 `Context` 字段见 `agent/data.py:109-175`，LLM 视图由 `ActiveContext`（`agent/context.py:416`）从 `context_blocks` + Top N + 当前轮装配，异步压缩由 `Compactor` 负责；旧 `Context.compress()` 仅保留兼容/测试，运行时不再调用。详见 [context.md](context.md) §4-§6 与 [重构 spec](../specs/2026-12-27-agent-context-memory-redesign.md) §6-§7。
+
 #### 3.6.1 职责
 
 - 单次 `execute()` 调用内的数据传递
@@ -1184,6 +1192,8 @@ class AgentResult:
 ```
 
 #### 3.6.3 Phase 2+ Context 扩展计划
+
+> **2026-12-27 变更**：实际实现已超出本节计划（`Context` 增加 `persist/turn_id/turn_start_index/active_context/working_budget/compactor/observer` 等字段，视图装配不再依赖 `memory_context/knowledge_context` 旧字段）；现行定义以 `agent/data.py:109-175` 与 [context.md](context.md) 为准。
 
 ```python
 @dataclass

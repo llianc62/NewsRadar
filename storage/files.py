@@ -59,6 +59,16 @@ class FileStorage(ABC):
         """Return True when an object exists at *path*."""
         ...
 
+    @abstractmethod
+    def get_bytes(self, path: str) -> bytes:
+        """Return raw bytes stored at *path*."""
+        ...
+
+    @abstractmethod
+    def delete(self, path: str) -> bool:
+        """Delete the object at *path*; False when it did not exist."""
+        ...
+
 
 # ═══════════════════════════════════════════════════════════════════
 # Local filesystem
@@ -92,6 +102,19 @@ class LocalStorage(FileStorage):
 
     def exists(self, path: str) -> bool:
         return (self._data_dir / path).is_file()
+
+    def get_bytes(self, path: str) -> bytes:
+        full = self._data_dir / path
+        if not full.is_file():
+            raise FileNotFoundError(path)
+        return full.read_bytes()
+
+    def delete(self, path: str) -> bool:
+        full = self._data_dir / path
+        if not full.is_file():
+            return False
+        full.unlink()
+        return True
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -135,6 +158,12 @@ class S3Storage(FileStorage):
 
     def exists(self, path: str) -> bool:
         return self._s3.object_exists(path)
+
+    def get_bytes(self, path: str) -> bytes:
+        return self._s3.get_bytes(path)
+
+    def delete(self, path: str) -> bool:
+        return self._s3.delete_object(path)
 
     def list_all_keys(self, prefix: str = "") -> list | None:
         """List all object keys under *prefix*; None when listing fails."""

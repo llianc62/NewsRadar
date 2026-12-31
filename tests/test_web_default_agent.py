@@ -168,8 +168,8 @@ async def test_main_session_uses_default_agent():
     assert factory.built == []  # 不自建
     assert factory.default_agent.activated == []  # 常驻实例不再 activate
     await ct.task
-    assert db.saved == [(7, "user", "hi", web_agent.DEFAULT_ASSISTANT_ID)]
-    assert factory.default_agent.chat_calls[0][1] == "7"
+    assert db.saved == []          # 接口层不再直接落库 user
+    assert factory.default_agent.chat_calls == [("hi", "7", "quick")]
 
 
 @pytest.mark.asyncio
@@ -185,10 +185,12 @@ async def test_start_chat_waits_for_main_lock():
         ct = await _start_chat(sess, "queued", model_name="quick",
                                running_mode="normal", app_state=state)
         await asyncio.sleep(0.05)
-        assert db.saved == [], "锁被占时 user 不得落库"
+        assert factory.default_agent.chat_calls == [], "锁被占时轮必须排队"
+        assert db.saved == []
         assert not ct.done
     await ct.task
-    assert db.saved == [(7, "user", "queued", web_agent.DEFAULT_ASSISTANT_ID)]
+    assert factory.default_agent.chat_calls == [("queued", "7", "quick")]
+    assert db.saved == []
     assert ct.done
 
 
@@ -439,8 +441,8 @@ async def test_main_session_role_switch_survives_next_message():
     await ct.task
     assert sess.current_agent is factory.built[0], "回复者必须是角色实例"
     assert factory.default_agent.chat_calls == [], "常驻助手不得被调用"
-    # user 落库 agent_id 取角色位
-    assert db.saved == [(7, "user", "hi", "role-1")]
+    assert factory.built[0].chat_calls == [("hi", "7", "quick")]
+    assert db.saved == []          # user 行由 executor/ColdStore 负责
 
 
 @pytest.mark.asyncio
@@ -458,6 +460,77 @@ async def test_start_chat_realigns_only_default_slot():
                      running_mode="normal", app_state=state)
     assert sess.current_agent is stale, "角色位不得被强制对齐"
     assert sess.current_key == "agent:role-1"
+
+
+@pytest.mark.asyncio
+async def test_completed_web_turn_cold_store_persists_user_row(tmp_path):
+    """完成的 web 轮通过 ColdStore.flush_turn 写入 user 行（session/agent id 正确）。"""
+    from agent.cold_store import ColdStore
+    from agent.data import Context, Message
+    from agent.memory import ShortTermMemory
+    from agent.redaction import Redactor
+
+    class _ColdDB:
+        def __init__(self):
+            self.calls = []
+
+        def begin_cold_turn(self, session_id, agent_id, user_id, record):
+            self.calls.append(("begin", session_id, agent_id, user_id, record))
+            return 5, 501
+
+        def save_cold_turn(self, session_id, turn_id, agent_id, user_id, records):
+            self.calls.append(("save", session_id, turn_id, agent_id, user_id, records))
+            return turn_id, list(range(len(records)))
+
+    class _ColdBlob:
+        def save(self, data, path, content_type=""):
+            return path
+
+        def delete(self, path):
+            return True
+
+    class _ColdAgent(FakeAgent):
+        def __init__(self, cold_db, agent_id):
+            super().__init__("cold-reply")
+            self._cold_db = cold_db
+            self._agent_id = agent_id
+            store = ColdStore(cold_db, Redactor(), _ColdBlob(),
+                              outbox_dir=str(tmp_path))
+            self._memory = ShortTermMemory(
+                cold_db, agent_id=agent_id, cold_store=store, user_id="owner")
+
+        async def chat_stream(self, message, *, session_id, model_name):
+            ctx = Context(session_id=session_id, agent_id=self._agent_id,
+                          user_id="owner", persist=True)
+            user_msg = Message(role="user", content=message)
+            await self._memory.begin_turn(ctx, user_msg)
+            ctx.messages = [user_msg, Message(role="assistant", content=self.reply)]
+            await self._memory.save(ctx)
+            for token in self.reply:
+                yield token
+
+    db = FakeDB()
+    cold_db = _ColdDB()
+    factory = FakeFactory()
+    _wire_default(factory, db)
+    factory.default_agent = _ColdAgent(cold_db, web_agent.DEFAULT_ASSISTANT_ID)
+    state = _state(db, factory)
+    sess = get_session(7, db=db)
+
+    ct = await _start_chat(sess, "hi", model_name="quick",
+                           running_mode="normal", app_state=state)
+    await ct.task
+
+    begin_call, save_call = cold_db.calls
+    assert begin_call[0] == "begin"
+    assert begin_call[1:4] == (7, web_agent.DEFAULT_ASSISTANT_ID, "owner")
+    assert begin_call[4]["role"] == "user"
+    assert begin_call[4]["content"] == "hi"
+    assert save_call[0] == "save"
+    assert save_call[1] == 7 and save_call[2] == 5
+    assert save_call[3] == web_agent.DEFAULT_ASSISTANT_ID
+    assert [r["role"] for r in save_call[5]] == ["assistant"]
+    assert db.saved == []
 
 
 @pytest.mark.asyncio

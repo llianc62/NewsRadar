@@ -478,3 +478,29 @@ class TestMainSession:
 
     def test_first_user_message_none(self, pg_agent):
         assert pg_agent.get_first_user_message(7) is None
+
+
+# ── P0 legacy read filters ───────────────────────────────────────
+
+
+def test_get_agent_messages_filters_user_assistant(pg_agent):
+    pg_agent.get_agent_messages(7)
+    cur = pg_agent._pool.getconn.return_value.cursor.return_value.__enter__.return_value
+    sql, _ = capture_sql(cur)
+    assert "role IN ('user', 'assistant')" in sql
+
+
+def test_get_sessions_with_new_messages_filters_user_assistant(pg_agent):
+    pg_agent.get_sessions_with_new_messages()
+    cur = pg_agent._pool.getconn.return_value.cursor.return_value.__enter__.return_value
+    sql, _ = capture_sql(cur)
+    assert "role IN ('user', 'assistant')" in sql
+
+
+def test_tool_message_does_not_bump_message_count_or_title(pg_agent):
+    cur = pg_agent._pool.getconn.return_value.cursor.return_value.__enter__.return_value
+    cur.fetchone.return_value = [1]
+    pg_agent.save_agent_message(7, "tool", "tool output")
+    sqls = [str(c[0][0]) for c in cur.execute.call_args_list if c[0]]
+    assert not any("message_count = message_count + 1" in s for s in sqls)
+    assert not any("SET title = LEFT" in s for s in sqls)

@@ -22,6 +22,52 @@ def test_waf_request_interval_stays_three():
     assert load_config("config/config.yaml")["crawler"]["waf_request_interval"] == 3
 
 
+def test_retrieval_embedding_defaults_and_nested_override():
+    from config import _load_retrieval_config
+
+    raw = {"retrieval": {
+        "top_k": 7, "rrf_k": 42, "backfill_batch_size": 9,
+        "embedding": {
+            "enabled": True, "provider": "ollama",
+            "model": "bge-m3", "dim": 1024,
+            "base_url": "http://127.0.0.1:11434/v1",
+        },
+    }}
+    cfg = _load_retrieval_config(raw)
+    assert cfg["embedding_enabled"] is True
+    assert cfg["embedding_provider"] == "ollama"
+    assert cfg["embedding_model"] == "bge-m3"
+    assert cfg["embedding_dim"] == 1024
+    assert cfg["embedding_base_url"] == "http://127.0.0.1:11434/v1"
+    assert cfg["embedding_api_key"] == "ollama"
+    assert cfg["rrf_k"] == 42 and cfg["top_k"] == 7
+    assert cfg["backfill_batch_size"] == 9
+
+    defaults = _load_retrieval_config({})
+    assert defaults["embedding_enabled"] is False
+    assert defaults["embedding_provider"] == "openai_compatible"
+    assert defaults["rrf_k"] == 60 and defaults["top_k"] == 5
+    assert defaults["backfill_batch_size"] == 32
+
+
+def test_retrieval_embedding_legacy_flat_key_still_read():
+    from config import _load_retrieval_config
+
+    cfg = _load_retrieval_config(
+        {"retrieval": {"embedding_enabled": True, "embedding_model": "old"}})
+    assert cfg["embedding_enabled"] is True
+    assert cfg["embedding_model"] == "old"
+    assert cfg["embedding_provider"] == "openai_compatible"
+
+
+def test_retrieval_embedding_invalid_provider_falls_back():
+    from config import _load_retrieval_config
+
+    cfg = _load_retrieval_config(
+        {"retrieval": {"embedding": {"provider": "bogus"}}})
+    assert cfg["embedding_provider"] == "openai_compatible"
+
+
 def test_proxy_bypass_hosts_normalized_and_default(tmp_path):
     from config import load_config
     base = "agent:\n  models:\n    distill:\n      protocol: openai\n      model: m\n      api_key: k\n"
@@ -261,3 +307,21 @@ def test_pool_budget_invariant_in_config_yaml():
     cfg = load_config("config/config.yaml")
     c = cfg["crawler"]
     assert c["max_workers"] + c["image_max_workers"] + 12 <= cfg["postgresql"]["max_connections"]
+
+def test_retrieval_embedding_dim_independent_of_knowledge_dim(monkeypatch):
+    import storage.postgres as pg
+    from config import _default_embedding_dim, _load_retrieval_config
+
+    monkeypatch.setattr(pg, "KNOWLEDGE_EMBEDDING_DIM", 768)
+    monkeypatch.setattr(pg, "RETRIEVAL_EMBEDDING_DIM", 1024)
+    monkeypatch.delenv("RETRIEVAL_EMBEDDING_DIM", raising=False)
+    assert _default_embedding_dim() == 1024
+    assert _load_retrieval_config({})["embedding_dim"] == 1024
+
+    monkeypatch.setenv("RETRIEVAL_EMBEDDING_DIM", "1024")
+    assert _load_retrieval_config({})["embedding_dim"] == 1024
+
+    explicit = _load_retrieval_config(
+        {"retrieval": {"embedding": {"dim": 512}}})
+    assert explicit["embedding_dim"] == 512
+

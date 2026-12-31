@@ -349,6 +349,20 @@ class TestMemoryTriggerWiring:
         assert resp.json()["id"] == 7
 
 
+class TestMessagesRoleFilter:
+    def test_get_messages_excludes_tool_rows(self, db, mock_cursor):
+        from tests.conftest_db import capture_sql
+        from web.app import create_app
+
+        mock_cursor.fetchall.return_value = []
+        app = create_app(db, {}, agent_config={})
+        resp = TestClient(app).get("/api/agent/sessions/7/messages?limit=10")
+        assert resp.status_code == 200
+        sql, params = capture_sql(mock_cursor)
+        assert "role IN ('user', 'assistant')" in sql
+        assert params == (7, 10)
+
+
 @pytest.mark.integration
 class TestAgentWebSocket:
     """Integration tests for /api/agent/ws WebSocket endpoint."""
@@ -383,3 +397,83 @@ class TestAgentWebSocket:
             # Should receive some response (token or error about model config)
             data = ws.receive_json()
             assert data["type"] in ("token", "error")
+
+class TestSessionHandoverRoute:
+    """POST /api/agent/sessions/{id}/handover（mock db，非 integration）。"""
+
+    def _client(self, db, row, handover_result=None, handover_error=None,
+                agent_config=None, actor=None):
+        from unittest.mock import MagicMock
+        from web.app import create_app
+
+        db.get_session_acl_row = MagicMock(return_value=row)
+        db.handover_session = MagicMock(
+            return_value=handover_result or {"owner_agent_id": "role-a"})
+        if handover_error is not None:
+            db.handover_session.side_effect = handover_error
+        app = create_app(db, {}, agent_config=agent_config or {})
+        if actor is not None:
+            @app.middleware("http")
+            async def set_actor(request, call_next):
+                request.state.actor = actor
+                return await call_next(request)
+        return TestClient(app), db
+
+    def test_handover_404_unknown_session(self, db):
+        client, _ = self._client(db, None)
+        resp = client.post("/api/agent/sessions/9/handover",
+                           json={"target_agent_id": "role-a"})
+        assert resp.status_code == 404
+        assert db.handover_session.call_count == 0
+
+    def test_handover_400_main_session(self, db):
+        row = {"id": 94, "user_id": "owner", "owner_agent_id": "0",
+               "is_main": True}
+        client, _ = self._client(db, row)
+        resp = client.post("/api/agent/sessions/94/handover",
+                           json={"target_agent_id": "role-a"})
+        assert resp.status_code == 400
+        assert db.handover_session.call_count == 0
+
+    def test_handover_400_missing_target_definition(self, db):
+        row = {"id": 2, "user_id": "owner", "owner_agent_id": "0",
+               "is_main": False}
+        client, _ = self._client(
+            db, row, handover_error=ValueError("unknown target agent"))
+        resp = client.post("/api/agent/sessions/2/handover",
+                           json={"target_agent_id": "missing"})
+        assert resp.status_code == 400
+
+    def test_handover_400_missing_target_body(self, db):
+        row = {"id": 2, "user_id": "owner", "owner_agent_id": "0",
+               "is_main": False}
+        client, _ = self._client(db, row)
+        resp = client.post("/api/agent/sessions/2/handover", json={})
+        assert resp.status_code == 400
+
+    def test_handover_403_require_owner_violation(self, db):
+        row = {"id": 2, "user_id": "owner", "owner_agent_id": "0",
+               "is_main": False}
+        client, _ = self._client(db, row, actor="intruder")
+        resp = client.post("/api/agent/sessions/2/handover",
+                           json={"target_agent_id": "role-a"})
+        assert resp.status_code == 403
+        assert db.handover_session.call_count == 0
+
+    def test_handover_200_updates_owner_without_body(self, db):
+        row = {"id": 2, "user_id": "owner", "owner_agent_id": "0",
+               "is_main": False}
+        client, _ = self._client(db, row)
+        resp = client.post("/api/agent/sessions/2/handover",
+                           json={"target_agent_id": "role-a"})
+        assert resp.status_code == 200
+        assert resp.json() == {"session_id": 2, "owner_agent_id": "role-a"}
+        db.handover_session.assert_called_once_with(2, "role-a", "0", "owner")
+
+    def test_handover_actor_owner_allowed(self, db):
+        row = {"id": 2, "user_id": "owner", "owner_agent_id": "0",
+               "is_main": False}
+        client, _ = self._client(db, row, actor="owner")
+        resp = client.post("/api/agent/sessions/2/handover",
+                           json={"target_agent_id": "role-a"})
+        assert resp.status_code == 200

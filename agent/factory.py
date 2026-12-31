@@ -20,17 +20,21 @@ from typing import TYPE_CHECKING
 import yaml
 
 from .agent import DefaultAgent
+from .context import ActiveContext, BudgetConfig, Compactor, TokenCounter
 from .executor import ReActExecutor
+from .facts import FactService
+from .retrieval import RetrievalService
+from .tools.retrieval_tools import build_retrieval_tools
 from .memory import (
-    USER_MEMORY_ID,
     LongTermMemory,
     Memory,
     MemoryExtractor,
-    PgMemoryStorage,
     ShortTermMemory,
+    migrate_legacy_memories,
 )
 from .model_hub import ModelHub
-from .data import AgentDefinition, _chunk_text
+from .data import AgentDefinition, _chunk_text, current_ctx
+from .observability import UsageObserver, extract_usage
 from .tools import Registry
 from .tools.tools import setup_builtin_tools
 
@@ -61,13 +65,61 @@ def _build_summarizer(hub: ModelHub):
     async def summarize(old_summary: str, overflow_texts: list[str]) -> str:
         joined = "\n\n".join(t for t in overflow_texts if t)
         user = (f"已有摘要:\n{old_summary}\n\n" if old_summary else "") + f"新增对话:\n{joined}"
+        started = time.monotonic()
         ai = await hub.get("default").chat(messages=[
             {"role": "system", "content": "你是对话摘要助手。把对话压缩成简洁要点摘要,保留结论、事实、用户偏好;不要丢关键结论。"},
             {"role": "user", "content": user},
         ])
+        ctx = current_ctx.get()
+        if ctx is not None and getattr(ctx, "observer", None) is not None:
+            try:
+                await ctx.observer.record_usage(
+                    ctx, purpose="summarize",
+                    model=hub.get_model_version("default") or "default",
+                    usage=extract_usage(ai),
+                    latency_ms=int((time.monotonic() - started) * 1000),
+                )
+            except Exception as e:
+                logger.warning("agent observation failed: %s", e)
         # 空结果原样返回(不做 or old_summary 兜底),让 compress 能检测到
         # 空摘要进而不推进水位,避免静默丢轮。
         return _chunk_text(ai)
+    return summarize
+
+
+def _build_block_summarizer(hub: ModelHub):
+    """P2 block summarizer: ``summarize(text, max_tokens) -> str``.
+
+    Distinct from the legacy ``_build_summarizer`` (kept intact for
+    compatibility/tests). Records summarize usage through the current
+    observer context when one is bound by the Compactor.
+    """
+    async def summarize(text: str, max_tokens: int | None = None) -> str:
+        messages = [
+            {"role": "system", "content":
+                "你是对话历史摘要助手。把给定阶段压缩成结构化中文摘要，"
+                "保留阶段目标、关键结论与决策、重要约束/状态、未决事项与冷记忆索引；"
+                "不要寒暄，不要编造。"},
+            {"role": "user", "content": text},
+        ]
+        started = time.monotonic()
+        kwargs: dict = {"messages": messages}
+        if max_tokens is not None:
+            kwargs["max_tokens"] = int(max_tokens)
+        ai = await hub.get("default").chat(**kwargs)
+        ctx = current_ctx.get()
+        if ctx is not None and getattr(ctx, "observer", None) is not None:
+            try:
+                await ctx.observer.record_usage(
+                    ctx, purpose="summarize",
+                    model=hub.get_model_version("default") or "default",
+                    usage=extract_usage(ai),
+                    latency_ms=int((time.monotonic() - started) * 1000),
+                )
+            except Exception as e:
+                logger.warning("agent observation failed: %s", e)
+        return _chunk_text(ai)
+
     return summarize
 
 
@@ -177,9 +229,23 @@ class AgentFactory:
         compress_target: float = 0.5,
         min_window: int = 2,
         timezone: str | None = None,
+        cold_store=None,
+        user_id: str = "owner",
+        facts_config: dict | None = None,
+        retrieval_config: dict | None = None,
+        session_handover_config: dict | None = None,
+        extraction_config: dict | None = None,
+        context_config: dict | None = None,
     ):
         self._models_config = models_config
+        self._context_config = context_config or {}
         self._db = db
+        self.cold_store = cold_store
+        self._user_id = user_id or "owner"
+        self._facts_cfg = facts_config or {}
+        self._retrieval_cfg = retrieval_config or {}
+        self._handover_cfg = session_handover_config or {}
+        self._extraction_cfg = extraction_config or {}
         self._registry = registry if registry is not None else setup_builtin_tools()
         self._mcp_cfg = mcp_cfg
         self._mcp_weixin_cfg = mcp_weixin_cfg
@@ -197,11 +263,59 @@ class AgentFactory:
         self._main_task_specs: list = []  # start() 解析并缓存，rebuild 不重读文件
         self._task_runners: list = []
         self._runner_tasks: list[asyncio.Task] = []
+        # P2 layered context: budget, active view, async compactor.
+        self._observer = UsageObserver(db)
+        self.budget = BudgetConfig.from_config(
+            {"context": self._context_config,
+             "agent": {"models": self._models_config}})
+        self.token_counter = TokenCounter()
+        self.active_context = ActiveContext(
+            db, self.budget, self.token_counter)
+        self.compactor = Compactor(
+            db, self.budget,
+            _build_block_summarizer(ModelHub(self._models_config)),
+            self.active_context, self.token_counter,
+            observer=self._observer,
+        )
         # 记忆/知识库共用的 embedding 客户端（无 key 时为 None → 词面兜底）
         self._embedding_client = self._build_embedding_client()
+        # retrieval 独立 embedding 客户端（与知识库客户端分离）
+        self._retrieval_embedding = self._build_retrieval_embedding_client()
+        self.fact_service = FactService(
+            db,
+            max_tokens=int(self._facts_cfg.get("max_tokens", 3000)),
+            conflict_threshold=int(self._facts_cfg.get(
+                "consolidate_conflict_threshold", 3)),
+            interval_hours=int(self._facts_cfg.get(
+                "consolidate_interval_hours", 24)),
+            llm_chat=_make_llm_chat(models_config),
+        )
+        self.retrieval_service = RetrievalService(
+            db, embedding=self._retrieval_embedding,
+            allow_main_session_read=bool(self._retrieval_cfg.get(
+                "allow_main_session_read", False)),
+            chunk_max_tokens=int(self._retrieval_cfg.get(
+                "chunk_max_tokens", 800)),
+            snippet_max_tokens=int(self._retrieval_cfg.get(
+                "snippet_max_tokens", 120)),
+            read_max_tokens=int(self._retrieval_cfg.get(
+                "read_max_tokens", 8000)),
+            cold_store=self.cold_store,
+            rrf_k=int(self._retrieval_cfg.get("rrf_k", 60)),
+            top_k=int(self._retrieval_cfg.get("top_k", 5)),
+            backfill_batch_size=int(self._retrieval_cfg.get(
+                "backfill_batch_size", 32)),
+        )
+        self._register_retrieval_tools()
         # web 层经 app.state.agent_factory.memory_extractor 消费
         self.memory_extractor = MemoryExtractor(
-            db, models_config, embedding=self._embedding_client)
+            db, models_config, embedding=self._retrieval_embedding,
+            fact_service=self.fact_service,
+            retrieval_service=self.retrieval_service,
+            interval_minutes=int(self._extraction_cfg.get(
+                "interval_minutes", 5)),
+            user_id=self._user_id,
+        )
         # 默认助手常驻包活（daemon 启动 ensure_default_agent 后挂载）：
         # web/微信/推送三端都持有 factory，经这三个属性共享——单一事实源
         self.default_agent: DefaultAgent | None = None
@@ -221,6 +335,52 @@ class AgentFactory:
             model=os.environ.get("KNOWLEDGE_EMBEDDING_MODEL", "text-embedding-3-small"),
         )
 
+
+    def _build_retrieval_embedding_client(self):
+        """Construct the opt-in retrieval embedding client; None if unusable."""
+        if not bool(self._retrieval_cfg.get("embedding_enabled", False)):
+            return None
+        from storage.postgres import RETRIEVAL_EMBEDDING_DIM
+
+        raw_dim = self._retrieval_cfg.get("embedding_dim")
+        try:
+            dim = int(raw_dim) if raw_dim is not None else int(
+                RETRIEVAL_EMBEDDING_DIM)
+        except (TypeError, ValueError):
+            dim = int(RETRIEVAL_EMBEDDING_DIM)
+        if dim != int(RETRIEVAL_EMBEDDING_DIM):
+            logger.warning(
+                "retrieval embedding disabled: configured dimension %s != "
+                "column dimension %s", dim, RETRIEVAL_EMBEDDING_DIM)
+            return None
+        provider = str(
+            self._retrieval_cfg.get("embedding_provider",
+                                    "openai_compatible")
+            or "openai_compatible").strip().lower()
+        if provider not in ("ollama", "openai_compatible"):
+            provider = "openai_compatible"
+        base_url = str(
+            self._retrieval_cfg.get("embedding_base_url", "") or "")
+        api_key = str(
+            self._retrieval_cfg.get("embedding_api_key", "") or "")
+        model = str(
+            self._retrieval_cfg.get("embedding_model", "") or "")
+        if provider == "ollama":
+            base_url = base_url or "http://127.0.0.1:11434/v1"
+            api_key = api_key or "ollama"
+        elif not api_key:
+            logger.warning(
+                "retrieval embedding disabled: openai_compatible provider "
+                "requires embedding_api_key")
+            return None
+        from agent.knowledge import EmbeddingClient
+
+        return EmbeddingClient(
+            api_key=api_key,
+            base_url=base_url,
+            model=model or "text-embedding-3-small",
+        )
+
     @property
     def embedding(self):
         """共享 embedding 客户端（daemon 提炼任务复用；未配置为 None）。"""
@@ -234,6 +394,15 @@ class AgentFactory:
                 无 MCP 工具的 daemon(角色 agent 会因此退化成 DSML 纯文本)。
         """
         await asyncio.to_thread(self._seed_default_assistant)
+        if self.cold_store is not None:
+            await self.cold_store.replay_outbox()
+            await self.cold_store.reconcile_interrupted_turns()
+        try:
+            await migrate_legacy_memories(
+                self._db, self.fact_service, self.retrieval_service)
+        except Exception:
+            logger.exception("legacy agent_memories migration failed")
+        self.memory_extractor.start_timer()
         spec = parse_task_spec_file(_MAIN_TASK_SPEC_PATH, self._models_config)
         self._main_task_specs = [spec] if spec is not None else []
         for cfg, label in ((self._mcp_cfg, "MCP"),
@@ -245,12 +414,31 @@ class AgentFactory:
                 raise RuntimeError(f"{label} 工具注册失败: 3 次尝试仍失败")
             self._mcp_clients.append(client)
 
+    def _register_retrieval_tools(self) -> None:
+        existing = set(self._registry.list_tools())
+        for tool in build_retrieval_tools(self.retrieval_service):
+            name = tool.get_def().name
+            if name not in existing:
+                self._registry.add_tool(tool)
+                existing.add(name)
+
+    def _attach_retrieval_tools(self, tools: Registry) -> None:
+        existing = set(tools.list_tools())
+        for name in ("search_history", "read_history"):
+            if name in existing:
+                continue
+            tool = self._registry.get_tool(name)
+            if tool is not None:
+                tools.add_tool(tool)
+
     async def close(self) -> None:
         """关闭共享 MCP 连接(幂等;失败只记录,不抛)。
 
         释放客户端会让其长期 owner 任务正常退出,否则 shutdown 的
         gather 会等到超时。子进程由 daemon 的 supervisor 负责。
         """
+        await self.memory_extractor.stop_timer()
+        await self.compactor.close()
         clients, self._mcp_clients = self._mcp_clients, []
         for client in clients:
             try:
@@ -281,6 +469,7 @@ class AgentFactory:
             # 缓存启动时解析的 spec：rebuild 不重读文件，运行期改坏不影响归档
             defn = replace(defn, tasks=self._main_task_specs)
         tools = self._resolve_tools(defn.tools)
+        self._attach_retrieval_tools(tools)
         knowledge, _kb_namespace = self._resolve_knowledge(defn.knowledge_id)
         brain = ModelHub(self._models_config)
         memory = self._build_memory(defn)
@@ -302,6 +491,10 @@ class AgentFactory:
             compress_target=self._compress_target,
             min_window=self._min_window,
             window_size=self._window_size,
+            observer=self._observer,
+            active_context=self.active_context,
+            compactor=self.compactor,
+            working_budget=self.budget,
         )
         if defn.tasks:
             from .tasks import AgentTaskRunner
@@ -355,25 +548,18 @@ class AgentFactory:
             logger.exception("默认助手种子行写入失败;记忆提炼将无法归属默认助手")
 
     def _build_memory(self, defn: AgentDefinition) -> Memory:
-        """按 ``memory_type`` 装配记忆模块。
-
-        ``"short"`` -> 会话级 ``ShortTermMemory``（也读全局画像；
-        id 缺省时用 "0" 占位,与存量消息约定一致）；
-        否则角色级 ``LongTermMemory``（默认助手与自定义角色通用,
-        含上一会话小结与角色记忆,隔离在各 defn.id 名下）。
-        两者都持 ``db``，并注入语义检索用的 embedding 客户端。
-        """
+        """装配记忆模块：两种类型都只注入 canonical facts，历史按需检索。"""
         if defn.memory_type == "short":
             return ShortTermMemory(
                 self._db, window_size=self._window_size,
                 agent_id=defn.id or "0",
-                mem_storage=PgMemoryStorage(self._db, USER_MEMORY_ID),
-                embedding=self._embedding_client,
+                cold_store=self.cold_store, user_id=self._user_id,
+                fact_service=self.fact_service,
             )
         return LongTermMemory(
-            self._db, PgMemoryStorage(self._db, defn.id),
-            memory_id=defn.id, window_size=self._window_size,
-            agent_id=defn.id, embedding=self._embedding_client,
+            self._db, memory_id=defn.id, window_size=self._window_size,
+            agent_id=defn.id, cold_store=self.cold_store,
+            user_id=self._user_id, fact_service=self.fact_service,
         )
 
     def _full_prompt(self, defn: AgentDefinition) -> str:
@@ -439,6 +625,17 @@ def load_base_prompt() -> str:
     text = path.read_text(encoding="utf-8").strip()
     print("[Agent] Base prompt loaded from agent/Agent.md.")
     return text
+
+
+def _make_llm_chat(models_config: dict):
+    """Build the consolidation chat closure from the ``default`` model slot."""
+    hub = ModelHub(models_config)
+
+    async def chat(messages: list[dict]) -> str:
+        ai = await hub.get("default").chat(messages=messages)
+        return _chunk_text(ai)
+
+    return chat
 
 
 async def start_mcp_server(module: str, mcp_cfg: dict) -> subprocess.Popen:

@@ -44,6 +44,8 @@ class BaseClient(BaseChatModel):
             AIMessage: 包含 content、tool_calls、response_metadata、usage_metadata 等。
         """
         bound = self.bind_tools(tools) if tools else self
+        if kwargs:
+            return await bound.ainvoke(messages, **kwargs)
         return await bound.ainvoke(messages)
 
     def chat_stream(

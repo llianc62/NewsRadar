@@ -142,8 +142,8 @@ class _FakeAgentBase:
 
 
 @pytest.mark.asyncio
-async def test_history_prefers_agent_over_db(monkeypatch):
-    """就近读取:current_agent 有记录时不查 DB。"""
+async def test_history_prefers_db_projection_over_memory_agent(monkeypatch):
+    """P2: DB 冷记忆投影权威；内存窗口不再承担历史显示。"""
     monkeypatch.setattr("web.agent._sessions", {})
 
     class _DB:
@@ -152,14 +152,53 @@ async def test_history_prefers_agent_over_db(monkeypatch):
 
         def get_agent_messages(self, sid, limit=50):
             self.queries += 1
-            return [{"role": "user", "content": "db"}]
+            return [
+                {"role": "user", "content": "db"},
+                {"role": "tool", "content": "hidden-tool"},
+                {"role": "assistant", "content": "db-a"},
+            ]
 
     db = _DB()
     sess = get_session(1, db=db)
     sess.current_agent = _FakeAgentBase([{"role": "user", "content": "agent"}])
     msgs = await sess.history_messages()
-    assert msgs == [{"role": "user", "content": "agent"}]
-    assert db.queries == 0  # 未兜底
+    assert msgs == [
+        {"role": "user", "content": "db"},
+        {"role": "assistant", "content": "db-a"},
+    ]
+    assert db.queries == 1
+
+
+@pytest.mark.asyncio
+async def test_history_survives_reload_and_role_switch_after_memory_load_skips(monkeypatch):
+    """回归: memory.load 不再填充 ctx.messages 后,重连/角色切换仍显示完整 DB 历史。"""
+    monkeypatch.setattr("web.agent._sessions", {})
+
+    class _ReloadedAgent(_FakeAgentBase):
+        def __init__(self, conversation):
+            super().__init__(conversation)
+
+    class _DB:
+        def get_agent_messages(self, sid, limit=50):
+            assert sid == 12 and limit is None
+            return [
+                {"role": "user", "content": "旧问题"},
+                {"role": "assistant", "content": "旧答复"},
+                {"role": "user", "content": "新问题"},
+                {"role": "assistant", "content": "新答复"},
+            ]
+
+    sess = get_session(12, db=_DB())
+    sess.current_agent = _ReloadedAgent([])  # memory.load 后内存 ctx 为空
+    msgs = await sess.history_messages()
+    assert [m["content"] for m in msgs] == [
+        "旧问题", "旧答复", "新问题", "新答复",
+    ]
+
+    # 角色切换:新 agent 内存窗口只带最近内容也不影响 DB 全量投影
+    sess.current_agent = _ReloadedAgent([{"role": "user", "content": "新问题"}])
+    msgs2 = await sess.history_messages()
+    assert len(msgs2) == 4
 
 
 @pytest.mark.asyncio
@@ -236,8 +275,10 @@ class _FakeAgent(_FakeAgentBase):
         self._tokens = tokens
         self.executor = _FakeExecutor()
         self.running_mode = "normal"
+        self.chat_calls = []
 
     async def chat_stream(self, message, session_id="", model_name=""):
+        self.chat_calls.append((message, session_id, model_name))
         for t in self._tokens:
             yield t
 
@@ -483,7 +524,9 @@ async def test_start_chat_builds_default_and_saves_user(monkeypatch):
     assert sess.current_agent is fake_agent
     assert sess.current_key == "chat"
     assert sess.agents["chat"] is fake_agent
-    assert db.saved == [(1, "user", "hello")]     # 接口层接收即存
+    # 接口层不再直接落库 user；由 agent 的 ColdStore/executor 按 turn 写
+    assert db.saved == []
+    assert fake_agent.chat_calls == [("hello", "1", "quick")]
     assert fake_agent.activate_calls == 1         # 构建后 activate
     assert ct.buffer == "hi"
     assert ct.done is True
@@ -506,7 +549,9 @@ async def test_start_chat_reuses_running_task(monkeypatch):
     ct2 = await _start_chat(sess, "hi2", model_name="quick",
                             running_mode="normal", app_state=_FakeAppState())
     assert ct1 is ct2
-    assert db.saved == [(3, "user", "hi")]        # 第二条未落库
+    await asyncio.sleep(0)  # 让首轮任务开始执行
+    assert db.saved == []
+    assert fake_agent.chat_calls == [("hi", "3", "quick")]  # 第二条未起轮
     ct1.task.cancel()
     await asyncio.sleep(0.01)
 
@@ -534,7 +579,7 @@ async def test_start_chat_uses_current_agent_after_switch(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_start_chat_user_row_carries_agent_id(monkeypatch):
-    """当前 agent 为 "agent:<id>" 时,user 落库带该 id。"""
+    """角色位 agent 收到本轮；接口层不再直接写 user 行。"""
     monkeypatch.setattr("web.agent._sessions", {})
     db = _CaptureDB()
     sess = get_session(1, db=db)
@@ -550,14 +595,13 @@ async def test_start_chat_user_row_carries_agent_id(monkeypatch):
     ct = await _start_chat(sess, "hello", model_name="quick",
                            running_mode="normal", app_state=_FakeAppState())
     await ct.task
-    assert db.saved_agent_ids == ["abc"]
+    assert switched.chat_calls == [("hello", "1", "quick")]
+    assert db.saved == [] and db.saved_agent_ids == []
 
 
 @pytest.mark.asyncio
 async def test_start_chat_user_row_default_agent_id(monkeypatch):
-    """默认助手(current_key="chat")时,user 落库 agent_id 为默认助手固定 ID。"""
-    from agent.factory import DEFAULT_ASSISTANT_ID
-
+    """默认助手收到本轮；user 行 agent_id 由 ColdStore/executor 写入。"""
     monkeypatch.setattr("web.agent._sessions", {})
     db = _CaptureDB()
     sess = get_session(1, db=db)
@@ -569,7 +613,8 @@ async def test_start_chat_user_row_default_agent_id(monkeypatch):
     ct = await _start_chat(sess, "hello", model_name="quick",
                            running_mode="normal", app_state=_FakeAppState())
     await ct.task
-    assert db.saved_agent_ids == [DEFAULT_ASSISTANT_ID]
+    assert default_agent.chat_calls == [("hello", "1", "quick")]
+    assert db.saved == [] and db.saved_agent_ids == []
 
 
 # ── _switch_agent: freeze 旧 -> build/复用 -> activate 新 ─────────
@@ -707,6 +752,7 @@ class _SlowFakeAgent(_FakeAgent):
         self._delay = delay
 
     async def chat_stream(self, message, session_id="", model_name=""):
+        self.chat_calls.append((message, session_id, model_name))
         for t in self._tokens:
             if self._delay:
                 await asyncio.sleep(self._delay)
@@ -759,13 +805,13 @@ def test_ws_reconnect_after_done_sends_snapshot(monkeypatch):
         # 跑完后 agent 对话记录(热源)含完整轮次
         assert fake_agent.get_conversation() == [{"role": "user", "content": "hi"}]
 
-        # 重连:只收 snapshot(就近 agent),不 replay resume/done
+        # 重连:只收 snapshot(DB 冷记忆投影),不 replay resume/done
         with client.websocket_connect("/api/agent/ws?session_id=11") as ws2:
             msg = ws2.receive_json()
             assert msg["type"] == "snapshot"
             assert msg["running"] is False
             assert msg["partial"] == ""
-            assert msg["messages"] == [{"role": "user", "content": "hi"}]
+            assert msg["messages"] == [{"role": "user", "content": "历史问题"}]
 
 
 def test_ws_switch_message(monkeypatch):

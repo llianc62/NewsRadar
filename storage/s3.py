@@ -218,6 +218,40 @@ class S3Client:
 
     # ── Download ────────────────────────────────────────────────────
 
+    def get_bytes(self, key: str) -> bytes:
+        """Read an object's raw bytes."""
+        try:
+            response = self._client.get_object(
+                Bucket=self.bucket_name, Key=key
+            )
+            return response["Body"].read()
+        except ClientError as e:
+            code = e.response.get("Error", {}).get("Code", "")
+            if code in ("404", "NoSuchKey", "Not Found"):
+                raise FileNotFoundError(key) from e
+            logger.error("get_bytes failed (%s): %s", key, e)
+            raise
+        except Exception as e:
+            logger.error("get_bytes failed (%s): %s", key, e)
+            raise
+
+    def delete_object(self, key: str) -> bool:
+        """Delete an object; False when it does not exist."""
+        try:
+            self._client.delete_object(
+                Bucket=self.bucket_name, Key=key
+            )
+            return True
+        except ClientError as e:
+            code = e.response.get("Error", {}).get("Code", "")
+            if code in ("404", "NoSuchKey", "Not Found"):
+                return False
+            logger.warning("delete_object failed (%s): %s", key, e)
+            return False
+        except Exception as e:
+            logger.warning("delete_object failed (%s): %s", key, e)
+            return False
+
     def download_file(self, key: str, local_path: Path) -> bool:
         """Download an object to a local file. Returns True on success."""
         try:

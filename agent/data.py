@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import time
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -100,6 +101,7 @@ class ToolResult:
     name: str
     args: dict
     result: str = ""
+    raw_result: str = ""
     error: str = ""
     timing_ms: int = 0
     retries: int = 0
@@ -119,10 +121,15 @@ class Context:
     running_mode: str = "normal"
     persist: bool = True              # False = 本轮零落库，水位仍推进
     memories: list[MemoryBlock] = field(default_factory=list)
+    agent_id: str = "0"
+    user_id: str = "owner"
 
     # ── 执行区 ─────────────────────────────────
     messages: list[Message] = field(default_factory=list)
     step_count: int = 0
+    turn_id: int | None = None
+    turn_start_index: int = 0
+    turn_user_message_id: int | None = None
 
     # ── token 状态 ─────────────────────────────
     total_input_tokens: int = 0
@@ -140,6 +147,14 @@ class Context:
     window_size: int = 20
     _summary: str = ""
     _summarized_turns: int = 0
+
+    # ── P2 分层上下文 ─────────────────────────
+    active_context: Any | None = None
+    working_budget: Any | None = None
+    compactor: Any | None = None
+
+    # ── 观测 ─────────────────────────────────
+    observer: Any | None = None
 
     @property
     def final_output(self) -> str:
@@ -171,11 +186,22 @@ class Context:
             size = sum(len(m.content or "") for m in self.messages)
         if size < self.compress_threshold * self.max_context_tokens:
             return
-        if self.summarize is None:  # 无摘要器则只回设窗口,压缩无从谈起
-            self.raw_turns = self.window_size
-            return
+        started = time.monotonic()
+        raw_before = self.raw_turns
+        summarized_before = self._summarized_turns
         turns = split_turns(self.messages)
         total = len(turns)
+        summary_calls = 0
+        summarize_error = False
+        if self.summarize is None:  # 无摘要器则只回设窗口,压缩无从谈起
+            self.raw_turns = self.window_size
+            await self._record_compaction(
+                size=size, started=started, total_turns=total,
+                raw_before=raw_before, summarized_before=summarized_before,
+                summary_calls=summary_calls, summarize_error=summarize_error,
+                extra={"no_summarizer": True},
+            )
+            return
         window = self.window_size
         try:
             while (size >= self.compress_target * self.max_context_tokens
@@ -191,7 +217,12 @@ class Context:
                         ]
                         # 空摘要不得推进水位:否则这些轮离开 raw 窗口又没写摘要块,
                         # 等于永久丢轮。保留旧摘要/水位,后续轮次再重试。
-                        new_summary = await self.summarize(self._summary, texts)
+                        tok = current_ctx.set(self)
+                        try:
+                            new_summary = await self.summarize(self._summary, texts)
+                        finally:
+                            current_ctx.reset(tok)
+                            summary_calls += 1
                         if new_summary:
                             self._summary = new_summary
                             self._summarized_turns = max(
@@ -199,10 +230,46 @@ class Context:
                 window = max(self.min_window, window // 2)
         except Exception as e:
             # 摘要失败:保留旧摘要与水位,降级不阻断对话
+            summarize_error = True
             logger.warning("compress summarize failed, degrade: %s", e)
         # 不变式:未摘要的轮必在 raw 窗口(收缩窗口不得丢轮)
         self.raw_turns = max(window, total - self._summarized_turns)
         self._sync_summary_block()  # 本轮新摘要落块
+        await self._record_compaction(
+            size=size, started=started, total_turns=total,
+            raw_before=raw_before, summarized_before=summarized_before,
+            summary_calls=summary_calls, summarize_error=summarize_error,
+        )
+
+    async def _record_compaction(
+        self, *, size: int, started: float, total_turns: int,
+        raw_before: int, summarized_before: int, summary_calls: int,
+        summarize_error: bool, extra: dict | None = None,
+    ) -> None:
+        if self.observer is None:
+            return
+        detail = {
+            "size": size,
+            "threshold_tokens": int(self.compress_threshold * self.max_context_tokens),
+            "target_tokens": int(self.compress_target * self.max_context_tokens),
+            "total_turns": total_turns,
+            "raw_turns_before": raw_before,
+            "raw_turns_after": self.raw_turns,
+            "summarized_before": summarized_before,
+            "summarized_after": self._summarized_turns,
+            "summarize_calls": summary_calls,
+            "summarize_error": summarize_error,
+        }
+        if extra:
+            detail.update(extra)
+        try:
+            await self.observer.record_event(
+                self, "compaction", tokens=size,
+                latency_ms=int((time.monotonic() - started) * 1000),
+                detail=detail,
+            )
+        except Exception as e:
+            logger.warning("agent observation failed: %s", e)
 
     def _sync_summary_block(self) -> None:
         """把 ``_summary`` 刷新进 memories(同题替换,幂等)。空摘要不动。"""
@@ -217,6 +284,9 @@ class Context:
                 self.memories[i] = block
                 return
         self.memories.append(block)
+
+
+current_ctx: ContextVar[Context | None] = ContextVar("current_ctx", default=None)
 
 
 @dataclass

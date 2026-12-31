@@ -108,3 +108,10 @@ class TestReadabilityFailureStaysInNode:
         assert parser._markdown_has_content("![图](//x.com/a.png)")
         assert not parser._markdown_has_content("只有一句话的短文本。")
         assert parser._markdown_has_content("这句文本足够长" * 20)
+
+    def test_default_parser_keeps_fifty_char_threshold(self):
+        # 短讯放宽仅限显式抽取正文的站点（CctvParser），默认解析器仍拒绝 20–49 字短文本
+        parser = HtmlParser()
+        assert not parser._markdown_has_content("这是一段不足五十字的短文本，用来确保全局阈值没有被放宽到短讯档。")
+        html = "<html><body><p>这是一段不足五十字的短文本，用来确保全局阈值没有被放宽到短讯档。</p></body></html>"
+        assert parser.parse(html) is None

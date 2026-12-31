@@ -516,7 +516,8 @@ async def test_prepare_loads_memory_and_assembles_messages(mock_brain):
     assert ctx.messages[0].content == "hi"
 
 
-def test_build_llm_messages_order():
+@pytest.mark.asyncio
+async def test_build_llm_messages_order():
     ex = ReActExecutor(brain=None, memory=NullMemory())
     ctx = Context(system_prompt="S", user_input="U")
     ctx.memories = [
@@ -524,7 +525,7 @@ def test_build_llm_messages_order():
         MemoryBlock(title="相关记忆", content="M", source="memory", order=10),
     ]
     ctx.messages = [Message(role="user", content="old"), Message(role="user", content="U")]
-    msgs = ex._build_llm_messages(ctx)
+    msgs = await ex._build_llm_messages(ctx)
     # system_prompt -> memories(order 10, 20) -> messages(跨轮累积 + 当前)
     assert msgs[0]["role"] == "system" and msgs[0]["content"] == "S"
     assert "M" in msgs[1]["content"]   # memory order=10 先
@@ -1143,32 +1144,49 @@ async def test_run_stream_cancel_appends_partial_assistant(mock_brain):
 
 
 @pytest.mark.asyncio
-async def test_prepare_calls_ctx_compress(mock_brain):
-    """_prepare 在 append user 之后调用一次 ctx.compress()(不再走 memory)。"""
+async def test_prepare_waits_pending_not_ctx_compress(mock_brain):
+    """P2: _prepare 不再调 ctx.compress；改为等待 pending 压缩并在 append user 后。"""
     mock_brain.chat.return_value = make_ai(content="answer", tool_calls=[])
 
     class CompressCtx(Context):
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
             self.compress_calls = 0
-            self.n_at_call = 0
-            self.last_role_at_call = None
 
         async def compress(self):
             self.compress_calls += 1
-            self.n_at_call = len(self.messages)
-            self.last_role_at_call = self.messages[-1].role if self.messages else None
 
+    class Active:
+        async def build_messages(self, ctx):
+            return [{"role": "user", "content": ctx.user_input}]
+
+    class Compactor:
+        def __init__(self):
+            self.awaited = []
+            self.scheduled = []
+
+        async def await_pending(self, sid, timeout=30.0):
+            self.awaited.append(sid)
+            return True
+
+        def maybe_schedule(self, ctx):
+            self.scheduled.append(ctx)
+            return True
+
+    comp = Compactor()
     ex = ReActExecutor(brain=mock_brain, memory=NullMemory())
-    ctx = CompressCtx(user_input="hi")
+    ctx = CompressCtx(user_input="hi", session_id="94",
+                      active_context=Active(), compactor=comp)
     await ex.run(ctx)
 
-    assert ctx.compress_calls == 1
-    assert ctx.last_role_at_call == "user"   # user 先 append 再压缩
-    assert ctx.n_at_call == 1
+    assert ctx.compress_calls == 0
+    assert comp.awaited == ["94"]
+    assert ctx.messages[-1].role == "assistant"  # prepare appended user then loop
+    assert len(comp.scheduled) == 1
 
 
-def test_build_llm_messages_filters_old_tool_results_and_window():
+@pytest.mark.asyncio
+async def test_build_llm_messages_filters_old_tool_results_and_window():
     """视图派生:只保留最近 raw_turns 轮;已完成轮滤掉 tool/tool_calls。"""
     ex = ReActExecutor(brain=None, memory=NullMemory())
     ctx = Context(user_input="current", raw_turns=2)
@@ -1191,7 +1209,7 @@ def test_build_llm_messages_filters_old_tool_results_and_window():
     before = ctx.messages
     before_len = len(ctx.messages)
 
-    msgs = ex._build_llm_messages(ctx)
+    msgs = await ex._build_llm_messages(ctx)
     contents = [m.get("content") for m in msgs]
 
     # 最老一轮整体消失
@@ -1488,29 +1506,19 @@ async def test_compress_negative_overflow_keeps_watermark_nonnegative():
 
 
 @pytest.mark.asyncio
-async def test_activate_survives_summary():
-    """activate() 重建 ctx 后摘要与水位经 DefaultAgent 镜像存续。"""
-    async def summarize(old, texts):
-        return "滚动摘要"
-
+async def test_activate_rebuilds_ctx_without_summary_mirror():
+    """P2: activate() 重建 ctx；DefaultAgent 不再持有滚动摘要镜像。"""
     class FakeExecutor:
         async def run(self, ctx):
             ctx.messages = [
                 Message(role="user", content="q1"),
                 Message(role="assistant", content="a1"),
-                Message(role="user", content="q2"),
-                Message(role="assistant", content="a2"),
-                Message(role="user", content="q3"),
-                Message(role="assistant", content="a3"),
             ]
-            ctx.last_input_tokens = 60
-            await ctx.compress()
             return "done"
 
     agent = DefaultAgent(
         config={},
         executor=FakeExecutor(),
-        summarize=summarize,
         max_context_tokens=100,
         compress_threshold=0.5,
         compress_target=0.1,
@@ -1518,12 +1526,13 @@ async def test_activate_survives_summary():
         window_size=2,
     )
     await agent.chat("第一轮", session_id="1")
-    assert agent._ctx_summary == "滚动摘要"       # chat 拷回镜像
-    assert agent._ctx_summarized_turns == 1
+    assert not hasattr(agent, "_ctx_summary")
+    assert not hasattr(agent, "_ctx_summarized_turns")
 
     await agent.activate("1")
-    assert agent._ctx._summary == "滚动摘要"      # 镜像播种新 ctx
-    assert agent._ctx._summarized_turns == 1      # 水位不回退
+    assert agent._ctx._summary == ""
+    assert agent._ctx._summarized_turns == 0
+    assert agent._ctx.messages == []
 
 
 @pytest.mark.asyncio
@@ -1548,11 +1557,14 @@ async def test_compress_injects_summary_block_under_threshold():
 
 @pytest.mark.asyncio
 async def test_ctx_persist_flag_refreshed_on_reuse(monkeypatch):
-    """persist 经 chat_stream 透传；复用 ctx 时按本轮参数刷新，不继承上一轮。"""
+    """persist=False 用独立 ephemeral ctx；真人轮仍用常驻 ctx(persist=True)。"""
     agent = _make_agent(monkeypatch)
     [_ async for _ in agent.chat_stream("报告轮", session_id="1", persist=False)]
-    assert agent._ctx.persist is False
-    [_ async for _ in agent.chat_stream("真人轮", session_id="1")]   # 复用分支
-    assert agent._ctx.persist is True
-    await agent.activate("1")                                        # 重置 ctx 后回默认
+    assert agent._ctx is None
+    [_ async for _ in agent.chat_stream("真人轮", session_id="1")]
+    assert agent._ctx is not None and agent._ctx.persist is True
+    resident = agent._ctx
+    [_ async for _ in agent.chat_stream("再一轮", session_id="1")]
+    assert agent._ctx is resident and agent._ctx.persist is True
+    await agent.activate("1")
     assert agent._ctx.persist is True

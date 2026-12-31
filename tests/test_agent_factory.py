@@ -55,6 +55,21 @@ def make_registry(tool_names: list[str]) -> Registry:
     return reg
 
 
+def retrieval_embedding_cfg(**overrides) -> dict:
+    from storage.postgres import RETRIEVAL_EMBEDDING_DIM
+
+    cfg = {
+        "embedding_enabled": True,
+        "embedding_provider": "ollama",
+        "embedding_model": "retrieval-embed",
+        "embedding_base_url": "http://127.0.0.1:11434/v1",
+        "embedding_api_key": "ollama",
+        "embedding_dim": RETRIEVAL_EMBEDDING_DIM,
+    }
+    cfg.update(overrides)
+    return cfg
+
+
 def make_ai(content="", tool_calls=None):
     """Create an AIMessage-like object for executor tests."""
     tcs = []
@@ -99,13 +114,14 @@ class TestAgentFactoryInit:
         assert factory._registry is reg
 
     def test_mounts_memory_extractor(self):
-        """工厂挂载 MemoryExtractor,web 层经 app.state 消费。"""
+        """工厂挂载 MemoryExtractor,web 层经 app.state 消费；embedding 受配置门控。"""
         db = MagicMock()
         factory = AgentFactory(_models_cfg(), db, Registry())
 
         assert isinstance(factory.memory_extractor, MemoryExtractor)
         assert factory.memory_extractor._db is db
-        assert factory.memory_extractor._embedding is factory.embedding
+        assert factory.memory_extractor._embedding is None
+        assert factory.memory_extractor._user_id == "owner"
 
 
 class TestAgentFactoryStart:
@@ -351,8 +367,8 @@ class TestAgentFactoryResolveKnowledge:
 
 class TestAgentFactoryBuild:
     @pytest.mark.asyncio
-    async def test_build_wires_long_term_memory_and_compression(self):
-        """build() 装配带 memory_id 的 LongTermMemory,压缩参数交给 Agent/Context。"""
+    async def test_build_wires_long_term_memory_and_p2_context(self):
+        """build() 装配带 memory_id 的 LongTermMemory 与 P2 budget/ActiveContext/Compactor。"""
         from agent.memory import LongTermMemory
 
         models = {"default": {"protocol": "openai", "model": "gpt-4o-mini", "api_key": "sk-test"}}
@@ -372,37 +388,43 @@ class TestAgentFactoryBuild:
         assert isinstance(agent.memory, LongTermMemory)
         assert agent.memory._memory_id == defn.id
         assert agent.memory._agent_id == defn.id
-        assert agent.memory._window_size == 7
-        assert agent.memory._mem_storage._memory_id == defn.id
-        # 压缩参数落在 Agent(→ Context)
-        assert agent._summarize is not None
-        assert agent._compress_threshold == 0.6
-        assert agent._compress_target == 0.4
-        assert agent._min_window == 1
-        assert agent._window_size == 7
-        # _make_ctx 是唯一把 Agent 参数接到 Context.compress 的链路
+        assert agent.memory._fact_service is factory.fact_service
+        # P2 上下文组件注入 Agent(→ Context)
+        assert agent._active_context is factory.active_context
+        assert agent._compactor is factory.compactor
+        assert agent._working_budget is factory.budget
+        assert factory.budget.working_budget_tokens == 128000
+        assert agent._summarize is not None  # legacy summarizer kept compatible
         ctx = await agent._make_ctx("hi", "1", "default")
-        assert ctx.summarize is not None
-        assert ctx.compress_target == 0.4
-        assert ctx.min_window == 1
+        assert ctx.active_context is factory.active_context
+        assert ctx.compactor is factory.compactor
+        assert ctx.working_budget is factory.budget
+        assert ctx.max_context_tokens == factory.budget.working_budget_tokens
 
     def test_short_memory_reads_user_profile_with_embedding(self, monkeypatch):
-        """默认助手装配全局画像存储 + 语义检索 embedding。"""
-        from agent.memory import USER_MEMORY_ID, ShortTermMemory
+        """默认助手装配 FactService；embedding 启用时由检索服务持有。"""
+        from agent.memory import ShortTermMemory
 
         monkeypatch.setenv("KNOWLEDGE_EMBEDDING_API_KEY", "sk-embed-test")
         models = {"default": {"protocol": "openai", "model": "gpt-4o-mini", "api_key": "sk-test"}}
         db = MagicMock()
         db.get_agent_knowledge.return_value = None
-        factory = AgentFactory(models, db, make_registry([]))
+        factory = AgentFactory(
+            models, db, make_registry([]),
+            retrieval_config=retrieval_embedding_cfg(),
+        )
 
         agent = factory.build(AgentDefinition(
             id="", name="默认助手", system_prompt="", memory_type="short",
         ))
 
         assert isinstance(agent.memory, ShortTermMemory)
-        assert agent.memory._mem_storage._memory_id == USER_MEMORY_ID
-        assert agent.memory._embedding is factory.embedding
+        assert agent.memory._fact_service is factory.fact_service
+        assert factory.retrieval_service._embedding is not None
+        assert factory.retrieval_service._embedding is not factory.embedding
+        assert factory.retrieval_service._embedding.model == "retrieval-embed"
+        assert factory.memory_extractor._embedding is \
+            factory.retrieval_service._embedding
         assert factory.embedding is not None
 
     def test_long_memory_gets_embedding_client(self, monkeypatch):
@@ -410,13 +432,181 @@ class TestAgentFactoryBuild:
         models = {"default": {"protocol": "openai", "model": "gpt-4o-mini", "api_key": "sk-test"}}
         db = MagicMock()
         db.get_agent_knowledge.return_value = None
-        factory = AgentFactory(models, db, make_registry([]))
+        factory = AgentFactory(
+            models, db, make_registry([]),
+            retrieval_config=retrieval_embedding_cfg(),
+        )
 
         agent = factory.build(AgentDefinition(
             id="a1", name="角色", system_prompt="x",
         ))
 
-        assert agent.memory._embedding is factory.embedding
+        assert agent.memory._fact_service is factory.fact_service
+        assert factory.retrieval_service._embedding is not None
+        assert factory.retrieval_service._embedding is not factory.embedding
+        assert factory.retrieval_service._embedding.model == "retrieval-embed"
+
+    def test_build_retrieval_embedding_client_returns_none_when_disabled(
+        self, monkeypatch,
+    ):
+        monkeypatch.delenv("KNOWLEDGE_EMBEDDING_API_KEY", raising=False)
+        factory = AgentFactory(
+            _models_cfg(), MagicMock(), Registry(),
+            retrieval_config={"embedding_enabled": False},
+        )
+        assert factory._build_retrieval_embedding_client() is None
+
+    def test_build_retrieval_embedding_client_uses_ollama_defaults(
+        self, monkeypatch,
+    ):
+        import agent.knowledge as knowledge
+
+        monkeypatch.delenv("KNOWLEDGE_EMBEDDING_API_KEY", raising=False)
+        captured: dict = {}
+
+        class _FakeEmbeddingClient:
+            def __init__(self, api_key="", base_url="", model=""):
+                captured.update(api_key=api_key, base_url=base_url, model=model)
+                self.api_key = api_key
+                self.base_url = base_url
+                self.model = model
+
+        monkeypatch.setattr(knowledge, "EmbeddingClient", _FakeEmbeddingClient)
+        factory = AgentFactory(
+            _models_cfg(), MagicMock(), Registry(),
+            retrieval_config=retrieval_embedding_cfg(embedding_model="bge-m3"),
+        )
+        captured.clear()
+        client = factory._build_retrieval_embedding_client()
+        assert isinstance(client, _FakeEmbeddingClient)
+        assert captured == {
+            "api_key": "ollama",
+            "base_url": "http://127.0.0.1:11434/v1",
+            "model": "bge-m3",
+        }
+
+    def test_build_retrieval_embedding_client_dimension_mismatch_returns_none(
+        self, monkeypatch, caplog,
+    ):
+        import logging
+
+        import agent.knowledge as knowledge
+        from storage.postgres import RETRIEVAL_EMBEDDING_DIM
+
+        monkeypatch.delenv("KNOWLEDGE_EMBEDDING_API_KEY", raising=False)
+
+        class _Boom:
+            def __init__(self, *a, **k):
+                raise AssertionError("dimension mismatch must not build client")
+
+        monkeypatch.setattr(knowledge, "EmbeddingClient", _Boom)
+        cfg = retrieval_embedding_cfg(embedding_dim=RETRIEVAL_EMBEDDING_DIM + 1)
+        with caplog.at_level(logging.WARNING):
+            factory = AgentFactory(
+                _models_cfg(), MagicMock(), Registry(), retrieval_config=cfg)
+            assert factory._build_retrieval_embedding_client() is None
+            assert factory.retrieval_service._embedding is None
+        assert any("dimension" in r.getMessage().lower()
+                   for r in caplog.records)
+
+    def test_retrieval_dim_accepts_1024_while_knowledge_is_768(
+        self, monkeypatch,
+    ):
+        import agent.knowledge as knowledge
+        import storage.postgres as pg
+
+        monkeypatch.delenv("KNOWLEDGE_EMBEDDING_API_KEY", raising=False)
+        monkeypatch.setattr(pg, "KNOWLEDGE_EMBEDDING_DIM", 768)
+        monkeypatch.setattr(pg, "RETRIEVAL_EMBEDDING_DIM", 1024)
+
+        class _FakeEmbeddingClient:
+            def __init__(self, api_key="", base_url="", model=""):
+                self.api_key, self.base_url, self.model = api_key, base_url, model
+
+        monkeypatch.setattr(knowledge, "EmbeddingClient", _FakeEmbeddingClient)
+        factory = AgentFactory(
+            _models_cfg(), MagicMock(), Registry(),
+            retrieval_config=retrieval_embedding_cfg(embedding_dim=1024),
+        )
+        assert isinstance(factory._build_retrieval_embedding_client(),
+                          _FakeEmbeddingClient)
+
+    def test_build_retrieval_embedding_client_requires_openai_compatible_key(
+        self, monkeypatch,
+    ):
+        monkeypatch.delenv("KNOWLEDGE_EMBEDDING_API_KEY", raising=False)
+        factory = AgentFactory(
+            _models_cfg(), MagicMock(), Registry(),
+            retrieval_config={
+                "embedding_enabled": True,
+                "embedding_provider": "openai_compatible",
+                "embedding_model": "embed-x",
+                "embedding_api_key": "",
+            },
+        )
+        assert factory._build_retrieval_embedding_client() is None
+    def test_factory_passes_retrieval_embedding_options(self, monkeypatch):
+        monkeypatch.delenv("KNOWLEDGE_EMBEDDING_API_KEY", raising=False)
+        factory = AgentFactory(
+            _models_cfg(), MagicMock(), Registry(),
+            retrieval_config={
+                "embedding_enabled": False,
+                "rrf_k": 77,
+                "top_k": 3,
+                "backfill_batch_size": 9,
+            },
+        )
+        assert factory.retrieval_service._embedding is None
+        assert factory.retrieval_service.rrf_k == 77
+        assert factory.retrieval_service.top_k == 3
+        assert factory.retrieval_service.backfill_batch_size == 9
+        assert factory.memory_extractor._embedding is None
+
+    def test_retrieval_embedding_gated_by_config_false_even_with_key(
+        self, monkeypatch,
+    ):
+        monkeypatch.setenv("KNOWLEDGE_EMBEDDING_API_KEY", "sk-embed-test")
+        models = {"default": {"protocol": "openai", "model": "gpt-4o-mini", "api_key": "sk-test"}}
+        db = MagicMock()
+        db.get_agent_knowledge.return_value = None
+        factory = AgentFactory(
+            models, db, make_registry([]),
+            retrieval_config={"embedding_enabled": False},
+        )
+        # 知识库客户端仍按 env key 构建，但 retrieval 不启用
+        assert factory.embedding is not None
+        assert factory.retrieval_service._embedding is None
+        assert factory.memory_extractor._embedding is None
+
+    def test_retrieval_embedding_enabled_without_key_is_none(self, monkeypatch):
+        monkeypatch.delenv("KNOWLEDGE_EMBEDDING_API_KEY", raising=False)
+        models = {"default": {"protocol": "openai", "model": "gpt-4o-mini", "api_key": "sk-test"}}
+        db = MagicMock()
+        db.get_agent_knowledge.return_value = None
+        factory = AgentFactory(
+            models, db, make_registry([]),
+            retrieval_config={"embedding_enabled": True},
+        )
+        assert factory.embedding is None
+        assert factory.retrieval_service._embedding is None
+        assert factory.memory_extractor._embedding is None
+
+    def test_factory_passes_consolidation_config(self):
+        models = {"default": {"protocol": "openai", "model": "gpt-4o-mini", "api_key": "sk-test"}}
+        db = MagicMock()
+        factory = AgentFactory(
+            models, db, Registry(),
+            facts_config={
+                "max_tokens": 1234,
+                "consolidate_conflict_threshold": 5,
+                "consolidate_interval_hours": 12,
+            },
+            user_id="user-7",
+        )
+        assert factory.fact_service._max_tokens == 1234
+        assert factory.fact_service._conflict_threshold == 5
+        assert factory.fact_service._interval_hours == 12
+        assert factory.memory_extractor._user_id == "user-7"
 
     def test_embedding_none_without_api_key(self, monkeypatch):
         monkeypatch.delenv("KNOWLEDGE_EMBEDDING_API_KEY", raising=False)
@@ -428,7 +618,7 @@ class TestAgentFactoryBuild:
         agent = factory.build(AgentDefinition(id="a1", name="角色", system_prompt="x"))
 
         assert factory.embedding is None
-        assert agent.memory._embedding is None
+        assert factory.retrieval_service._embedding is None
 
     def test_build_creates_default_agent(self):
         """build() creates a DefaultAgent from an AgentDefinition."""
@@ -495,7 +685,9 @@ class TestAgentFactoryBuild:
         agent = factory.build(defn)
 
         assert agent is not None
-        assert agent.tools.list_tools() == []
+        # P1: 检索工具作为系统工具注入所有普通 agent，不受 defn.tools 白名单影响
+        assert set(agent.tools.list_tools()) == {
+            "search_history", "read_history"}
 
     def test_build_with_multiple_tools(self):
         """build() resolves multiple tools from the global registry."""
@@ -986,15 +1178,17 @@ class _StubLLM:
             yield AIMessageChunk(content=self.reply[i:i + 4])
 
 
-def _e2e_db(this_rows=None, summary=None, facts=None) -> MagicMock:
-    """Fake db:只提供 LongTermMemory.load/save 触及的方法。"""
+def _e2e_db(this_rows=None, summary=None, facts=None, turns=None) -> MagicMock:
+    """Fake db:只提供 Memory.load/save、facts 与 P2 context 查询方法。"""
     db = MagicMock()
     db.get_agent_messages.return_value = this_rows or []
-    # 画像查询 (USER_MEMORY_ID, 3) 与小结查询 (memory_id, 1, "summary") 分派
+    db.list_completed_turn_messages.return_value = turns or []
+    db.list_context_blocks.return_value = []
+    db.max_context_block_end.return_value = None
+    db.list_active_facts.return_value = facts or []
     db.get_recent_memories.side_effect = lambda memory_id, limit=5, memory_type=None: (
-        (summary or []) if memory_type == "summary" else (facts or [])
+        (summary or []) if memory_type == "summary" else []
     )
-    # 向量库为空（回填未完成）→ 加载侧应落词面检索兜底
     db.search_memories_semantic.return_value = []
     db.get_agent_knowledge.return_value = None
     return db
@@ -1020,7 +1214,7 @@ def _models_cfg() -> dict:
 
 @pytest.mark.asyncio
 async def test_role_agent_full_chain():
-    """角色 agent 全链路:build -> activate -> chat_stream,跨会话不漏进本会话。"""
+    """角色 agent 全链路:build -> activate -> chat_stream,只注入 canonical facts。"""
     db = _e2e_db(
         this_rows=[
             {"role": "user", "content": "本会话问题"},
@@ -1030,6 +1224,18 @@ async def test_role_agent_full_chain():
             "memory_type": "summary",
             "content": "旧会话小结：用户在问白酒。",
         }],
+        facts=[
+            {"fact_id": "f1", "scope": "__user__", "content": "用户偏好价值投资"},
+            {"fact_id": "f2", "scope": "agent-9", "content": "巴菲特偏好价值投资"},
+        ],
+        turns=[
+            {"id": 101, "session_id": 5, "turn_id": 1, "role": "user",
+             "content": "本会话问题", "agent_id": "0", "tool_calls": None,
+             "tool_call_id": None, "tool_name": None, "reasoning": None},
+            {"id": 102, "session_id": 5, "turn_id": 1, "role": "assistant",
+             "content": "本会话回答", "agent_id": "0", "tool_calls": None,
+             "tool_call_id": None, "tool_name": None, "reasoning": None},
+        ],
     )
     factory = AgentFactory(
         _models_cfg(), db, Registry(), base_prompt="# 基座提示",
@@ -1040,7 +1246,6 @@ async def test_role_agent_full_chain():
     )
 
     agent = factory.build(defn)
-    agent.memory._embedding = None  # 本测试不依赖真实 embedding 服务,走词面兜底
 
     # 角色记忆 + 压缩能力 + prompt 拼接
     assert isinstance(agent.memory, LongTermMemory)
@@ -1055,25 +1260,27 @@ async def test_role_agent_full_chain():
 
     await agent.activate("5")
     assert agent._ctx.summarize is not None
-    # 显示侧只含本会话,上一会话不串入
-    assert [c["content"] for c in agent.get_conversation()] == [
-        "本会话问题", "本会话回答",
-    ]
-    assert all("旧会话" not in c["content"] for c in agent.get_conversation())
+    # P2: memory.load 不把历史灌进 ctx.messages；视图由 DB Top N/块重建
+    assert agent._ctx.messages == []
+    assert agent._ctx.active_context is factory.active_context
+    view = await agent.executor._build_llm_messages(agent._ctx)
+    view_contents = [str(m.get("content") or "") for m in view]
+    assert "本会话问题" in view_contents and "本会话回答" in view_contents
+    assert all("旧会话" not in c for c in view_contents)
+    assert all("上一会话" not in c for c in view_contents)
 
-    # 每轮相关记忆检索经 load_turn 注入(activate 时 user_input 为空,不检索)
-    agent.memory._mem_storage.search = AsyncMock(
-        return_value=[{"memory_type": "fact", "content": "巴菲特偏好价值投资"}]
-    )
+    # activate 时注入 global + role facts（旧用户画像/相关记忆块不再出现）
+    facts_blocks = [b for b in agent._ctx.memories if b.source == "facts"]
+    assert len(facts_blocks) == 1
+    assert facts_blocks[0].order == 5
+    assert "用户偏好价值投资" in facts_blocks[0].content
+    assert "巴菲特偏好价值投资" in facts_blocks[0].content
+    assert facts_blocks[0].content.index("用户偏好价值投资") < \
+        facts_blocks[0].content.index("巴菲特偏好价值投资")
+    assert not any(b.title == "相关记忆" for b in agent._ctx.memories)
 
     async for _ in agent.chat_stream("你好"):
         pass
-
-    # 本轮检索结果进入 ctx.memories(order=10)
-    related = [b for b in agent._ctx.memories if b.title == "相关记忆"]
-    assert len(related) == 1
-    assert related[0].order == 10
-    assert "巴菲特偏好价值投资" in related[0].content
 
     # assistant 落库带真实 agent_id;user 由 web 层落库,不在此
     calls = db.save_agent_message.call_args_list
@@ -1083,19 +1290,24 @@ async def test_role_agent_full_chain():
     assert calls[-1].kwargs.get("agent_id") == "agent-9"
     assert calls[-1].args[2] == client.reply
 
-    # LLM 首条 system 是基座 + 角色拼接,并含本轮相关记忆块
+    # LLM 首条 system 是基座 + 角色拼接,并含 facts 块
     assert client.last_messages[0]["role"] == "system"
     assert "# 基座提示" in client.last_messages[0]["content"]
     assert "你是巴菲特" in client.last_messages[0]["content"]
     assert any(
+        m["role"] == "system" and "长期事实" in m["content"]
+        and "用户偏好价值投资" in m["content"]
+        for m in client.last_messages
+    )
+    assert not any(
         m["role"] == "system" and "相关记忆" in m["content"]
         for m in client.last_messages
     )
 
 
 @pytest.mark.asyncio
-async def test_role_agent_prior_session_summary_e2e():
-    """上一会话小结只经 ctx.memories 注入 LLM,ctx.messages 保持纯净。"""
+async def test_role_agent_prior_session_summary_not_injected():
+    """上一会话小结已降级为可检索索引，不再默认注入 LLM。"""
     db = _e2e_db(
         this_rows=[],
         summary=[{
@@ -1109,21 +1321,14 @@ async def test_role_agent_prior_session_summary_e2e():
 
     await agent.activate("5")
 
-    # 跨会话内容不得进入 ctx.messages
     assert agent._ctx.messages == []
-
-    msgs = agent.executor._build_llm_messages(agent._ctx)
-    recall = [
-        m for m in msgs
-        if m["role"] == "system" and "上一会话小结" in m["content"]
-    ]
-    assert len(recall) == 1
-    assert "计划持续跟踪龙头" in recall[0]["content"]
-
-    # LLM 收到的 user/assistant 消息里没有上一会话原文
-    for m in msgs:
-        if m["role"] in ("user", "assistant"):
-            assert "上一会话" not in m["content"]
+    msgs = await agent.executor._build_llm_messages(agent._ctx)
+    assert not any(
+        m["role"] == "system" and "上一会话小结" in m["content"]
+        for m in msgs
+    )
+    # 旧表读取不再发生
+    db.get_recent_memories.assert_not_called()
 
 # ── spec 文件解析（Task 1） ─────────────────────────────────────
 
@@ -1279,3 +1484,38 @@ class TestFactoryMainTaskSpecs:
         factory.build(AgentDefinition(id="other", name="别人"))
 
         assert factory._task_runners == []
+
+
+# ── P0 cold_store wiring ─────────────────────────────────────────
+
+
+def test_build_passes_cold_store_and_user_id_to_memories():
+    cold = object()
+    factory = AgentFactory(
+        _models_cfg(), MagicMock(), make_registry([]),
+        cold_store=cold, user_id="owner-x",
+    )
+    short_agent = factory.build(AgentDefinition(
+        id="", name="s", system_prompt="", memory_type="short"))
+    long_agent = factory.build(AgentDefinition(
+        id="a1", name="l", system_prompt=""))
+    for agent in (short_agent, long_agent):
+        assert agent.memory._cold_store is cold
+        assert agent.memory.user_id == "owner-x"
+
+
+@pytest.mark.asyncio
+async def test_factory_start_replays_outbox_then_reconciles():
+    calls = []
+
+    class _Cold:
+        async def replay_outbox(self):
+            calls.append("replay")
+
+        async def reconcile_interrupted_turns(self):
+            calls.append("reconcile")
+
+    factory = AgentFactory(_models_cfg(), MagicMock(), make_registry([]),
+                           cold_store=_Cold())
+    await factory.start()
+    assert calls == ["replay", "reconcile"]

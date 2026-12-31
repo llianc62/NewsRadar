@@ -337,6 +337,35 @@ def _load_models_config(agent_section: Dict) -> dict:
             "base_url": _get_env_str(f"{env_prefix}_BASE_URL") or cfg.get("base_url", ""),
             "api_key": _get_env_str(f"{env_prefix}_API_KEY") or cfg.get("api_key", ""),
         }
+        for key in ("context_window_tokens", "max_output_tokens",
+                    "safety_tokens"):
+            if cfg.get(key) is not None:
+                result[name][key] = cfg[key]
+        if isinstance(cfg.get("budget"), dict):
+            result[name]["budget"] = dict(cfg["budget"])
+    return result
+
+
+_DEFAULT_CONTEXT_CONFIG = {
+    "working_budget_preset": "128k",
+    "fixed_overhead_tokens": 8000,
+    "trigger_ratio": 0.5,
+    "top_n_turns": 2,
+    "summary_merge_min_blocks": 2,
+    "summary_merge_max_depth": 2,
+    "max_blocks_per_compaction": 2,
+}
+
+
+def _load_context_config(raw: Dict) -> Dict:
+    """Top-level P2 working-context budget config (per-model overrides live
+    under ``agent.models.<alias>.budget``). Values are validated by
+    ``BudgetConfig.from_config`` when built; loader preserves raw values."""
+    context = raw.get("context", {}) or {}
+    result = dict(_DEFAULT_CONTEXT_CONFIG)
+    for key, value in context.items():
+        if value is not None:
+            result[key] = value
     return result
 
 
@@ -351,7 +380,163 @@ def _load_agent_config(raw: dict) -> dict:
         "memory_enabled": agent.get("memory_enabled", True),
         "compression_strategy": agent.get("compression_strategy", "window"),
         "default_model": agent.get("default_model", "quick"),
+        "user_id": str(agent.get("user_id") or "owner"),
+        "cold_outbox_dir": str(
+            agent.get("cold_outbox_dir") or "data/agent_cold_outbox"),
         "models": _load_models_config(agent),
+    }
+
+
+def _to_positive_int(value, default: int) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _load_blob_config(raw: Dict) -> Dict:
+    blob = raw.get("blob", {}) or {}
+    return {
+        "threshold_tokens": _to_positive_int(
+            blob.get("threshold_tokens", 8000), 8000),
+    }
+
+
+def _load_retention_config(raw: Dict) -> Dict:
+    retention = raw.get("retention", {}) or {}
+    return {
+        "message_days": _to_positive_int(
+            retention.get("message_days", 365), 365),
+        "tool_reasoning_days": _to_positive_int(
+            retention.get("tool_reasoning_days", 90), 90),
+    }
+
+
+def _load_redaction_config(raw: Dict) -> Dict:
+    redaction = raw.get("redaction", {}) or {}
+    patterns = redaction.get("patterns", []) or []
+    return {
+        "enabled": bool(redaction.get("enabled", True)),
+        "patterns": list(patterns),
+    }
+
+
+def _load_facts_config(raw: Dict) -> Dict:
+    facts = raw.get("facts", {}) or {}
+    return {
+        "max_tokens": _to_positive_int(
+            facts.get("max_tokens", 3000), 3000),
+        "consolidate_conflict_threshold": _to_positive_int(
+            facts.get("consolidate_conflict_threshold", 3), 3),
+        "consolidate_interval_hours": _to_positive_int(
+            facts.get("consolidate_interval_hours", 24), 24),
+    }
+
+
+def _first_text(*values: Any) -> str:
+    for value in values:
+        if value is not None:
+            text = str(value).strip()
+            if text:
+                return text
+    return ""
+
+
+def _positive_int(value: Any, default: int) -> int:
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return default
+    return number if number > 0 else default
+
+
+def _default_embedding_dim() -> int:
+    try:
+        from storage.postgres import RETRIEVAL_EMBEDDING_DIM
+
+        return int(RETRIEVAL_EMBEDDING_DIM) or 1536
+    except Exception:  # noqa: BLE001 - import/config fallback
+        return 1536
+
+
+def _load_retrieval_config(raw: Dict) -> Dict:
+    retrieval = raw.get("retrieval", {}) or {}
+    nested = retrieval.get("embedding")
+    embedding = nested if isinstance(nested, dict) else {}
+    trigger = str(retrieval.get("trigger", "tool") or "tool")
+    if trigger not in ("tool", "prefetch_hint"):
+        trigger = "tool"
+    enabled = _parse_bool(
+        embedding.get("enabled") if "enabled" in embedding
+        else retrieval.get("embedding_enabled", False),
+        False,
+    )
+    provider = str(
+        embedding.get("provider", "openai_compatible")
+        or "openai_compatible").strip().lower()
+    if provider not in ("ollama", "openai_compatible"):
+        provider = "openai_compatible"
+    model = _first_text(
+        embedding.get("model"),
+        _get_env_str("RETRIEVAL_EMBEDDING_MODEL"),
+        retrieval.get("embedding_model"),
+    )
+    base_url = _first_text(
+        embedding.get("base_url"),
+        _get_env_str("RETRIEVAL_EMBEDDING_BASE_URL"),
+    )
+    api_key = _first_text(
+        embedding.get("api_key"),
+        _get_env_str("RETRIEVAL_EMBEDDING_API_KEY"),
+    )
+    if enabled:
+        # Legacy KNOWLEDGE_EMBEDDING_* remains a fallback only once opt-in.
+        model = model or _get_env_str("KNOWLEDGE_EMBEDDING_MODEL")
+        base_url = base_url or _get_env_str("KNOWLEDGE_EMBEDDING_BASE_URL")
+        api_key = api_key or _get_env_str("KNOWLEDGE_EMBEDDING_API_KEY")
+    dim = _positive_int(embedding.get("dim"), 0)
+    if dim <= 0:
+        dim = _positive_int(_get_env_str("RETRIEVAL_EMBEDDING_DIM"), 0)
+    if dim <= 0:
+        dim = _default_embedding_dim()
+    if provider == "ollama":
+        base_url = base_url or "http://127.0.0.1:11434/v1"
+        api_key = api_key or "ollama"
+    return {
+        "allow_main_session_read": _parse_bool(
+            retrieval.get("allow_main_session_read", False), False),
+        "trigger": trigger,
+        "chunk_max_tokens": _to_positive_int(
+            retrieval.get("chunk_max_tokens", 800), 800),
+        "snippet_max_tokens": _to_positive_int(
+            retrieval.get("snippet_max_tokens", 120), 120),
+        "read_max_tokens": _to_positive_int(
+            retrieval.get("read_max_tokens", 8000), 8000),
+        "top_k": _positive_int(retrieval.get("top_k", 5), 5),
+        "rrf_k": _positive_int(retrieval.get("rrf_k", 60), 60),
+        "backfill_batch_size": _positive_int(
+            retrieval.get("backfill_batch_size", 32), 32),
+        "embedding_enabled": enabled,
+        "embedding_provider": provider,
+        "embedding_model": model,
+        "embedding_base_url": base_url,
+        "embedding_api_key": api_key,
+        "embedding_dim": dim,
+    }
+
+
+def _load_session_handover_config(raw: Dict) -> Dict:
+    handover = raw.get("session_handover", {}) or {}
+    return {
+        "require_owner": _parse_bool(handover.get("require_owner", True), True),
+    }
+
+
+def _load_extraction_config(raw: Dict) -> Dict:
+    extraction = raw.get("extraction", {}) or {}
+    return {
+        "interval_minutes": _to_positive_int(
+            extraction.get("interval_minutes", 5), 5),
     }
 
 
@@ -487,6 +672,14 @@ def load_config(path: str = "config/config.yaml") -> Dict[str, Any]:
         "analyzer": _load_analyzer_config(raw),
         "batch_distill": _load_batch_distill_config(raw),
         "agent": _load_agent_config(raw),
+        "context": _load_context_config(raw),
+        "blob": _load_blob_config(raw),
+        "retention": _load_retention_config(raw),
+        "redaction": _load_redaction_config(raw),
+        "facts": _load_facts_config(raw),
+        "retrieval": _load_retrieval_config(raw),
+        "session_handover": _load_session_handover_config(raw),
+        "extraction": _load_extraction_config(raw),
         "knowledge": _load_knowledge_config(raw),
         "mcp_server": _load_mcp_server_config(raw),
         "mcp_weixin": _load_mcp_weixin_config(raw, weixin_cfg["enabled"]),
