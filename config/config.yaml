@@ -354,7 +354,7 @@ analyzer:
     skip_sources: ["中国新闻网", "观察者网", "爱范儿", "少数派", "稀土掘金"]  # 提炼黑名单：这些源走 jieba，不烧 LLM
 
 batch_distill:
-  enabled: false          # 本地批量提炼开关（部署时设 true；回滚即设回 false）
+  enabled: true          # 本地批量提炼开关（部署时设 true；回滚即设回 false）
   interval_min: 120       # 批量间隔（分钟；spike 可定稿调整，如 60）
   claim_limit: 20         # 每页读取候选篇数（滚动窗口，见 crawler.failure_retention_days）
   reasoning_effort: "none"  # qwen3 关 thinking 的 Ollama OpenAI 端点参数（spike 实测唯一有效方式）；换非 thinking 模型可设 "" 不传
@@ -445,22 +445,15 @@ retrieval:
   # Opt-in semantic retrieval (default off -> keyword-only). The embedding
   # client is independent from the knowledge-base client.
   embedding:
-    enabled: false
-    provider: openai_compatible   # openai_compatible | ollama
-    model: ""
-    base_url: ""
-    api_key: ""
-    # dim: leave unset to track KNOWLEDGE_EMBEDDING_DIM (must match the
-    # retrieval_chunks.embedding column; mismatch disables semantic search).
-    # Local Ollama example:
-    # provider: ollama
-    # model: nomic-embed-text
-    # base_url: http://127.0.0.1:11434/v1
-    # api_key: ollama
-    # dim: 768
+    enabled: true
+    provider: ollama
+    model: "bge-m3"
+    base_url: "http://127.0.0.1:11434/v1"
+    api_key: "ollama"
+    dim: 1024
   # Legacy flat keys kept load-compatible:
-  embedding_enabled: false
-  embedding_model: ""
+  embedding_enabled: true
+  embedding_model: "bge-m3"
 session_handover:
   require_owner: true
 extraction:
