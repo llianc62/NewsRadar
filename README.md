@@ -15,9 +15,13 @@
 
 截图取自本地实例：热点新闻（`/hot-news`）与 AI 对话（`/agent`）。
 
-| 热点新闻 | AI 对话 |
-|---|---|
-| ![热点新闻](docs/images/readme/hot-news.png) | ![AI 对话](docs/images/readme/agent.png) |
+**热点新闻（`/hot-news`）**
+
+![热点新闻](docs/images/readme/hot-news.png)
+
+**AI 对话（`/agent`）**
+
+![AI 对话](docs/images/readme/agent.png)
 
 ## 核心特性
 
@@ -43,18 +47,9 @@
 
 ## 架构
 
-```mermaid
-flowchart TD
-    S[新闻源<br/>NewsNow 热点 API / RSS·Atom·JSON Feed] --> F[Fetcher<br/>NewsnowFetcher / RssFetcher]
-    F --> E[enrich_content<br/>并发下载正文 + 图片]
-    E --> A[Analyzer<br/>热度 · 情感 · 关键词]
-    A --> ST[Storage<br/>PostgreSQL / SQLite + S3]
-    A --> N[Notifier<br/>关键词匹配 → HTML 报告 → 邮件]
-    ST --> W[Web 面板<br/>FastAPI + Jinja2]
-    ST --> AG[AI Agent<br/>ReAct · 记忆 · 知识库 · MCP]
-```
+![系统架构](docs/images/readme/architecture.svg)
 
-AI Agent 子系统独立于抓取管线：`DefaultAgent` 编排 **Brain**（ModelHub 多模型池）→ **Executor**（ReAct 推理循环）→ **Memory**（短期/长期记忆）+ **Knowledge**（pgvector 检索）+ **Tools**（内置 + MCP 外部工具）。详见 [docs/agent/architecture-v1.md](docs/agent/architecture-v1.md)。
+AI Agent 子系统通过 **Brain**（ModelHub 多模型池）驱动 **Executor**（ReAct 推理循环），挂载 **Memory**（短期/长期记忆）、**Knowledge**（pgvector 检索）与 **Tools**（内置 + MCP 外部工具），读写同一份存储做新闻查询与事件分析。详见 [docs/agent/architecture-v1.md](docs/agent/architecture-v1.md)。
 
 ## 快速开始
 
