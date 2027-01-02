@@ -28,6 +28,7 @@ from concurrent.futures import Future
 
 from news.parser import registry as parser
 from news.parser.quality import is_valid_media_url, strip_fenced_blocks
+from news.ifeng_timeline import fetch_timeline_html
 from news.image_urls import (
     extract_remote_image_urls, normalize_image_url, image_url_hash,
 )
@@ -397,6 +398,16 @@ class Crawler:
         """
         result = self.parser.parse(source_id, html, url)
         quality = (result.get("quality") or {}) if isinstance(result, dict) else {}
+        if result is None or quality.get("drop") or quality.get("hard_fail"):
+            # ifeng event timelines serve an empty SPA shell; entries live in
+            # the timeline API (non-timeline URLs return "" immediately).
+            timeline_html = fetch_timeline_html(url)
+            if timeline_html:
+                result = self.parser.parse(source_id, timeline_html, url)
+                quality = (
+                    (result.get("quality") or {})
+                    if isinstance(result, dict) else {}
+                )
         if quality.get("drop"):
             flags = quality.get("flags") or []
             error = f"Site shell (flags: {', '.join(flags)})"
