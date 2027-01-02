@@ -36,6 +36,18 @@ def test_ndrc_818644_metadata_table_excluded():
     assert "索引号：" not in result["markdown"]
 
 
+def test_ndrc_attachment_link_is_absolute():
+    result = registry.parse("ndrc", _fixture_html(), URL)
+    assert result is not None
+    md = result["markdown"]
+    expected = (
+        "https://zfxxgk.ndrc.gov.cn/web/fileread.jsp?"
+        "id=mmH0jp7cnA2G6ev5H3hMkw%3D%3D&oId=8U7VA%2BZFyH%2BFiqVu57R6PQ%3D%3D"
+    )
+    assert expected in md
+    assert "](fileread.jsp" not in md
+
+
 def test_ndrc_routes_by_url_domain_without_source_id():
     result = registry.parse("manual", _fixture_html(), URL)
     assert result is not None

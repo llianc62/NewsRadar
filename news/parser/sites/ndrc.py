@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import re
+from urllib.parse import urljoin
 
 from bs4 import BeautifulSoup
 
@@ -34,6 +35,8 @@ class NdrcParser(HtmlParser):
         for heading in scope.select("h1,h2,h3,h4,h5,h6"):
             if not heading.get_text(strip=True):
                 heading.decompose()
+        for anchor in scope.select("a[href]"):
+            anchor["href"] = urljoin(url, anchor["href"])
         return str(scope), meta
 
     def _readability_extract(self, html: str, url: str = "") -> str | None:
