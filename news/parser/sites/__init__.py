@@ -24,6 +24,7 @@ from news.parser.sites.kr36 import Kr36Parser
 from news.parser.sites.samrdprc import SamrdprcParser
 from news.parser.sites.stcn import StcnParser
 from news.parser.sites.huxiu import HuxiuParser
+from news.parser.sites.ndrc import NdrcParser
 from news.parser.sites.xueqiu import XueqiuParser
 
 # Default parser for unregistered source_ids
@@ -54,6 +55,7 @@ registry.register("gelonghui-hot", GelonghuiParser(), domains=["gelonghui.com"])
 registry.register("huanqiu", HuanqiuParser(), domains=["huanqiu.com"])
 registry.register("cctv-world", CctvParser(), domains=["cctv.com", "cctvnews.cctv.com", "news.cctv.com"])
 registry.register("csrc-news", CsrcParser(), domains=["csrc.gov.cn"])
+registry.register("ndrc", NdrcParser(), domains=["zfxxgk.ndrc.gov.cn"])
 registry.register("xinhua-politics", _xinhua, domains=["xinhuanet.com", "news.cn"])
 registry.register("xinhua-finance", _xinhua, domains=["xinhuanet.com", "news.cn"])
 registry.register("xinhua-world", _xinhua, domains=["xinhuanet.com", "news.cn"])
