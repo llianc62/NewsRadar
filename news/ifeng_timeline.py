@@ -11,12 +11,15 @@ Fetch the API payload and synthesize an ``<article>`` for the parser instead.
 from __future__ import annotations
 
 import html as html_lib
+import logging
 import re
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict
 from urllib.parse import urlparse
 
 import requests
+
+logger = logging.getLogger(__name__)
 
 _API_URL = (
     "https://external-gateway.ifengidc.com/timeline/front/api/timelines/"
@@ -156,7 +159,8 @@ def fetch_timeline_html(url: str, timeout: float = _TIMEOUT) -> str:
         )
         resp.raise_for_status()
         data = resp.json()
-    except Exception:
+    except Exception as e:
+        logger.warning("Ifeng timeline API failed for event %s: %s", event_id, e)
         return ""
     if not isinstance(data, dict):
         return ""

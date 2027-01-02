@@ -6,6 +6,7 @@ entries are fetched from the timeline API and synthesized into <article>.
 """
 
 import json
+import logging
 from pathlib import Path
 
 import pytest
@@ -128,6 +129,32 @@ def test_fetch_timeline_html_returns_empty_on_api_error(monkeypatch):
     monkeypatch.setattr(
         "news.ifeng_timeline.requests.get",
         _FakeGet(exc=TimeoutError("timeline API down")),
+    )
+    assert fetch_timeline_html(TIMELINE_URL) == ""
+
+
+def test_fetch_timeline_html_logs_failure_and_returns_empty(monkeypatch, caplog):
+    monkeypatch.setattr(
+        "news.ifeng_timeline.requests.get",
+        _FakeGet(exc=TimeoutError("timeline API down")),
+    )
+    with caplog.at_level(logging.WARNING, logger="news.ifeng_timeline"):
+        assert fetch_timeline_html(TIMELINE_URL) == ""
+    messages = [r.getMessage() for r in caplog.records]
+    assert any(EVENT_ID in m and "timeline API down" in m for m in messages)
+
+
+def test_fetch_timeline_html_returns_empty_on_malformed_json(monkeypatch):
+    class _BadJsonResponse:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            raise ValueError("bad json")
+
+    monkeypatch.setattr(
+        "news.ifeng_timeline.requests.get",
+        lambda *a, **k: _BadJsonResponse(),
     )
     assert fetch_timeline_html(TIMELINE_URL) == ""
 
